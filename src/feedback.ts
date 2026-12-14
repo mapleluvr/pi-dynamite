@@ -9,7 +9,11 @@ import type { FeedbackOptions } from "./vendor/step-feedback.js";
 
 export type FeedbackModel = Pick<TokenProfile, "provider" | "model" | "api">;
 type Counter = (text: string) => number;
-type Selection = FeedbackOptions & { status: string };
+type Selection = FeedbackOptions & {
+	status: string;
+	family?: TokenizerFamily;
+	issue?: "checksum mismatch" | "asset missing" | "encoder unavailable";
+};
 const load = createRequire(import.meta.url);
 const builtins = new Map<string, Counter>();
 // A parsed vocabulary may take much more memory than the asset on disk.
@@ -100,10 +104,10 @@ export function feedbackFor(config: DynamiteConfig, active?: FeedbackModel, agen
 	try {
 		const countText = counter(family, agentDir);
 		const source = profile?.encoding ? "explicit" : alias ? "provider alias" : "model ID";
-		return { countText, trustUsage, status: family + " (" + source + ")" };
+		return { countText, trustUsage, family, status: family + " (" + source + ")" };
 	} catch (error) {
 		const why = error instanceof Error && error.message === "checksum" ? "checksum mismatch" :
 			(error as NodeJS.ErrnoException)?.code === "ENOENT" ? "asset missing" : "encoder unavailable";
-		return { trustUsage, status: "estimate (" + family + ": " + why + ")" };
+		return { trustUsage, family, issue: why, status: "estimate (" + family + ": " + why + ")" };
 	}
 }

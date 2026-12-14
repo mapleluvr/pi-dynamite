@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { routeKey } from "./feedback.ts";
+import { pauseNotice, registerTokenizerUI, routeDetails } from "./tokenizer-ui.ts";
 import { AdmissionError, describeRoute, routePolicy, type Route } from "./admission.ts";
 import { digest } from "./journal.ts";
 import type { DynamiteRuntime, HostView, NotifyLevel } from "./runtime.ts";
@@ -50,7 +51,13 @@ function suffix(branch: SessionEntry[], hold: PauseRecord) {
 }
 
 type Ticket = { id: string; nonce: string; cut: boolean; started: boolean };
-type Rejected = { code: string; before: string; route?: string; phase: "input" | "continuation" };
+type Rejected = {
+	notice?: string;
+	code: string;
+	before: string;
+	route?: string;
+	phase: "input" | "continuation";
+};
 
 /** Only the local admission guard can issue a stop receipt. Neither an aborted
  * assistant entry nor a historical custom message can mint a continuation. */
@@ -60,6 +67,7 @@ export function registerContinuations(
 	view: (ctx: ExtensionContext) => HostView,
 	report: (ctx: ExtensionContext, message: string, level?: NotifyLevel) => void,
 	workers?: () => string,
+	isWorker = () => false,
 ) {
 	let rejected: Rejected | undefined;
 	let grant: string | undefined;
@@ -69,7 +77,9 @@ export function registerContinuations(
 	function pending(ctx: ExtensionContext) {
 		const row = runtime.lastTransport(view(ctx));
 		if (row?.type !== "pause" || row.phase === "withdrawn") return;
-		if (ctx.sessionManager.getBranch().some((e) => e.id === row.atHostEntryId)) return row;
+		// isLatestPause compares the journal object by identity. Only narrow its phase.
+		if (ctx.sessionManager.getBranch().some((e) => e.id === row.atHostEntryId))
+			return row as PauseRecord & { phase: "input" | "continuation" };
 	}
 	function summary(ctx: ExtensionContext) {
 		const row = runtime.lastTransport(view(ctx));
@@ -77,15 +87,55 @@ export function registerContinuations(
 		const hold = pending(ctx);
 		if (!hold) return;
 		if (suffix(ctx.sessionManager.getBranch(), hold)?.length !== 0) return changed;
+		if (ctx.mode === "tui") {
+			const route = activeRoute(ctx);
+			const branch = ctx.sessionManager.getBranch();
+			const end = branch.findIndex((e) => e.id === hold.atHostEntryId);
+			const tools = hold.phase === "continuation" ? phase(branch.slice(0, end)).tools : [];
+			return pauseNotice(
+				hold.code,
+				hold.phase,
+				route && routePolicy(runtime.config(view(ctx)), route, runtime.agentDir),
+				undefined,
+				tools,
+			);
+		}
 		return (
 			`[${hold.code}/${hold.phase}] Paused before sending. ` +
 			(hold.code === "TAKEOVER" ? "Review /ctx-takeover cut or raise the target. " : "") +
 			instructions
 		);
 	}
-	function check(ctx: ExtensionContext, explicit = false) {
+	const tokenizer = registerTokenizerUI(
+		pi,
+		runtime.agentDir,
+		(ctx) => ({ route: activeRoute(ctx), config: runtime.config(view(ctx)) }),
+		isWorker,
+		(ctx) => {
+			const hold = pending(ctx);
+			return hold?.code === "ENCODER" && suffix(ctx.sessionManager.getBranch(), hold)?.length === 0;
+		},
+	);
+	function check(ctx: ExtensionContext, explicit = false, offer = false) {
 		const config = runtime.config(view(ctx));
 		const route = activeRoute(ctx);
+		if (ctx.mode === "tui" && ctx.hasUI) {
+			if (!explicit && !offer) return;
+			if (explicit) tokenizer.clear(ctx);
+			else if (offer) tokenizer.offer(ctx);
+			if (config.enabled && route) {
+				const p = routePolicy(config, route, runtime.agentDir);
+				const text = routeDetails(route, p, ctx.ui.theme);
+				if (explicit) report(ctx, [summary(ctx), text, workers?.()].filter(Boolean).join("\n"));
+				else if (
+					text !== prior &&
+					(p.block || p.issue === "checksum mismatch" || p.issue === "encoder unavailable")
+				)
+					report(ctx, p.block?.message ?? "Local counts unavailable. Check /ctx-tokenizer.", "warning");
+				prior = text;
+				return;
+			}
+		}
 		const text = !config.enabled
 			? "[OFF] Dynamite disabled"
 			: !route
@@ -93,7 +143,11 @@ export function registerContinuations(
 				: describeRoute(config, route, runtime.agentDir);
 		const status = explicit && config.enabled ? summary(ctx) : undefined;
 		if (explicit || (text !== prior && config.enabled && !text.startsWith("[READY]") && ctx.hasUI))
-			report(ctx, [text, status, explicit && workers?.()].filter(Boolean).join("\n"), explicit ? "info" : "warning");
+			report(
+				ctx,
+				[text, status, explicit && workers?.()].filter(Boolean).join("\n"),
+				explicit ? "info" : "warning",
+			);
 		prior = text;
 	}
 	pi.registerCommand("ctx-check", {
@@ -101,20 +155,29 @@ export function registerContinuations(
 		handler: async (_, ctx) => check(ctx, true),
 	});
 	pi.on("session_start", (_, ctx) => {
-		check(ctx);
+		check(ctx, false, true);
 		if (runtime.config(view(ctx)).enabled) {
 			const status = summary(ctx);
-			if (status) report(ctx, status, "warning");
+			if (status) {
+				tokenizer.clear(ctx);
+				report(ctx, status, "warning");
+			}
 		}
 	});
-	pi.on("model_select", (_, ctx) => check(ctx));
+	pi.on("model_select", (_, ctx) => check(ctx, false, true));
 	pi.on("session_tree", () => {
 		grant = ticket = rejected = undefined;
 		runtime.clearAuthorization();
 	});
 	function acceptsInput(ctx: ExtensionContext) {
 		if (!runtime.config(view(ctx)).enabled || !pending(ctx)) return true;
-		report(ctx, "[PENDING] New input not submitted. " + instructions, "warning");
+		report(
+			ctx,
+			ctx.mode === "tui"
+				? "New input not submitted.\n" + summary(ctx)
+				: "[PENDING] New input not submitted. " + instructions,
+			"warning",
+		);
 		return false;
 	}
 	pi.on("input", (_, ctx) => {
@@ -136,10 +199,7 @@ export function registerContinuations(
 			if (hold) {
 				if (suffix(ctx.sessionManager.getBranch(), hold)?.length !== 0) return report(ctx, changed, "warning");
 				grant = hold.id;
-				report(
-					ctx,
-					"History Cut authorized for this pending task only. Use /ctx-continue without retyping it.",
-				);
+				report(ctx, "History Cut authorized for this pending task only. Use /ctx-continue without retyping it.");
 			} else {
 				runtime.authorizeCut(view(ctx), true);
 				report(ctx, "History Cut authorized for the next input on this branch.");
@@ -215,7 +275,9 @@ export function registerContinuations(
 			) {
 				return report(
 					ctx,
-					`[${hold.code}/${hold.phase}] Still paused. ` + describeRoute(config, route, runtime.agentDir),
+					ctx.mode === "tui"
+						? summary(ctx) ?? changed
+						: `[${hold.code}/${hold.phase}] Still paused. ` + describeRoute(config, route, runtime.agentDir),
 					"warning",
 				);
 			}
@@ -268,7 +330,7 @@ export function registerContinuations(
 			route: stop.route,
 			fingerprint: digest(branch),
 		});
-		report(ctx, `[PENDING/${stop.phase}] ` + instructions, "warning");
+		report(ctx, stop.notice ?? `[PENDING/${stop.phase}] ` + instructions, "warning");
 	});
 
 	return {
@@ -303,6 +365,11 @@ export function registerContinuations(
 			if (live && signal.aborted && error instanceof AdmissionError) {
 				const route = activeRoute(ctx);
 				rejected = { code, route: route && routeKey(route), before: digest(branch), phase: stage.phase };
+				if (ctx.mode === "tui") {
+					const policy = route && routePolicy(runtime.config(view(ctx)), route, runtime.agentDir);
+					rejected.notice = pauseNotice(code, stage.phase, policy, error.message, stage.tools, error.estimate);
+					return;
+				}
 			}
 			const effects = stage.tools.length
 				? ` Tool results recorded: ${stage.tools.slice(0, 8).join(", ")}. Do not repeat calls.`

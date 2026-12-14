@@ -30,9 +30,11 @@ const positive = (x: unknown): x is number => typeof x === "number" && Number.is
 
 export class AdmissionError extends Error {
 	readonly code: string;
-	constructor(code: string, message: string) {
+	readonly estimate?: { total: number; limit: number; boundary: "target" | "input limit" };
+	constructor(code: string, message: string, estimate?: AdmissionError["estimate"]) {
 		super(message);
 		this.code = code;
+		this.estimate = estimate;
 	}
 }
 
@@ -69,12 +71,14 @@ export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: str
 			: !positive(route.contextWindow) || !positive(route.maxTokens)
 				? new AdmissionError("WINDOW", "Unknown capacity; verify model window and output allowance")
 				: undefined;
-	const { status, countText } = feedbackFor(config, route, agentDir);
+	const { status, countText, family, issue } = feedbackFor(config, route, agentDir);
 	return {
 		block,
 		profile,
 		status,
 		countText,
+		family,
+		issue,
 		billing: profile?.trustUsage === true,
 		output: supported && route.api !== chat && (profile?.trustReasoningOutput ?? profile?.trustUsage ?? !!native),
 		// Local planning reserve, not a claim about image prices or a hard cap.
@@ -369,6 +373,7 @@ export function admitRequest(input: {
 		throw new AdmissionError(
 			"ENCODER",
 			`Conservative byte estimate ${total} exceeds ${takeover ? "target " + target : "input limit " + limit}. Check /ctx-check and configure a verified encoding, select a larger window, or use /new then /ctx-dig. History Cut requires an encoder.`,
+			{ total, limit: takeover ? target : limit, boundary: takeover ? "target" : "input limit" },
 		);
 	if (takeover && !authorized)
 		throw new AdmissionError(

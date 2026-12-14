@@ -74,10 +74,11 @@ A saved Session can be reopened with the same profile. An unknown delivery outco
 
 - `/dynamite` opens the Pi UI settings dialog for projection, thresholds, protected tail, compression windows, the compressor model, per-model attempts, and ordered fallback models. The active session model is only a final fallback when explicitly enabled.
 - `/ctx-dig [topic]` starts a one-run, same-directory history investigation in a fresh session.
-- `/ctx-info` reports the active session's projection, queue, compression, token-accounting, and model ledger state. `/ctx-info <sessionId>` reads that session's sidecar without a live session view.
+- `/ctx-info` shows session usage, target setting, queued work, summaries and the current text counter. `/ctx-info --full` adds projection details, storage paths and the model ledger. `/ctx-info <sessionId>` reads the stored report for that Session.
 - `/ctx-reduce <tags>` queues raw message ordinals (`#4`, `#2,5-7`) or completed blocks (`Compaction:2-3`) for reduction.
 - `/ctx-flush` applies ready blocks, pair edits and queued reductions immediately.
 - `/ctx-check` shows the current provider, model and API, text sizing, reasoning, image and usage policies, and any confirmed stop.
+- `/ctx-tokenizer` checks the current text counter. In interactive Pi you can install a missing vocabulary for this profile.
 - `/ctx-continue` continues one verified pending task. `/ctx-cancel` records a visible withdrawal without generation.
 - `/ctx-takeover cut` authorizes one local conversion on this branch. For paused native history or a Fork, follow it with `/ctx-continue`. With no pending task it applies to the next direct input.
 
@@ -89,7 +90,11 @@ Large text results and serialized call arguments carry separate sizes, including
 
 ## Tokenizers and switching models
 
-Run `/ctx-info` to see which tokenizer is active, why it was selected or why sizing is approximate. Recognized OpenAI text encodings work with a normal installation including optional dependencies. GPT-5.x and GPT-6.x IDs with recognized variants, including Sol and Astra, select `o200k_base` automatically. This leaves billing trust and automatic History Cut opt-in. Other supported families share one verified vocabulary per family. Choose the ones you use and run their commands from the installed package root:
+For local counts on the current model, type **`/ctx-tokenizer`** in Pi. When a vocabulary is missing, a single line above the editor offers this shortcut until you start work. Check the source, license and size before choosing **Download & verify**. This fetches only the pinned vocabulary from Hugging Face. No chat text or Pi credentials are sent by the installer.
+
+Press Esc to dismiss the offer or keep estimates for now. **Hide this offer for this vocabulary** silences that file across models in the current Pi profile. `/ctx-tokenizer` stays available. If a task paused for a missing encoder, use `/ctx-continue` after installation. Installation itself never resubmits the task.
+
+Run `/ctx-check` for the active model's counting policy. Recognized OpenAI text encodings work with a normal installation including optional dependencies. GPT-5.x and GPT-6.x IDs with recognized variants, including Sol and Astra, select `o200k_base` automatically. This leaves billing trust and automatic History Cut opt-in. Other supported families share one verified vocabulary per family. For script or offline installation, run one of these commands from the installed package root (append a local vocabulary file path to skip the download):
 
 ```text
 node scripts/install-tokenizer.mjs deepseek_v4_1

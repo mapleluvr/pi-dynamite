@@ -114,7 +114,8 @@ test("byte estimates alone cannot offer History Cut; remote state reports an act
 	};
 	assert.throws(
 		() => send({ input: [{ role: "user", content: "a".repeat(250000) }] }),
-		(e) => e.code === "ENCODER" && !e.message.includes("ctx-takeover"),
+		(e) => e.code === "ENCODER" && e.estimate.boundary === "input limit" &&
+			e.estimate.total > e.estimate.limit && !e.message.includes("ctx-takeover"),
 	);
 	assert.throws(
 		() => send({ input: [], previous_response_id: "old" }),
