@@ -37,6 +37,7 @@ import { createPiHostView } from "./src/pi-adapter.ts";
 import { registerArchaeology } from "./src/archaeology-pi.ts";
 import { journalPath } from "./src/journal.ts";
 import { activeRoute, registerContinuations } from "./src/continuation.ts";
+import { editRouteSetting, routeCategory } from "./src/route-settings.ts";
 import {
 	DynamiteRuntime,
 	type CompressionModelAttempt,
@@ -250,16 +251,19 @@ async function runPanelAction(
 async function openPanelTui(
 	ctx: ExtensionCommandContext,
 	runtime: DynamiteRuntime,
+	routeOnly: boolean,
 ): Promise<void> {
 	const { agentDir } = runtime;
-	let state: Partial<PanelState> | undefined;
+	let state: Partial<PanelState> | undefined = routeOnly
+		? { categoryId: "route", focusedPane: "fields", narrowScreen: "fields" }
+		: undefined;
 	while (true) {
 		const view = viewFrom(ctx);
 		const config = runtime.config(view);
-		const categories = [
-			...panelCategories(config),
-			statusCategory(runtime.status(view)),
-		];
+		const route = activeRoute(ctx);
+		const categories = panelCategories(config);
+		if (route) categories.splice(1, 0, routeCategory(config, route, agentDir));
+		categories.push(statusCategory(runtime.status(view)));
 		const result = await openDynamitePanel(
 			ctx,
 			{
@@ -282,6 +286,14 @@ async function openPanelTui(
 			await runPanelAction(ctx, runtime, row.id);
 			continue;
 		}
+		if (route && result.categoryId === "route") {
+			try {
+				await editRouteSetting(ctx, agentDir, config, route, row, () => activeRoute(ctx));
+			} catch (error) {
+				notify(ctx, describe(error), "error");
+			}
+			continue;
+		}
 		const value = await choosePanelValue(ctx, row);
 		if (value === undefined) continue;
 		try {
@@ -298,11 +310,15 @@ async function openPanelTui(
 async function openPanelDialog(
 	ctx: ExtensionCommandContext,
 	runtime: DynamiteRuntime,
+	routeOnly: boolean,
 ): Promise<void> {
 	const { agentDir } = runtime;
 	while (true) {
 		const config = runtime.config(viewFrom(ctx));
-		const entries = panelCategories(config).flatMap((category) =>
+		const route = activeRoute(ctx);
+		const categories = routeOnly ? [] : panelCategories(config);
+		if (route) categories.splice(routeOnly ? 0 : 1, 0, routeCategory(config, route, agentDir));
+		const entries = categories.flatMap((category) =>
 			category.rows.map((row) => ({ category, row })),
 		);
 		const choices = entries.map(
@@ -314,6 +330,14 @@ async function openPanelDialog(
 
 		const entry = entries[choices.indexOf(selected)];
 		if (!entry) return;
+		if (route && entry.category.id === "route") {
+			try {
+				await editRouteSetting(ctx, agentDir, config, route, entry.row, () => activeRoute(ctx));
+			} catch (error) {
+				notify(ctx, describe(error), "error");
+			}
+			continue;
+		}
 		const value = await choosePanelValue(ctx, entry.row);
 		if (value === undefined) continue;
 
@@ -334,15 +358,17 @@ async function openPanelDialog(
 async function openPanel(
 	ctx: ExtensionCommandContext,
 	runtime: DynamiteRuntime,
+	routeOnly: boolean,
 ): Promise<void> {
+	if (routeOnly && !ctx.model) return notify(ctx, "Choose a model with /model first.");
 	if (!ctx.hasUI) {
 		notify(ctx, `Configuration file: ${configPath(runtime.agentDir)}`);
 		return;
 	}
 	// The two-pane panel is a custom component and needs a terminal; other hosts
 	// keep the dialog path so configuration stays reachable everywhere.
-	if (isTui(ctx)) await openPanelTui(ctx, runtime);
-	else await openPanelDialog(ctx, runtime);
+	if (isTui(ctx)) await openPanelTui(ctx, runtime, routeOnly);
+	else await openPanelDialog(ctx, runtime, routeOnly);
 }
 
 /** Shared by `/ctx-reduce` and the panel's Reduce action. */
@@ -653,8 +679,8 @@ export function registerDynamite(
 	});
 
 	pi.registerCommand("dynamite", {
-		description: "Configure context projection and asynchronous compression",
-		handler: async (_args, ctx) => openPanel(ctx, runtime),
+		description: "Configure context management. Use /dynamite route for current model metering.",
+		handler: async (args, ctx) => openPanel(ctx, runtime, args.trim() === "route"),
 	});
 }
 

@@ -32,12 +32,12 @@ export function routeDetails(route: Route, p: Policy, theme?: Palette) {
 	const title = `Dynamite  ·  ${clean(route.provider)} / ${clean(route.model)}`;
 	if (p.block) return title + "\n" + p.block.message;
 	const reasoning =
-		route.api === "openai-completions" ? "n/a" : p.output ? "Matched by signature" : "Needs trustReasoningOutput";
+		route.api === "openai-completions" ? "n/a" : p.output ? "Matched by signature" : "Paused · /dynamite route";
 	const rows: [string, string][] = [
 		["Text", textStatus(p)],
 		[
 			"Images",
-			p.images ? p.images.toLocaleString("en-US") + " tokens per image (reserve)" : "Needs imageReserveTokens",
+			p.images ? p.images.toLocaleString("en-US") + " tokens per image (reserve)" : "Unset · /dynamite route",
 		],
 		["Reasoning", reasoning],
 		["Usage Delta", p.billing ? "On" : "Off"],
@@ -74,12 +74,12 @@ export function pauseNotice(
 	}
 	if (code === "MEDIA")
 		next = p?.images
-			? "Check for inline PNG, JPEG, GIF or WebP images. Other media may require a text-only Session."
-			: "Set imageReserveTokens for this model or switch via /model.";
+			? reason ? "Check for inline PNG, JPEG, GIF or WebP images." : "Image reserve set. Continue to recheck this request."
+			: "Set Image reserve in /dynamite route or use /model.";
 	if (code === "REASONING")
 		next = p?.output
-			? "Reasoning could not be verified. Check the original model and its reported output."
-			: "Check signed reasoning with /ctx-check. Enable trustReasoningOutput only for a verified route.";
+			? reason ? "Cannot match the signature or output count. Check the original model." : "Output reserve enabled. Continue to recheck this request."
+			: "Verified output counts? Use /dynamite route → Signed reasoning.";
 	if (code === "TAKEOVER" && !next) next = "Review /ctx-takeover before authorizing a cut, or raise the target.";
 	return [
 		code === "ENCODER" ? title : title + "  ·  " + code,
