@@ -1,0 +1,118 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import type { DynamiteRuntime, HostView } from "./runtime.ts";
+import type { PairEdit } from "./vendor/tool-pairs.js";
+
+const tokenLimit = Type.Optional(Type.Integer({ minimum: 1, maximum: 65536 }));
+const result = (data: unknown) => ({
+	content: [{ type: "text" as const, text: JSON.stringify(data) }],
+	details: {},
+});
+const strict = { additionalProperties: false };
+
+export function registerContextTools(
+	pi: ExtensionAPI,
+	runtime: DynamiteRuntime,
+	from: (ctx: ExtensionContext) => HostView,
+) {
+	const view = (ctx: ExtensionContext) => {
+		const host = from(ctx);
+		if (ctx.model)
+			host.feedbackModel = { provider: ctx.model.provider, model: ctx.model.id, api: ctx.model.api };
+		return host;
+	};
+	pi.registerTool({
+		name: "ctx_search",
+		label: "Find session evidence",
+		description:
+			"Find raw entries and summaries on this session path. Use exact for a literal. When complete=false, more sources are being indexed: repeat the query without cursor to advance coverage; empty hits are provisional. Follow cursor for more hits in the current scan. Pass hit id + version and readHint offset + tokenLimit to ctx_expand.",
+		parameters: Type.Object(
+			{
+				query: Type.String(),
+				mode: Type.Optional(Type.Union([Type.Literal("exact"), Type.Literal("lexical")])),
+				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+				maxChars: Type.Optional(Type.Integer({ minimum: 1, maximum: 24000 })),
+				tokenLimit,
+				cursor: Type.Optional(Type.String()),
+				includeResident: Type.Optional(Type.Boolean()),
+			},
+			strict,
+		),
+		async execute(_id, args, signal, _update, ctx) {
+			signal?.throwIfAborted();
+			return result(runtime.reader(view(ctx), args).search(args));
+		},
+	});
+	pi.registerTool({
+		name: "ctx_expand",
+		label: "Read original evidence",
+		description:
+			"Read by id + version or current integer tag. Optional key for a result tag: /call/path or whole /result. UTF-16 offset; tokenLimit bounds all returned JSON. Continue by returned id + version and nextOffset. Incomplete coverage: retry later.",
+		parameters: Type.Object(
+			{
+				id: Type.Optional(Type.String()),
+				version: Type.Optional(Type.String()),
+				tag: Type.Optional(Type.Integer({ minimum: 1 })),
+				key: Type.Optional(Type.String()),
+				offset: Type.Optional(Type.Integer({ minimum: 0 })),
+				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 24000 })),
+				tokenLimit,
+			},
+			strict,
+		),
+		async execute(_id, args, signal, _update, ctx) {
+			signal?.throwIfAborted();
+			return result(runtime.reader(view(ctx)).expand(args));
+		},
+	});
+	pi.registerTool({
+		name: "ctx_compress",
+		label: "Replace history or edit completed tools",
+		description:
+			"Use id + tags + replacementText to replace a contiguous range of complete messages (#2-3) or rewrite or merge current P1 blocks (Compaction:1,Compaction:2). Preserve decisions, corrections and IDs. Alternatively use id + edits for completed tool pairs. Pass id alone to inspect the receipt. Each resultTag is atomic. Set string value or keep:true by JSON Pointer under /call or whole /result. patch preserves other fields. replace masks unspecified strings with <dynamite-holder>. Read originals via ctx_expand.",
+		parameters: Type.Object(
+			{
+				id: Type.String(),
+				tags: Type.Optional(Type.String()),
+				replacementText: Type.Optional(Type.String()),
+				reason: Type.Optional(Type.String()),
+				edits: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{
+								resultTag: Type.Integer({ minimum: 1 }),
+								mode: Type.Union([Type.Literal("patch"), Type.Literal("replace")]),
+								changes: Type.Array(
+									Type.Object(
+										{
+											key: Type.String(),
+											value: Type.Optional(Type.String()),
+											keep: Type.Optional(Type.Boolean()),
+										},
+										strict,
+									),
+								),
+							},
+							strict,
+						),
+						{ minItems: 1, maxItems: 32 },
+					),
+				),
+			},
+			strict,
+		),
+		async execute(_id, args, signal, _update, ctx) {
+			signal?.throwIfAborted();
+			if (args.tags !== undefined || args.replacementText !== undefined || args.reason !== undefined) {
+				if (args.edits || !args.tags || !args.replacementText) throw Error("Supply tags and replacementText without edits");
+				return result(runtime.compression({id:args.id,tags:args.tags,replacementText:args.replacementText,reason:args.reason},view(ctx)));
+			}
+			return result(
+				runtime.pairChange(
+					args.edits ? { id: args.id, edits: args.edits as PairEdit[] } : { id: args.id },
+					view(ctx),
+				),
+			);
+		},
+	});
+}

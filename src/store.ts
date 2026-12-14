@@ -1,5 +1,6 @@
 /**
- * pi-dynamite's own per-session store.
+ * Record codecs, path fold and v1 JSONL compatibility helpers.
+ * Pi production writes through SessionJournal (SQLite).
  *
  * Layout mirrors the Pi session storage so the mapping is 1:1 by name
  * (see docs/ctx-runtime-model.md §8):
@@ -29,6 +30,7 @@ export const DYNAMITE_SESSIONS_DIR_NAME = "sessions";
 export const STORE_SCHEMA_VERSION = 1;
 export const PLUGIN_NAME = "pi-dynamite";
 
+import { decodePairRecord, type PairRecord } from "./vendor/tool-pairs.js";
 export type UsageRecord = {
 	input: number;
 	output: number;
@@ -76,6 +78,7 @@ export type RunRecord = {
 };
 
 export type BlockRecord = {
+	change?: { digest: string; id: string; replaces: number[]; fingerprint: string };
 	type: "block";
 	id: string;
 	timestamp: string;
@@ -90,8 +93,7 @@ export type BlockRecord = {
 export type ReduceOperation = "queue" | "unqueue" | "apply";
 
 export type ReduceTargetRecord =
-	| { kind: "message"; entryId: string }
-	| { kind: "block"; blockId: number };
+	{ kind: "message"; entryId: string; callGroup?: string } | { kind: "block"; blockId: number };
 
 export type ReduceRecord = {
 	type: "reduce";
@@ -108,6 +110,14 @@ export type ReduceRecord = {
 
 export type TriggerCause = "occupancy" | "reduce-threshold" | "flush";
 
+function isPolicyReason(
+	value: unknown,
+): value is NonNullable<NonNullable<CursorRecord["lastTrigger"]>["policyReason"]> {
+	return (
+		value === "volume" || value === "wait" || value === "ride" || value === "pressure" || value === "urgent"
+	);
+}
+
 export type CursorRecord = {
 	type: "cursor";
 	id: string;
@@ -118,12 +128,38 @@ export type CursorRecord = {
 	protectedTail: { steps: number; tokens: number };
 	lastTrigger?: {
 		cause: TriggerCause;
+		/** Optional refinement; keep the legacy trigger class readable by older stores. */
+		policyReason?: import("./vendor/application-policy.js").ApplicationDecision["reason"];
 		tokensBefore: number;
 		appliedBlockIds: number[];
+		appliedPairIds?: string[];
 	};
 };
 
+type Anchored = { id: string; timestamp: string; atHostEntryId: string | null };
+export type PrefixRecord = Anchored & {
+	type: "prefix";
+	remove?: string[];
+	additions: import("./vendor/step-feedback.js").PrefixDecision[];
+};
+export type CutRecord = Anchored & {
+	type: "cut";
+	ids: string[];
+	fingerprint: string;
+	marker: string;
+};
+export type Admission = Anchored & {
+	type: "admission";
+	request: string;
+	tokens?: number;
+	route?: string;
+	outcome: "prepared" | "sent" | "unknown";
+};
 export type StoreRecord =
+	| PrefixRecord
+	| CutRecord
+	| Admission
+	| PairRecord
 	| HeaderRecord
 	| RunRecord
 	| BlockRecord
@@ -131,6 +167,12 @@ export type StoreRecord =
 	| CursorRecord;
 
 export type StoreState = {
+	prefix: Map<string, import("./vendor/step-feedback.js").PrefixDecision>;
+	retiredBlockIds: Set<number>;
+	cut?: CutRecord;
+	managed?: boolean;
+	pairRecords: PairRecord[];
+	appliedPairIds: Set<string>;
 	header?: HeaderRecord;
 	blocks: Map<number, BlockRecord>;
 	runs: RunRecord[];
@@ -257,7 +299,11 @@ function parseTarget(value: unknown): ReduceTargetRecord | undefined {
 	if (!raw) return undefined;
 	if (raw.kind === "message") {
 		const entryId = asString(raw.entryId);
-		return entryId === undefined ? undefined : { kind: "message", entryId };
+		if (entryId === undefined) return;
+		const proof = raw.callGroup;
+		if (proof === undefined) return { kind: "message", entryId };
+		if (typeof proof !== "string" || !/^[a-f0-9]{64}$/.test(proof)) return;
+		return { kind: "message", entryId, callGroup: proof };
 	}
 	if (raw.kind === "block") {
 		const blockId = asNumber(raw.blockId);
@@ -414,7 +460,9 @@ function parseReduce(raw: Record<string, unknown>): ReduceRecord | undefined {
 	const targets = parsed.filter(
 		(target): target is ReduceTargetRecord => target !== undefined,
 	);
-	if (targets.length === 0) return undefined;
+	// Never recover a subset of a single reduction (for example, its
+	// receipts without the assistant whose callGroup proof was malformed).
+	if (targets.length === 0 || targets.length !== parsed.length) return undefined;
 
 	const record: ReduceRecord = {
 		type: "reduce",
@@ -472,8 +520,13 @@ function parseCursor(raw: Record<string, unknown>): CursorRecord | undefined {
 				: [];
 			cursor.lastTrigger = {
 				cause,
+				...(isPolicyReason(trigger.policyReason) ? { policyReason: trigger.policyReason } : {}),
 				tokensBefore: asNumber(trigger.tokensBefore) ?? 0,
 				appliedBlockIds: applied,
+				...(Array.isArray(trigger.appliedPairIds) &&
+				trigger.appliedPairIds.every((id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id))
+					? { appliedPairIds: trigger.appliedPairIds }
+					: {}),
 			};
 		}
 	}
@@ -485,9 +538,10 @@ function parseCursor(raw: Record<string, unknown>): CursorRecord | undefined {
  * broken record must not reach the fold — a `{type:"reduce"}` line without
  * targets would otherwise throw on every request that reads the store.
  */
-function asRecord(value: unknown): StoreRecord | undefined {
+export function asRecord(value: unknown): StoreRecord | undefined {
 	const raw = fields(value);
 	if (!raw) return undefined;
+	if (raw.type === "pair-edit") return decodePairRecord(raw);
 	switch (raw.type) {
 		case "dynamite-header":
 			return parseHeader(raw);
@@ -583,6 +637,10 @@ export function foldRecords(
 	ancestors: ReadonlySet<string> | null,
 ): StoreState {
 	const state: StoreState = {
+		prefix: new Map(),
+		retiredBlockIds: new Set(),
+		pairRecords: [],
+		appliedPairIds: new Set(),
 		blocks: new Map(),
 		runs: [],
 		pending: [],
@@ -598,6 +656,23 @@ export function foldRecords(
 		}
 		if (!isOnPath(record, ancestors)) {
 			state.offPath += 1;
+			continue;
+		}
+		if (record.type === "prefix") {
+			for (const id of record.remove ?? []) state.prefix.delete(id);
+			for (const decision of record.additions) state.prefix.set(decision.entryId, decision);
+			continue;
+		}
+		if (record.type === "admission") {
+			if (record.outcome === "sent") state.managed = true;
+			continue;
+		}
+		if (record.type === "cut") {
+			state.cut = record;
+			continue;
+		}
+		if (record.type === "pair-edit") {
+			state.pairRecords.push(record);
 			continue;
 		}
 		if (record.type === "block") {
@@ -627,8 +702,14 @@ export function foldRecords(
 		}
 		if (record.type === "cursor") {
 			state.cursor = record;
-			for (const blockId of record.lastTrigger?.appliedBlockIds ?? [])
+			for (const key of record.lastTrigger?.appliedPairIds ?? []) state.appliedPairIds.add(key);
+			for (const blockId of record.lastTrigger?.appliedBlockIds ?? []) {
+				for (const prior of state.blocks.get(blockId)?.change?.replaces ?? []) {
+					state.committedBlockIds.delete(prior);
+					state.retiredBlockIds.add(prior);
+				}
 				state.committedBlockIds.add(blockId);
+			}
 		}
 	}
 

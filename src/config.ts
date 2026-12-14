@@ -18,7 +18,22 @@ import {
 import { QUEUE_THRESHOLD_TOKENS, type OccupancyThreshold } from "./queue.ts";
 import { dynamiteRoot } from "./store.ts";
 
+export type TokenProfile = {
+	provider: string;
+	model: string;
+	api: string;
+	trustUsage?: boolean;
+	/** Explicit host input cap after output reservation, measured in the configured wire metric. */
+	hardInputTokens?: number;
+	/** Conservative local allowance per inline image. Never evidence for an automatic cut. */
+	imageReserveTokens?: number;
+	encoding?: "o200k_base" | "cl100k_base";
+};
+
 export type DynamiteConfig = {
+	tokenProfiles?: TokenProfile[];
+	reviewTools?: boolean;
+	showTokenHints?: boolean;
 	enabled: boolean;
 	threshold: OccupancyThreshold;
 	protectedTail: ProtectedConfig;
@@ -174,6 +189,24 @@ export function normalizeConfig(raw: unknown): {
 	}
 	const input = raw as Record<string, unknown>;
 
+	for (const key of ["reviewTools", "showTokenHints"] as const) {
+		const value = readBoolean(input[key]);
+		if (value !== undefined) config[key] = value;
+		else if (input[key] !== undefined) warnings.push(`${key} must be a boolean; using default`);
+	}
+	if (input.tokenProfiles !== undefined) {
+		const profiles = input.tokenProfiles;
+		if (Array.isArray(profiles) && profiles.every(p => p &&
+			[p.provider, p.model, p.api].every(key => typeof key === "string" && key.trim()) &&
+			(p.trustUsage === undefined || typeof p.trustUsage === "boolean") &&
+			(p.imageReserveTokens === undefined || asPositiveInt(p.imageReserveTokens) !== undefined) &&
+			(p.hardInputTokens === undefined || (asPositiveInt(p.hardInputTokens) !== undefined && !!p.encoding)) &&
+			(p.encoding === undefined || p.encoding === "o200k_base" || p.encoding === "cl100k_base"))) {
+			config.tokenProfiles = profiles.map(({provider,model,api,trustUsage,encoding,hardInputTokens,imageReserveTokens}) =>
+				({provider,model,api,trustUsage,encoding,...(hardInputTokens ? {hardInputTokens}:{}),...(imageReserveTokens ? {imageReserveTokens}:{})}));
+		} else warnings.push("Ignoring invalid tokenProfiles; using text estimates");
+	}
+
 	const enabled = readBoolean(input.enabled);
 	if (enabled !== undefined) config.enabled = enabled;
 	else if (input.enabled !== undefined)
@@ -325,6 +358,7 @@ function cloneConfig(config: DynamiteConfig): DynamiteConfig {
 		threshold: { ...config.threshold },
 		protectedTail: { ...config.protectedTail },
 		compressionFallbackModels: [...config.compressionFallbackModels],
+		...(config.tokenProfiles ? { tokenProfiles: config.tokenProfiles.map(p => ({...p})) } : {}),
 	};
 }
 

@@ -220,9 +220,9 @@ export function panelCategories(config: DynamiteConfig): PanelCategory[] {
 				tokensRow,
 				{
 					id: "queueThresholdTokens",
-					label: "Reduce queue threshold",
+					label: "Fallback queue threshold",
 					description:
-						"Queued raw-region tokens that force a trigger on their own",
+						"Queue trigger when occupancy is unknown; also caps high-water batching",
 					currentValue: String(config.queueThresholdTokens),
 					kind: "choice",
 					values: PANEL_QUEUE_TOKENS,

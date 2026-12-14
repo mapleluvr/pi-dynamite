@@ -21,6 +21,8 @@ type MessagePart = {
 	name?: string;
 	arguments?: ToolCallArgumentsLike;
 	thoughtSignature?: string;
+	thinkingSignature?: string;
+	textSignature?: string;
 	namespace?: string;
 };
 
@@ -29,8 +31,13 @@ export type MessageLike = {
 	role: string;
 	content?: string | MessagePart[];
 	usage?: unknown;
+	provider?: string;
+	api?: string;
+	model?: string;
 	toolCallId?: string;
 	toolName?: string;
+	isError?: boolean;
+	stopReason?: string;
 	timestamp?: number;
 	command?: string;
 	output?: string;
@@ -544,8 +551,9 @@ export function sameMessage(a: MessageLike, b: MessageLike): boolean {
 		return str(a.summary) === str(b.summary);
 	}
 	if (a.role === "toolResult") {
-		if (a.toolCallId !== b.toolCallId) return false;
+		if (a.toolCallId !== b.toolCallId || a.toolName !== b.toolName || a.isError !== b.isError) return false;
 	}
+	if (a.role === "assistant" && a.stopReason !== b.stopReason) return false;
 
 	const aParts = partsOf(a);
 	const bParts = partsOf(b);
@@ -560,6 +568,7 @@ export function sameMessage(a: MessageLike, b: MessageLike): boolean {
 			left.type === "toolCall" &&
 			(left.id !== right.id ||
 				left.name !== right.name ||
+				left.namespace !== right.namespace ||
 				!sameJsonValue(left.arguments, right.arguments))
 		)
 			return false;

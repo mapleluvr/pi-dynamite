@@ -87,6 +87,283 @@ function setup({ entries = conversation(), usage } = {}) {
 
 const texts = (messages) => messages.map((entry) => entry.content[0].text);
 
+function graphHistory() {
+  const [start] = conversation();
+  const a = message("a",start.id,"assistant","explanation");
+  Object.assign(a.message,{stopReason:"toolUse"});
+  a.message.content.push(
+    {type:"toolCall",id:"big",name:"graph_form",arguments:{layers:[{source:"body".repeat(9000)}]}},
+    {type:"toolCall",id:"tiny",name:"catalog",arguments:{i:1}},
+  );
+  const r = message("b","a","toolResult","one"), s = message("c","b","toolResult","two");
+  Object.assign(r.message,{toolName:"catalog",toolCallId:"tiny",isError:false});
+  Object.assign(s.message,{toolName:"graph_form",toolCallId:"big",isError:false});
+  return [start,a,r,s,message("d","c","user","next"),message("e","d","assistant","done")];
+}
+
+test("parallel edits update only the selected result; fresh contexts keep per-pair state through restart",()=>{
+  const entries=graphHistory();
+  const {view,runtime,agentDir}=setup({entries});
+  const edit={id:"a",edits:[{resultTag:4,mode:"replace",changes:[{key:"/result",keep:true}]}]};
+  assert.equal(runtime.pairChange(edit,view).edits[0].state,"queued");
+  assert.equal(runtime.flush(view).ok,true);
+  const next=new DynamiteRuntime({agentDir,version:"0.1.0"});
+  assert.equal(next.pairChange(edit,view).edits[0].state,"applied");
+  const wire=()=>next.onContext(entries.map(e=>e.message),view);
+  const history=()=>JSON.parse(wire()[1].content[0].text.split("\n")[1]);
+  const data=history();
+  assert.deepEqual(data.pairs.map(p=>[p.id,p.result,p.edited]),[["tiny","one",false],["big","two",true]]);
+  assert.deepEqual(data.pairs[0].call,{i:1});
+  assert.equal(data.pairs[1].call.layers[0].source,"<dynamite-holder>");
+  assert.equal(wire().some(m=>m.role==="toolResult"),false);
+  const input={id:"b",edits:[{resultTag:4,mode:"patch",changes:[{key:"/result",value:"amended"}]}]};
+  next.pairChange(input,view);
+  next.flush(view);
+  assert.equal(history().pairs[1].call.layers[0].source,"<dynamite-holder>");
+  assert.equal(history().pairs[1].result,"amended");
+  assert.equal(next.pairChange({id:"a"},view).edits[0].state,"superseded");
+  assert.equal(next.reader(view).expand({tag:4,key:"/result"}).text,"two");
+  entries[1].message.content[1].namespace="moved";
+  assert.equal(next.pairChange({id:"b"},view).edits[0].state,"conflict");
+  assert.equal(wire()[1].content[1].arguments.layers[0].source,"body".repeat(9000));
+  next.shutdown();
+});
+
+test("current-path reads recheck identity when a branch drops the source; a changed input cannot inherit an old field",()=>{
+ const entries=graphHistory();
+ const {view,runtime}=setup({entries});
+ const read=()=>runtime.reader(view);
+ const field=read().expand({tag:4,key:"/call/layers/0/source",tokenLimit:132});
+ const more={id:field.id,version:field.version,offset:field.nextOffset};
+ const hit=read().search({query:"body",mode:"exact"}).hits[0];
+ entries[1].message.content[1].arguments.layers[0].source="new-body";
+ assert.throws(()=>read().expand(more),/version/);
+ assert.throws(()=>read().expand({id:hit.id,version:hit.version}),/version/);
+ entries.push(message("new",entries[0].id,"user","another branch"));
+ assert.throws(()=>read().expand({tag:4,key:"/result"}),/tag/);
+ assert.equal(read().search({query:"new-body",mode:"exact"}).hits.length,0);
+ runtime.shutdown();
+ assert.throws(()=>read(),/Inactive/);
+});
+
+test("queue pressure credits the large arguments only when their entire group can leave", () => {
+  const entries = graphHistory();
+  const {runtime,view,storePath} = setup({entries});
+  const reduce = (...ids) => runtime.reduce(ids.map(ordinal=>({kind:"message",ordinal})),"model",view);
+  assert.deepEqual(reduce(2).argumentsRetained,["#2"]);
+  assert.ok(runtime.status(view).queue.tokens < 10, "one mark cannot free the arguments");
+  runtime.flush(view);
+  reduce(3,4);
+  assert.ok(runtime.status(view).queue.tokens >= 9000, "the last results unlock the argument weight");
+  runtime.flush(view);
+  assert.doesNotMatch(JSON.stringify(readRecords(storePath)),/bodybody/);
+  assert.equal(runtime.status(view).queue.tokens,0);
+});
+
+test("a small complete plugin group keeps its exact native identity and arguments", () => {
+  const entries = graphHistory();
+  entries[1].message.content[1].arguments = {path:"no rewrite"};
+  const {runtime,view} = setup({entries});
+  runtime.reduce([2,3,4].map(ordinal=>({kind:"message",ordinal})),"model",view);
+  runtime.flush(view);
+  const projected = runtime.onContext(entries.map(e=>e.message),view);
+  assert.equal(projected.length,entries.length);
+  assert.deepEqual(projected[1].content.slice(1),entries[1].message.content.slice(1));
+});
+
+test("no widening from legacy marks, unknown extra tail or a plugin-modified hook result", () => {
+  const entries = graphHistory();
+  const {runtime,view,storePath} = setup({entries});
+  appendRecords(storePath,[{
+    type:"reduce",id:"legacy",timestamp:"2026-09-17T06:38:00.000Z",atHostEntryId:"e",
+    op:"apply",targets:["a","b","c"].map(entryId=>({kind:"message",entryId})),
+  }],{header:makeHeader(view.session(),"0.1.0","2026-09-17T06:37:00.000Z")});
+  const raw = entries.map(e=>e.message);
+  const legacy = runtime.onContext(raw,view);
+  assert.equal(legacy[1].content[1].arguments.layers[0].source,"body".repeat(9000));
+  const next = setup({entries});
+  next.runtime.reduce([2,3,4].map(ordinal=>({kind:"message",ordinal})),"model",next.view);
+  next.runtime.flush(next.view);
+  for (const incoming of [
+    [...raw,structuredClone(raw[2])],
+    raw.map((m,i)=>i===3 ? {...m,isError:true} : m),
+  ]) {
+    const projected = next.runtime.onContext(incoming,next.view);
+    assert.equal(projected[1].content[1].arguments.layers[0].source,"body".repeat(9000));
+    if (incoming.length===raw.length) assert.equal(projected===incoming,true,"a plugin turned a result into an error");
+  }
+});
+
+test("a plugin batched with ctx_reduce is recoverable by explicit marks, including its receipt", () => {
+  const entries = graphHistory();
+  const a = entries[1].message;
+  a.content[2].name = entries[2].message.toolName = "ctx_reduce";
+  a.content[2].arguments = {tags:"#1"};
+  const {runtime,view} = setup({entries});
+  const project = () => runtime.onContext(entries.map(e=>e.message),view);
+  assert.match(JSON.stringify(project()),/args #2\/1/);
+  assert.doesNotMatch(JSON.stringify(project()),/review group/);
+  const reduce = (...ids) => {
+    runtime.reduce(ids.map(ordinal=>({kind:"message",ordinal})),"model",view);
+    runtime.flush(view);
+  };
+  reduce(2,4);
+  assert.equal(project()[1].content[1].arguments.layers[0].source,"body".repeat(9000));
+  reduce(3);
+  assert.match(project()[1].content[0].text,/completed tools #2.*ctx_reduce.*#3.*graph_form.*#4/);
+});
+
+test("spent plugin calls collapse only after the last result; no argument mutation or spill into sibling calls", () => {
+  const entries = graphHistory();
+  const original = structuredClone(entries);
+  const {runtime,view,agentDir} = setup({entries});
+  const project = (r=runtime) => r.onContext(entries.map(e=>e.message),view);
+  const reduce = (...ids) => runtime.reduce(ids.map(ordinal=>({kind:"message",ordinal})),"model",view);
+  reduce(2,3);
+  assert.equal(runtime.flush(view).ok,true);
+  const partial = project();
+  assert.equal(partial[1].content[1].arguments.layers[0].source,"body".repeat(9000));
+  assert.equal(partial[3].content[0].text,"[#4] two");
+  reduce(4);
+  assert.equal(runtime.flush(view).ok,true);
+  const after = project(new DynamiteRuntime({agentDir,version:"0.1.0"}));
+  assert.equal(after.length,4);
+  assert.match(after[1].content[0].text,/completed tools #2.*catalog.*#3.*graph_form.*#4/);
+  assert.doesNotMatch(JSON.stringify(after),/body|explanation|toolCall|toolResult/);
+  assert.deepEqual(entries,original);
+  entries[1].message.content[1].arguments.layers[0].source="edited".repeat(8500);
+  assert.equal(project()[1].content[1].arguments.layers[0].source,"edited".repeat(8500));
+});
+
+test("no completed-tools substitution across projection changes, duplicate identities or partial/error steps", () => {
+  for (const change of [
+    e=>{e[2].message.isError=true;},
+    e=>{e[2].message.toolName="wrong";},
+    e=>{e[3].message.content.push({type:"image",data:"img"});},
+    e=>{e[1].message.stopReason="aborted";},
+    e=>{e[1].message.content[2].id="big";},
+    e=>{e[2].message.toolCallId="big";},
+    e=>{e[3].message.role="user";},
+    e=>{e[1].message.content[1].name=e[3].message.toolName="ctx_expand";},
+    e=>{e[4].message=structuredClone(e[2].message);},
+  ]) {
+    const entries = graphHistory();
+    change(entries);
+    const {runtime,view} = setup({entries});
+    runtime.reduce([2,3,4].map(ordinal=>({kind:"message",ordinal})),"model",view);
+    runtime.flush(view);
+    const projected = runtime.onContext(entries.map(e=>e.message),view);
+    assert.equal(projected[1].content[1].arguments.layers[0].source,"body".repeat(9000),String(change));
+  }
+});
+
+test("context shows local tool weight and reports the previous step only on a matching trusted route", async () => {
+  const entries = [conversation()[0]];
+  const { runtime, view, agentDir, storePath } = setup({entries});
+  const route = { provider: "test", model: "x", api: "local" };
+  view.feedbackModel = route;
+  writeConfig(agentDir, {enabled:true, tokenProfiles:[{...route,trustUsage:true}]});
+  const project = () => texts(runtime.onContext(entries.map(e=>e.message),view));
+  const append = (id, input, text) => {
+    const assistant = message("a"+id,entries.at(-1).id,"assistant","");
+    Object.assign(assistant.message,route,{stopReason:"toolUse",
+      usage:{input,output:100,cacheRead:800,cacheWrite:100},
+      content:[{type:"toolCall",id,name:"read",arguments:{path:"source"}}]});
+    const result = message("r"+id,assistant.id,"toolResult",text);
+    Object.assign(result.message,{toolName:"read",toolCallId:id});
+    entries.push(assistant,result);
+  };
+  project();
+  append("1",100,"data".repeat(9000));
+  const first = project();
+  assert.match(first[2],/\[#3\] \[text ~9000 tok\]/);
+  assert.doesNotMatch(first[2].slice(0,250),/review/);
+  append("2",9200,"short");
+  const before = structuredClone(entries);
+  const next = project();
+  assert.equal(next[2],first[2]);
+  assert.match(next[4],/step #2 \+9100 tok; output 100; results #3 ~9000/);
+  assert.deepEqual(entries,before);
+  assert.deepEqual(project(),next);
+  const tool = createReduceTool({runtime,view:()=>view});
+  const reduce = async () => (await tool.execute("call",{tags:"#3,#3"})).content[0].text;
+  assert.match(await reduce(),/queued 1 item.*protected/);
+  const size = readRecords(storePath).length;
+  assert.match(await reduce(),/already queued: #3/);
+  assert.equal(readRecords(storePath).length,size);
+  assert.doesNotMatch(project().join(" "),/review #3/);
+  view.feedbackModel = {...route,model:"other"};
+  assert.doesNotMatch(project().join(" "),/step #2/);
+});
+
+test("tool review requires ctx_reduce to be active and leaves counting independent", () => {
+  const entries = [conversation()[0],message("e2","e1","toolResult","more".repeat(9000))];
+  const {runtime,view,agentDir} = setup({entries});
+  const project = () => texts(runtime.onContext(entries.map(e=>e.message),view))[1];
+  view.canReduce = false;
+  assert.match(project(),/text ~9000 tok/);
+  assert.doesNotMatch(project(),/review/);
+  view.canReduce = true;
+  writeConfig(agentDir,{enabled:true,reviewTools:false});
+  assert.doesNotMatch(project(),/review/);
+  writeConfig(agentDir,{enabled:true,reviewTools:false,showTokenHints:false});
+  assert.equal(project(),"[#2] "+"more".repeat(9000));
+});
+
+test("local tokenizer binds to the selected route and falls back to estimated sizes on another route", () => {
+  const entries = [conversation()[0],message("e2","e1","toolResult","hello ".repeat(2048))];
+  const {runtime,view,agentDir} = setup({entries});
+  const route = {provider:"test",model:"x",api:"local"};
+  writeConfig(agentDir,{enabled:true,tokenProfiles:[{...route,encoding:"o200k_base"}]});
+  const project = () => texts(runtime.onContext(entries.map(e=>e.message),view))[1];
+  view.feedbackModel = route;
+  assert.match(project(),/text 2049 tok/);
+  view.feedbackModel = {...route,provider:"other"};
+  assert.match(project(),/text ~3072 tok/);
+});
+
+test("ready work stays visible below target across volume, age and reopen; pressure applies it once", async () => {
+  const entries = conversation();
+  entries[0].message.content[0].text = "payload".repeat(100);
+  const usage = { tokens: 80000, contextWindow: 272000 };
+  const { runtime, agentDir, view, storePath } = setup({ entries, usage });
+  writeConfig(agentDir, { enabled: true, threshold: { mode: "tokens", tokens: 200000 },
+    protectedTail: { steps: 1, tokens: 1 }, queueThresholdTokens: 1 });
+  await runtime.reduce([{ kind: "message", ordinal: 1 }], "user", view);
+  const project = async engine => texts(await engine.onContext(entries.map(e => e.message), view))[0];
+  for (let i = 0; i < 8; i++) {
+    const e = message("step" + i, entries.at(-1).id, "assistant", "answer");
+    e.message.stopReason = "stop";
+    entries.push(e);
+    assert.match(await project(runtime), /payload/);
+  }
+  await runtime.shutdown();
+  const next = new DynamiteRuntime({ agentDir, version: "0.1.0" });
+  assert.match(await project(next), /payload/);
+  usage.tokens = 200050;
+  assert.equal(await project(next), "[#1 omitted]");
+  assert.equal(await project(next), "[#1 omitted]");
+  assert.deepEqual(readRecords(storePath).filter(r => r.type === "cursor").map(r => r.lastTrigger.policyReason), ["pressure"]);
+  await next.shutdown();
+});
+
+test("unknown occupancy fallback ages by successful requests, never by repeated projections", async () => {
+  const entries = conversation();
+  entries[0].message.content[0].text = "payload".repeat(100);
+  const { runtime, view, storePath } = setup({entries});
+  await runtime.reduce([{kind:"message",ordinal:1}],"user",view);
+  const project = async () => texts(await runtime.onContext(entries.map(e=>e.message),view))[0];
+  for(let i=0;i<10;i++) assert.match(await project(),/payload/);
+  for(let i=0;i<6;i++){
+    const e=message("later"+i,entries.at(-1).id,"assistant","answer");
+    e.message.stopReason="stop";
+    entries.push(e);
+    await project();
+  }
+  assert.equal(await project(),"[#1 omitted]");
+  assert.equal(readRecords(storePath).find(r=>r.type==="cursor").lastTrigger.policyReason,"wait");
+});
+
 test("context hook tags every raw message with its ordinal", () => {
 	const { view, runtime, entries } = setup();
 	const projected = runtime.onContext(
@@ -256,9 +533,14 @@ test("flush commits a finished block and later requests use it", () => {
 		"[#2] first answer",
 	]);
 
+  const resident=query=>runtime.reader(view).search({query,mode:"exact"}).hits[0].resident;
+  assert.equal(resident("turn one"),false);
+  assert.equal(resident("first question"),true);
 	const result = runtime.flush(view);
 	assert.equal(result.ok, true);
 	assert.match(result.message, /Compaction:1/);
+  assert.equal(resident("turn one"),true);
+  assert.equal(resident("first question"),false);
 
 	const afterFlush = runtime.onContext(
 		entries.map((entry) => entry.message),
@@ -280,6 +562,12 @@ test("flush commits a finished block and later requests use it", () => {
 		appliedBlockIds: [1],
 	});
 	assert.equal(cursors[0].compressedThroughStep, 2);
+  assert.equal(runtime.reduce([{kind:"block",blockId:1}],"user",view).accepted.length,1);
+  assert.equal(runtime.flush(view).ok,true);
+  assert.doesNotMatch(JSON.stringify(runtime.onContext(entries.map(e=>e.message),view)),/Compaction:1|first question/);
+  assert.equal(resident("turn one"),false);
+  assert.equal(resident("first question"),false);
+  runtime.shutdown();
 });
 
 test("store records from an abandoned branch are ignored", () => {

@@ -19,6 +19,8 @@ import {
 	sameMessage,
 	tagVisibleText,
 } from "./entries.ts";
+import { spentCallRanges, type SpentCallRange } from "./vendor/step-feedback.js";
+import type { ReduceTargetRecord } from "./store.ts";
 import { intersectsProtected } from "./protected-tail.ts";
 
 export type ProjectionBlock = {
@@ -29,6 +31,7 @@ export type ProjectionBlock = {
 };
 
 export type ProjectionState = {
+	cut?: { ids: string[]; marker: string };
 	/**
 	 * Blocks **committed by a trigger**, in block order. Candidates that no
 	 * trigger has committed yet stay out of the request: substitution happens at
@@ -39,6 +42,8 @@ export type ProjectionState = {
 	reducedBlocks: ReadonlySet<number>;
 	/** Raw entry ids blanked by a reduce trigger. */
 	reducedEntries: ReadonlySet<string>;
+	/** Only new assistant marks may carry a proof for a complete interaction. */
+	callMarks?: readonly ReduceTargetRecord[];
 };
 
 export type VisibleEntry = {
@@ -68,7 +73,11 @@ export type PendingBlockReason =
 	| "incomplete-tool-pair"
 	| "out-of-prefix";
 export type ProjectionOutcome = {
+	/** Provenance per emitted message, including folded pairs and summaries. */
+	owners: string[][];
 	messages: MessageLike[];
+	/** Request-local offsets after substitution. Used only for single-message tool hints. */
+	toolSlots: Map<string, { index: number; ordinal: number; source: MessageLike }>;
 	/** Blocks actually substituted into this request. */
 	appliedBlockIds: number[];
 	/** Blocks held back, with the reason. */
@@ -225,7 +234,7 @@ export function blockReadiness(
  * source entries are all visible, none of which sits in the protected tail, and
  * none of which is a boundary summary.
  */
-function selectAppliedBlocks(
+export function selectAppliedBlocks(
 	blocks: readonly ProjectionBlock[],
 	visible: readonly VisibleEntry[],
 	visibleIds: ReadonlySet<string>,
@@ -271,6 +280,8 @@ export function project(input: {
 	visible: VisibleEntry[];
 	/** Messages used only to align context-hook entries that are not model-visible. */
 	alignmentEntries?: VisibleEntry[];
+	/** Group replacement permitted only for this exact, completely aligned request. */
+	edited?: SpentCallRange[];
 	state: ProjectionState;
 	protectedIds: ReadonlySet<string>;
 	/** Entry ids that are host-written summary boundaries (never rewritten). */
@@ -308,9 +319,12 @@ export function project(input: {
 			messages: entry.messages,
 		})),
 	);
+	const toolSlots: ProjectionOutcome["toolSlots"] = new Map();
 	if (!alignment.ok) {
 		return {
 			messages,
+			toolSlots,
+			owners: [],
 			appliedBlockIds: [],
 			pendingBlocks: pending,
 			omittedEntries: [],
@@ -320,6 +334,9 @@ export function project(input: {
 	}
 
 	const out: MessageLike[] = [];
+	const owners: string[][] = [];
+	const cut = new Set(state.cut?.ids);
+	let markerEmitted = false;
 	const emittedBlocks = new Set<number>();
 	const omittedEntries: string[] = [];
 	let tagged = 0;
@@ -328,8 +345,54 @@ export function project(input: {
 		0,
 	);
 
+	// An extra tail can contain another result. Recheck proofs against the
+	// actual hook messages, including changes introduced by other plugins.
+	const spent = new Map<string, SpentCallRange>();
+	if (input.edited?.length && totalExpected === messages.length) {
+		const entries = new Map(alignmentEntries.map((e) => [e.entryId, e]));
+		for (const range of input.edited) {
+			if (range.sourceEntryIds.some((id) => blockByEntry.has(id) || !entries.has(id) || protectedIds.has(id)))
+				continue;
+			for (const id of range.sourceEntryIds) spent.set(id, range);
+		}
+	}
+	if (
+		state.callMarks?.some((t) => t.kind === "message" && t.callGroup) &&
+		totalExpected === messages.length
+	) {
+		let offset = 0;
+		const effective = alignmentEntries.map((entry) => {
+			const start = offset;
+			offset += entry.messages.length;
+			return { ...entry, messages: messages.slice(start, offset) };
+		});
+		for (const range of spentCallRanges(
+			effective,
+			state.callMarks,
+			protectedIds,
+			new Set(blockByEntry.keys()),
+		)) {
+			if (range.sourceEntryIds.every((id) => visibleIds.has(id) && state.reducedEntries.has(id)))
+				for (const id of range.sourceEntryIds) spent.set(id, range);
+		}
+	}
+
 	for (let index = 0; index < messages.length; index += 1) {
 		const message = messages[index];
+		const id = alignment.perIndex[index];
+		owners[out.length] = id ? [id] : [];
+		if (id && cut.has(id)) {
+			if (!markerEmitted) {
+				markerEmitted = true;
+				owners[out.length] = [];
+				out.push({
+					role: "user",
+					content: [{ type: "text", text: state.cut!.marker }],
+					timestamp: message.timestamp,
+				});
+			}
+			continue;
+		}
 		if (index >= totalExpected) {
 			out.push(message);
 			continue;
@@ -351,7 +414,21 @@ export function project(input: {
 			if (emittedBlocks.has(block.blockId)) continue;
 			emittedBlocks.add(block.blockId);
 			if (reducedApplied.has(block.blockId)) continue;
+			owners[out.length] = block.originalBlockIds;
 			out.push(blockMessage(block, message.timestamp));
+			continue;
+		}
+
+		const range = spent.get(entryId);
+		if (range) {
+			omittedEntries.push(entryId);
+			owners[out.length] = range.sourceEntryIds;
+			if (entryId === range.sourceEntryIds[0])
+				out.push({
+					role: "user",
+					content: [{ type: "text", text: range.summary }],
+					timestamp: message.timestamp,
+				});
 			continue;
 		}
 
@@ -372,6 +449,8 @@ export function project(input: {
 			continue;
 		}
 
+		if (message.role === "toolResult")
+			toolSlots.set(entryId, { index: out.length, ordinal, source: message });
 		const marker = `[#${ordinal}] `;
 		if (markedText(message).startsWith(marker)) {
 			out.push(message);
@@ -384,6 +463,8 @@ export function project(input: {
 
 	return {
 		messages: out,
+		owners: owners.slice(0, out.length),
+		toolSlots,
 		appliedBlockIds: applied.map((block) => block.blockId),
 		pendingBlocks: pending,
 		omittedEntries,

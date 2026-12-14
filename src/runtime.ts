@@ -10,6 +10,23 @@
  * when a trigger applies it; `/ctx-flush` can force that trigger.
  */
 
+import { existsSync } from "node:fs";
+import { adopt, replacement, type Replacement } from "./replacement.ts";
+import { SessionJournal, journalPath, inspectJournal, digest } from "./journal.ts";
+import { admitRequest, type Route } from "./admission.ts";
+import type { Admission, CutRecord } from "./store.ts";
+import { stableHints, type PrefixDecision } from "./vendor/step-feedback.js";
+import { PiReader } from "./reader.ts";
+import { pairView, pairProjection, type PairSubmission } from "./vendor/tool-pairs.js";
+import { createRequestPlanner } from "./vendor/application-policy.js";
+import { estimateMessageTokens, weightedText } from "./tokenizer.ts";
+import {
+	createStepFeedback,
+	requestEvidence,
+	planReduction,
+	type ReductionReceipt,
+} from "./vendor/step-feedback.js";
+import { feedbackFor, type FeedbackModel } from "./feedback.ts";
 import { type DynamiteConfig, readConfig } from "./config.ts";
 import {
 	compressWindow,
@@ -18,19 +35,9 @@ import {
 	type Summarizer,
 	type SummaryContext,
 } from "./compressor.ts";
-import { type EntryLike, type MessageLike, sameMessage } from "./entries.ts";
-import {
-	blockReadiness,
-	coveredEntryIds,
-	project,
-	type ProjectionOutcome,
-} from "./projection.ts";
-import {
-	type ContextUsageLike,
-	evaluateTrigger,
-	type QueueTarget,
-	selectTriggerTargets,
-} from "./queue.ts";
+import { type EntryLike, type MessageLike, sameMessage, tagVisibleText } from "./entries.ts";
+import { blockReadiness, coveredEntryIds, project, type ProjectionOutcome } from "./projection.ts";
+import { type ContextUsageLike, type QueueTarget, selectTriggerTargets } from "./queue.ts";
 import {
 	buildSnapshot,
 	candidates as candidateBlocks,
@@ -55,6 +62,7 @@ import {
 	type SessionIdentityInput,
 	type StoreRecord,
 	type TriggerCause,
+	type CursorRecord,
 	totalUsage,
 } from "./store.ts";
 import type { TagTarget } from "./tags.ts";
@@ -70,6 +78,8 @@ export type NotifyLevel = "info" | "warning" | "error";
 
 /** Static host facts, fixed when the extension is loaded. */
 export type HostBase = {
+	/** Production Pi uses SQLite. The detached compatibility harness supplies legacy fixtures. */
+	storage?: "sqlite";
 	/** Host agent dir (the base of `dynamite/`). */
 	agentDir: string;
 	/** Extension version, recorded in the store header. */
@@ -80,6 +90,9 @@ export type HostBase = {
 
 /** Host facts that only exist while a hook or command is running. */
 export type HostView = {
+	feedbackModel?: FeedbackModel;
+	canReduce?: boolean;
+	feedbackScope?: string;
 	session: () => SessionIdentityInput;
 	/** Current host leaf entry id (store anchoring). */
 	leafId: () => string | null;
@@ -95,11 +108,7 @@ export type HostView = {
 	notify: (message: string, level?: NotifyLevel) => void;
 };
 
-export type QueueResult = {
-	/** Queued targets with the label the user/model used. */
-	accepted: { label: string; target: QueueTarget }[];
-	rejected: { label: string; reason: string }[];
-};
+export type QueueResult = ReductionReceipt;
 
 export type CompressionModelAttempt = {
 	summarize: Summarizer;
@@ -177,6 +186,150 @@ const WINDOW_RETRY_COOLDOWN_MS = 10 * 60_000;
 const COMPRESSION_TIMEOUT_MS = 5 * 60_000;
 
 export class DynamiteRuntime {
+	private journal?: SessionJournal;
+	private sessionKey?: string;
+	private delivery?: {
+		snapshot: Snapshot;
+		projected: ProjectionOutcome;
+		added: PrefixDecision[];
+		remove: string[];
+		staged: StoreRecord[];
+		source: string;
+		version?: number;
+		start?: () => void;
+		ready: boolean;
+	};
+
+	private source(snapshot: Snapshot, config: DynamiteConfig) {
+		return digest([
+			snapshot.identity,
+			snapshot.leafId,
+			snapshot.alignmentEntries,
+			[...snapshot.ordinals],
+			config,
+		]);
+	}
+	private prepared?: Admission;
+
+	private storage(session: SessionIdentityInput) {
+		if (this.base.storage !== "sqlite") return undefined;
+		if (this.shutDown) throw Error("Inactive Dynamite Session");
+		const key = JSON.stringify(session);
+		if (this.journal && this.sessionKey !== key)
+			throw Error("Session switched during projection; reopen the session");
+		this.sessionKey = key;
+		this.journal ??= new SessionJournal({ agentDir: this.base.agentDir, ...session }, this.base.version);
+		this.journal.check();
+		return this.journal;
+	}
+
+	/** The transport can still abort after this hook. Do not report a sent request until a response. */
+	lastEstimate?: number;
+	private authorization?: { key: string; nextUser: boolean };
+	authorizeCut(view: HostView, nextUser = false) {
+		const s = this.snapshot(view, this.config(view));
+		this.authorization = { key: JSON.stringify([s.identity, s.leafId]), nextUser };
+	}
+
+	private cutAuthorized(snapshot: Snapshot) {
+		const approval = this.authorization;
+		const leaf = snapshot.leafId ? snapshot.byId.get(snapshot.leafId) : undefined;
+		const approved = (id?: string | null) => approval?.key === JSON.stringify([snapshot.identity, id]);
+		return (
+			approved(snapshot.leafId) ||
+			!!(approval?.nextUser && leaf?.message?.role === "user" && approved(leaf.parentId))
+		);
+	}
+
+	admit(view: HostView, payload: unknown, route: Route) {
+		const delivery = this.delivery;
+		if (!delivery) throw Error("No aligned projection. Start a new session or inspect the sidecar.");
+		const { snapshot, projected } = delivery;
+		const authorized = this.cutAuthorized(snapshot);
+		this.authorization = undefined;
+		const result = admitRequest({
+			payload,
+			route,
+			config: this.config(view),
+			projected,
+			snapshot,
+			authorized,
+			ready: delivery.ready,
+			timestamp: this.now(),
+		});
+		this.lastEstimate = result.tokens;
+		this.requestPrepared(view, result.cut, {
+			tokens: result.tokens,
+			route: JSON.stringify([route.provider, route.model, route.api]),
+		});
+		if (result.cut) {
+			this.planner = createRequestPlanner();
+			this.feedback = createStepFeedback();
+			view.notify(
+				`History Cut: ${result.cut.ids.length} earlier entries searchable; input ~${result.tokens} tokens`,
+				"warning",
+			);
+		}
+		return result.payload;
+	}
+
+	requestPrepared(view: HostView, cut?: CutRecord, metric?: Pick<Admission, "tokens" | "route">) {
+		if (!this.delivery) throw Error("Missing aligned request; reopen the Session and retry");
+		const { snapshot, added, remove, version, source, staged, start } = this.delivery;
+		if (
+			view.leafId() !== snapshot.leafId ||
+			this.storage(view.session()) !== this.journal ||
+			this.journal?.version !== version
+		)
+			throw Error("Session changed during projection");
+		if (this.journal) {
+			const config = this.config(view);
+			if (this.source(this.snapshot(view, config), config) !== source)
+				throw Error("Session content or settings changed during projection. Retry from the current branch.");
+		}
+		const atHostEntryId = snapshot.leafId,
+			timestamp = this.now();
+		const record: Admission = {
+			...metric,
+			type: "admission",
+			id: newRecordId(),
+			request: newRecordId(),
+			timestamp,
+			atHostEntryId,
+			outcome: "prepared",
+		};
+		const batch: StoreRecord[] = [record, ...staged];
+		if (cut) batch.push(cut);
+		if (added.length || remove.length)
+			batch.push({ type: "prefix", id: newRecordId(), timestamp, atHostEntryId, remove, additions: added });
+		this.write(snapshot, batch);
+		this.prepared = record;
+		this.delivery = undefined;
+		if (!cut) start?.();
+	}
+
+	requestFinished(ok: boolean) {
+		const record = this.prepared;
+		this.prepared = undefined;
+		if (record)
+			this.journal?.append([
+				{ ...record, id: newRecordId(), timestamp: this.now(), outcome: ok ? "sent" : "unknown" },
+			]);
+	}
+
+	compression(input: Replacement | { id: string }, view: HostView) {
+		const config = this.config(view);
+		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
+		const snapshot = this.snapshot(view, config);
+		if ("tags" in input && this.inFlight.has(snapshot.path))
+			throw Error("Compression in flight; inspect its result first");
+		const { record, receipt } = replacement(snapshot, input, this.nextBlockId(snapshot), this.now());
+		if (record) this.write(snapshot, [record]);
+		return receipt;
+	}
+
+	private feedback = createStepFeedback();
+	private planner = createRequestPlanner();
 	private readonly notifications = new Map<string, number>();
 	private readonly base: HostBase;
 	/** Set by the host's session-shutdown hook; see `shutdown()`. */
@@ -198,30 +351,39 @@ export class DynamiteRuntime {
 		this.base = base;
 	}
 
+	get agentDir(): string {
+		return this.base.agentDir;
+	}
+
 	/**
-	 * Stops starting new background work and stops notifying. Pi invalidates its
-	 * extension ctx at session shutdown/replacement, so a run that finishes after
-	 * that point must stay on the store and stay silent instead of reaching for a
-	 * ctx the host no longer accepts.
+	 * A detached SQLite writer must never publish a late summary, retry the
+	 * model, or reach for a replaced extension context.
 	 */
 	shutdown(): void {
 		this.shutDown = true;
+		this.delivery = undefined;
+		this.prepared = undefined;
+		this.reads.close();
+		this.journal?.close();
 	}
 
 	// ------------------------------------------------------------------ context
 
 	/** Context hook: returns the messages the provider should receive. */
-	onContext(
-		messages: MessageLike[],
-		view: HostView,
-		startCompression?: CompressionStarter,
-	): MessageLike[] {
+	onContext(messages: MessageLike[], view: HostView, startCompression?: CompressionStarter): MessageLike[] {
+		this.delivery = undefined;
 		const config = this.config(view);
-		if (!config.enabled) return messages;
+		if (!config.enabled) {
+			this.planner = createRequestPlanner();
+			this.feedback = createStepFeedback();
+			return messages;
+		}
 
 		const snapshot = this.snapshot(view, config);
 		const first = this.projectOnce(snapshot, messages);
 		if (!first.aligned) {
+			this.planner = createRequestPlanner();
+			this.feedback = createStepFeedback();
 			this.notifyThrottled(
 				view,
 				"request does not match session entries; projection skipped for this call",
@@ -231,30 +393,152 @@ export class DynamiteRuntime {
 		}
 
 		const survey = surveyFor(snapshot, committedBlocks(snapshot));
-		const decision = evaluateTrigger({
+		const blocks = candidateBlocks(snapshot);
+		const targets = selectTriggerTargets(survey.items);
+		const pairIds = pairProjection(snapshot).ready;
+		let after = first;
+		if (blocks.length || targets.length || pairIds.length) {
+			const state = {
+				...snapshot.state,
+				applied: [...snapshot.state.applied, ...targets],
+				appliedPairIds: new Set([...snapshot.state.appliedPairIds, ...pairIds]),
+				committedBlockIds: adopt(snapshot.state, blocks),
+			};
+			after = this.projectOnce({ ...snapshot, state }, messages);
+		}
+		const profile = feedbackFor(config, view.feedbackModel);
+		const decision = this.planner({
+			scope: JSON.stringify([snapshot.path, view.feedbackModel, view.feedbackScope, config.tokenProfiles]),
+			entries: snapshot.visible,
+			evidence: requestEvidence(snapshot.visible, profile.trustUsage),
+			current: first.messages,
+			after: after.messages,
+			weight: estimateMessageTokens,
+			materialText: weightedText,
+			countText: profile.countText,
 			usage: view.usage(),
-			occupancy: config.threshold,
-			queuedTokens: survey.queuedTokens,
-			queueThresholdTokens: config.queueThresholdTokens,
+			config,
+			blocks,
+			targets,
+			pairIds,
+			queued: survey.queuedTokens,
 		});
 
-		let projected = first.messages;
+		let projected = first;
 		let current = snapshot;
-		if (decision.trigger) {
-			const committed = this.commitTrigger(view, snapshot, decision.cause, survey);
+		const staged: StoreRecord[] = [];
+		// An authorized conversion can use the normal projection machinery
+		// before the provider generates its native call and reasoning records.
+		const converting = this.cutAuthorized(snapshot);
+		if (decision.apply || converting) {
+			// The final payload may still be refused. Stage the trigger with its
+			// prefix and optional History Cut for one Session transaction.
+			const committed = this.commitTrigger(
+				view,
+				snapshot,
+				converting ? "flush" : decision.cause,
+				survey,
+				converting ? undefined : decision.reason,
+				this.journal ? staged : undefined,
+			);
 			if (committed.changed) {
 				// Re-project so the triggering request already carries the substitution.
-				current = this.snapshot(view, config);
+				current = this.snapshot(view, config, staged);
 				const second = this.projectOnce(current, messages);
-				if (second.aligned) projected = second.messages;
+				if (!second.aligned) {
+					this.feedback = createStepFeedback();
+					return messages;
+				}
+				projected = second;
 			}
 		}
 
-		if (startCompression) {
+		const start = () => {
+			if (!startCompression || (this.journal && !current.state.managed)) return;
 			const trigger = startCompression(config, current);
 			if (trigger) void this.startCompression(view, trigger, current);
+		};
+		if (!this.journal) start();
+		// An unbound tail can contain a new input or another extension's output.
+		const alignedCount = current.alignmentEntries.reduce((n, entry) => n + entry.messages.length, 0);
+		if (alignedCount !== messages.length) {
+			this.feedback = createStepFeedback();
+			return projected.messages;
 		}
-		return projected;
+		const applied = projected.appliedBlockIds.map((id) => current.state.blocks.get(id)!);
+		const hidden = coveredEntryIds(applied);
+		for (const id of projected.omittedEntries) hidden.add(id);
+		const proposed = this.feedback({
+			...profile,
+			protectedIds: current.protectedIds,
+			resume: true,
+			pressure: converting ? undefined : decision.pressure,
+			residentTokens: decision.residentTokens,
+			targetReview: converting ? undefined : decision.targetReview,
+			showTokenHints: config.showTokenHints,
+			scope: JSON.stringify([
+				current.identity.sessionId,
+				view.feedbackModel,
+				view.feedbackScope,
+				config.tokenProfiles,
+				projected.appliedBlockIds,
+				[...projectionState(current).reducedBlocks],
+				[...current.state.appliedPairIds],
+			]),
+			entries: current.visible,
+			hidden,
+			pending: new Set([
+				...pairProjection(current).occupied,
+				...current.state.pending.flatMap((t) => (t.kind === "message" ? [t.entryId] : [])),
+			]),
+			remind: config.reviewTools !== false && view.canReduce !== false,
+		});
+		const prior = new Map(current.state.prefix);
+		let changed = false;
+		for (const { entryId } of current.visible) {
+			changed ||= hidden.has(entryId) && prior.has(entryId);
+			if (changed) prior.delete(entryId);
+		}
+		const { hints, added } = stableHints(current.visible, proposed, hidden, prior);
+		const remove = [...current.state.prefix.keys()].filter((id) => !prior.has(id));
+		this.delivery = {
+			snapshot: current,
+			projected,
+			added,
+			remove,
+			staged,
+			source: this.source(current, config),
+			ready: !converting && !decision.apply && !!(targets.length || pairIds.length || blocks.length),
+			version: this.journal?.version,
+			start: this.journal ? start : undefined,
+		};
+		// Apply hints to the aligned request slots without a second full projection.
+		for (const [entryId, hint] of hints) {
+			const slot = projected.toolSlots.get(entryId);
+			if (slot) projected.messages[slot.index] = tagVisibleText(slot.source, `[#${slot.ordinal}] ${hint} `);
+		}
+		return projected.messages;
+	}
+
+	private readonly reads = new PiReader();
+
+	reader(view: HostView, search?: { cursor?: string; includeResident?: boolean }) {
+		const config = this.config(view);
+		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
+		return this.reads.open(this.snapshot(view, config), view, config, search);
+	}
+
+	public pairChange(input: PairSubmission | { id: string }, view: HostView) {
+		const config = this.config(view);
+		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
+		const snapshot = this.snapshot(view, config),
+			pairs = pairView(snapshot);
+		if (!("edits" in input)) return pairs.receipt(input.id) ?? this.compression(input, view);
+		if ([...snapshot.state.blocks.values()].some((b) => b.change?.id === input.id))
+			throw Error("Compression identity reused");
+		const { receipt, record } = pairs.submit(input, this.now());
+		if (record) this.write(snapshot, [record]);
+		return receipt;
 	}
 
 	// ------------------------------------------------------------------- reduce
@@ -267,7 +551,11 @@ export class DynamiteRuntime {
 	): QueueResult {
 		const snapshot = this.snapshot(view, this.config(view));
 		const covered = coveredEntryIds(projectionBlocks(committedBlocks(snapshot)));
-		const accepted: QueueResult["accepted"] = [];
+		const paired = pairProjection(snapshot).occupied;
+		const reserved = candidateBlocks(snapshot).filter((b) => b.change);
+		const changing = new Set(reserved.flatMap((b) => b.change!.replaces));
+		const reservedIds = new Set(reserved.flatMap((b) => b.originalBlockIds));
+		const candidates: QueueResult["accepted"] = [];
 		const rejected: QueueResult["rejected"] = [];
 
 		for (const target of targets) {
@@ -283,22 +571,37 @@ export class DynamiteRuntime {
 						reason:
 							"host summary boundary (/tree navigation or a compaction entry) is never reduced",
 					});
+				else if (reservedIds.has(entryId)) rejected.push({ label, reason: "pending replacement" });
+				else if (paired.has(entryId))
+					rejected.push({ label, reason: "owned by a Tool Pair edit; use ctx_compress to edit it" });
 				else if (covered.has(entryId))
 					rejected.push({ label, reason: "already covered by a compaction block" });
 				// Inside the protected tail the target is accepted but does not count
 				// (docs/ctx-runtime-model.md §4): it becomes actionable once it ages out.
-				else accepted.push({ label, target: { kind: "message", entryId } });
+				else candidates.push({ label, target: { kind: "message", entryId } });
 				continue;
 			}
 			const label = `Compaction:${target.blockId}`;
-			if (snapshot.state.blocks.has(target.blockId))
-				accepted.push({
+			if (
+				snapshot.state.blocks.has(target.blockId) &&
+				!changing.has(target.blockId) &&
+				!snapshot.state.retiredBlockIds.has(target.blockId)
+			)
+				candidates.push({
 					label,
 					target: { kind: "block", blockId: target.blockId },
 				});
 			else rejected.push({ label, reason: "unknown compaction block" });
 		}
 
+		const receipt = planReduction(
+			candidates,
+			rejected,
+			snapshot.state,
+			snapshot.protectedIds,
+			snapshot.alignmentEntries,
+		);
+		const { accepted } = receipt;
 		if (accepted.length > 0) {
 			const record: ReduceRecord = {
 				type: "reduce",
@@ -312,7 +615,7 @@ export class DynamiteRuntime {
 			this.write(snapshot, [record]);
 		}
 
-		return { accepted, rejected };
+		return receipt;
 	}
 
 	// ------------------------------------------------------------- compression
@@ -420,6 +723,7 @@ export class DynamiteRuntime {
 
 				for (const candidate of models) {
 					for (let attempt = 0; attempt < attemptsPerModel; attempt += 1) {
+						if (this.shutDown) return;
 						const outcome = await compressWindow({
 							window,
 							summarizer: candidate.summarize,
@@ -433,6 +737,7 @@ export class DynamiteRuntime {
 							now: () => this.now(),
 							signal: AbortSignal.timeout(COMPRESSION_TIMEOUT_MS),
 						});
+						if (this.shutDown && this.journal) return;
 						finalOutcome = outcome;
 						const usable =
 							outcome.status !== "ok" ||
@@ -625,7 +930,7 @@ export class DynamiteRuntime {
 	 */
 	private nextBlockId(snapshot: Snapshot): number {
 		let highest = 0;
-		for (const record of readRecords(snapshot.path)) {
+		for (const record of this.journal?.records ?? readRecords(snapshot.path)) {
 			if (record.type !== "block") continue;
 			if (record.blockId > highest) highest = record.blockId;
 		}
@@ -636,7 +941,7 @@ export class DynamiteRuntime {
 
 	/**
 	 * `/ctx-flush`: one standard trigger, applied immediately instead of waiting for
-	 * an occupancy or queue limit. It therefore also applies a queued reduce on its
+	 * a pressure trigger or compatible rewrite. It also applies a queued reduce on its
 	 * own; it only refuses when there is nothing at all to apply.
 	 */
 	flush(view: HostView): FlushResult {
@@ -644,10 +949,9 @@ export class DynamiteRuntime {
 		const snapshot = this.snapshot(view, config);
 		const ready = candidateBlocks(snapshot);
 		const survey = surveyFor(snapshot, committedBlocks(snapshot));
-		const applicable = survey.items.filter(
-			(item) => item.countable && item.target.kind === "message",
-		).length;
-		if (ready.length === 0 && applicable === 0) {
+		const applicable = survey.items.filter((item) => item.countable).length;
+		const pairCount = pairProjection(snapshot).ready.length;
+		if (ready.length === 0 && applicable === 0 && !pairCount) {
 			return {
 				ok: false,
 				message:
@@ -657,6 +961,7 @@ export class DynamiteRuntime {
 		const committed = this.commitTrigger(view, snapshot, "flush", survey);
 		if (!committed.changed) return { ok: false, message: "nothing to apply" };
 		const parts: string[] = [];
+		if (pairCount) parts.push(`applied ${pairCount} Tool Pair edit(s)`);
 		if (ready.length > 0)
 			parts.push(
 				`committed ${ready.map((block) => `Compaction:${block.blockId}`).join(", ")}`,
@@ -679,7 +984,13 @@ export class DynamiteRuntime {
 		const lines: string[] = [];
 
 		lines.push(`session ${snapshot.identity.sessionId}`);
-		lines.push(`store ${snapshot.path}`);
+		lines.push(`store ${this.journal?.path ?? snapshot.path}`);
+		if (this.journal) {
+			const state = snapshot.state;
+			lines.push(
+				`projection: ${state.managed ? "managed" : "awaiting first confirmed response"} · ${state.prefix.size} stable results · ${state.cut?.ids.length ?? 0} entries cut (ctx_search / ctx_expand)`,
+			);
+		}
 		lines.push(
 			`turns: current ${snapshot.currentTurn} · steps: current ${snapshot.currentStep} · compressed through step ${snapshot.state.cursor?.compressedThroughStep ?? 0} · candidates cover through step ${this.candidateThroughStep(snapshot, ready)} · compression ${this.inFlight.has(snapshot.path) ? "in flight" : "idle"}`,
 		);
@@ -699,7 +1010,7 @@ export class DynamiteRuntime {
 		const lastTrigger = snapshot.state.cursor?.lastTrigger;
 		if (lastTrigger) {
 			lines.push(
-				`last trigger: ${lastTrigger.cause} · blocks ${lastTrigger.appliedBlockIds.length} · tokensBefore ${lastTrigger.tokensBefore}`,
+				`last trigger: ${lastTrigger.policyReason ?? lastTrigger.cause} · blocks ${lastTrigger.appliedBlockIds.length} · tokensBefore ${lastTrigger.tokensBefore}`,
 			);
 		}
 		lines.push(`models: ${formatTimeline(snapshot.state.runs)}`);
@@ -776,6 +1087,8 @@ export class DynamiteRuntime {
 	 * says so, because it folds every branch, not just one leaf.
 	 */
 	storeReport(sessionId: string): string {
+		const sql = journalPath(this.agentDir, sessionId);
+		if (existsSync(sql)) return describeStore(sql);
 		const files = findStoreFiles(this.base.agentDir, sessionId);
 		if (files.length === 0) {
 			return `no dynamite store for session ${sessionId} under ${dynamiteSessionsRoot(this.base.agentDir)}`;
@@ -815,10 +1128,13 @@ export class DynamiteRuntime {
 		}
 	}
 
-	private snapshot(view: HostView, config: DynamiteConfig): Snapshot {
+	private snapshot(view: HostView, config: DynamiteConfig, staged?: StoreRecord[]): Snapshot {
+		const session = view.session();
+		const journal = this.storage(session);
 		return buildSnapshot({
+			records: staged?.length ? journal?.records.concat(staged) : journal?.records,
 			agentDir: this.base.agentDir,
-			session: view.session(),
+			session,
 			leafId: view.leafId(),
 			fileEntries: view.fileEntries(),
 			contextEntries: view.contextEntries(),
@@ -934,12 +1250,17 @@ export class DynamiteRuntime {
 			visible: snapshot.visible,
 			alignmentEntries: snapshot.alignmentEntries,
 			state: projectionState(snapshot),
+			edited: pairProjection(snapshot).ranges,
 			protectedIds: snapshot.protectedIds,
 			boundaryIds: snapshot.boundaryIds,
 		});
 	}
 
 	private write(snapshot: Snapshot, records: StoreRecord[]): void {
+		if (this.journal) {
+			this.journal.append(records);
+			return;
+		}
 		const header = makeHeader(snapshot.identity, this.base.version, this.now());
 		appendRecords(snapshot.path, records, { header });
 	}
@@ -1063,10 +1384,13 @@ export class DynamiteRuntime {
 		snapshot: Snapshot,
 		cause: TriggerCause,
 		survey: ReturnType<typeof surveyFor>,
+		policyReason?: NonNullable<CursorRecord["lastTrigger"]>["policyReason"],
+		stage?: StoreRecord[],
 	): { changed: boolean; reducedTargets: QueueTarget[]; blockIds: number[] } {
 		const ready = candidateBlocks(snapshot);
 		const reduceTargets = selectTriggerTargets(survey.items);
-		if (ready.length === 0 && reduceTargets.length === 0) {
+		const appliedPairIds = pairProjection(snapshot).ready;
+		if (ready.length === 0 && reduceTargets.length === 0 && !appliedPairIds.length) {
 			return { changed: false, reducedTargets: [], blockIds: [] };
 		}
 
@@ -1097,12 +1421,15 @@ export class DynamiteRuntime {
 			protectedTail: { ...this.config(view).protectedTail },
 			lastTrigger: {
 				cause,
+				...(policyReason ? { policyReason } : {}),
 				tokensBefore: view.usage()?.tokens ?? 0,
 				appliedBlockIds: ready.map((block) => block.blockId),
+				...(appliedPairIds.length ? { appliedPairIds } : {}),
 			},
 		});
 
-		this.write(snapshot, records);
+		if (stage) stage.push(...records);
+		else this.write(snapshot, records);
 		return {
 			changed: true,
 			reducedTargets: reduceTargets,
@@ -1166,7 +1493,7 @@ function formatTimeline(runs: readonly RunRecord[]): string {
 
 /** Store-only view, used for foreign sessions. */
 function describeStore(path: string): string {
-	const state = foldRecords(readRecords(path), null);
+	const state = foldRecords(path.endsWith(".sqlite") ? inspectJournal(path) : readRecords(path), null);
 	const committed = [...state.committedBlockIds].sort((a, b) => a - b);
 	const uncommitted = [...state.blocks.keys()]
 		.filter((id) => !state.committedBlockIds.has(id))
@@ -1184,7 +1511,7 @@ function describeStore(path: string): string {
 		`queue ${state.pending.length} item(s) · applied ${state.applied.length}`,
 	);
 	lines.push(
-		`compressed through step ${state.cursor?.compressedThroughStep ?? 0}${state.cursor?.lastTrigger ? ` · last trigger ${state.cursor.lastTrigger.cause}` : ""}`,
+		`compressed through step ${state.cursor?.compressedThroughStep ?? 0}${state.cursor?.lastTrigger ? ` · last trigger ${state.cursor.lastTrigger.policyReason ?? state.cursor.lastTrigger.cause}` : ""}`,
 	);
 	lines.push(`models: ${formatTimeline(state.runs)}`);
 	const failure = lastFailure(state.runs);

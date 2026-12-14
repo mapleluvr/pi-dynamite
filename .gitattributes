@@ -1,0 +1,2 @@
+src/vendor/*.js text eol=lf
+src/vendor/*.d.ts text eol=lf

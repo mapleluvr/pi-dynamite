@@ -4,6 +4,7 @@
  */
 
 import type { HostView, DynamiteRuntime } from "./runtime.ts";
+import { REDUCE_GUIDANCE, reductionText } from "./vendor/step-feedback.js";
 import { parseTags } from "./tags.ts";
 
 export const CTX_REDUCE_TOOL_NAME = "ctx_reduce";
@@ -25,7 +26,7 @@ export const CTX_REDUCE_PARAMETERS = {
 		},
 		reason: {
 			type: "string",
-			description: "Short reason, shown in the session info.",
+			description: "Optional reason.",
 		},
 	},
 	required: ["tags"],
@@ -33,7 +34,7 @@ export const CTX_REDUCE_PARAMETERS = {
 } as const;
 
 export const CTX_REDUCE_DESCRIPTION =
-	"Queue context messages or finished compaction blocks for removal. Queued items are removed from the next request at the next trigger (a /ctx-flush or the threshold trigger), not immediately. Use it for material you no longer need: finished tool output, superseded plans, or a stale compaction block.";
+	"Queue numbered messages or Compaction:N blocks for removal. " + REDUCE_GUIDANCE;
 
 export type ReduceToolDeps = {
 	runtime: DynamiteRuntime;
@@ -47,7 +48,7 @@ export function createReduceTool(deps: ReduceToolDeps) {
 		label: "Context reduce",
 		description: CTX_REDUCE_DESCRIPTION,
 		promptSnippet:
-			"ctx_reduce — queue messages or compaction blocks for removal from the next request",
+			"ctx_reduce — batch spent tags alongside work; protected tags wait",
 		parameters: CTX_REDUCE_PARAMETERS,
 		execute: async (
 			_toolCallId: string,
@@ -64,25 +65,7 @@ export function createReduceTool(deps: ReduceToolDeps) {
 			}
 
 			const result = deps.runtime.reduce(parsed.targets, "model", deps.view(ctx));
-			const lines: string[] = [];
-			if (result.accepted.length > 0) {
-				lines.push(
-					`queued ${result.accepted.length} item(s): ${result.accepted.map((entry) => entry.label).join(", ")}`,
-				);
-			} else {
-				lines.push("nothing queued");
-			}
-			if (parsed.invalid.length > 0)
-				lines.push(`unparsed: ${parsed.invalid.join(", ")}`);
-			if (result.rejected.length > 0) {
-				lines.push(
-					`rejected: ${result.rejected.map((entry) => `${entry.label} (${entry.reason})`).join(", ")}`,
-				);
-			}
-			lines.push(
-				"Removal happens at the next trigger (occupancy, queue threshold, or /ctx-flush), not in this turn.",
-			);
-			return { content: [{ type: "text", text: lines.join("\n") }], details: undefined };
+			return { content: [{ type: "text", text: reductionText(result, parsed.invalid) }], details: undefined };
 		},
 	};
 }

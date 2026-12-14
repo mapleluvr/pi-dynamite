@@ -1,4 +1,6 @@
-import { Type } from "@earendil-works/pi-ai";
+import { isAbsolute } from "node:path";
+import { Type } from "typebox";
+import { reductionText } from "./src/vendor/step-feedback.js";
 import {
 	compact as piCompact,
 	DEFAULT_COMPACTION_SETTINGS,
@@ -41,6 +43,7 @@ import {
 import { parseTags } from "./src/tags.ts";
 import { openDynamitePanel, type PanelState } from "./src/tui-panel.ts";
 import { searchableMultiSelect, searchableSelect } from "./src/tui-select.ts";
+import { registerContextTools } from "./src/context-tools.ts";
 import { createReduceTool } from "./src/tool.ts";
 import { DYNAMITE_VERSION } from "./src/version.ts";
 
@@ -212,13 +215,13 @@ async function runPanelAction(
 		return;
 	}
 	if (rowId === "resetDefaults") {
-		const path = configPath(getAgentDir());
+		const path = configPath(runtime.agentDir);
 		const ok = await ctx.ui.confirm(
 			"Reset pi-dynamite settings?",
 			`Rewrite ${path} with the built-in defaults.`,
 		);
 		if (!ok) return;
-		writeConfig(getAgentDir(), DEFAULT_CONFIG);
+		writeConfig(runtime.agentDir, DEFAULT_CONFIG);
 		notify(ctx, "dynamite: settings reset to defaults");
 	}
 }
@@ -231,7 +234,7 @@ async function openPanelTui(
 	ctx: ExtensionCommandContext,
 	runtime: DynamiteRuntime,
 ): Promise<void> {
-	const agentDir = getAgentDir();
+	const { agentDir } = runtime;
 	let state: Partial<PanelState> | undefined;
 	while (true) {
 		const view = viewFrom(ctx);
@@ -279,7 +282,7 @@ async function openPanelDialog(
 	ctx: ExtensionCommandContext,
 	runtime: DynamiteRuntime,
 ): Promise<void> {
-	const agentDir = getAgentDir();
+	const { agentDir } = runtime;
 	while (true) {
 		const config = runtime.config(viewFrom(ctx));
 		const entries = panelCategories(config).flatMap((category) =>
@@ -316,7 +319,7 @@ async function openPanel(
 	runtime: DynamiteRuntime,
 ): Promise<void> {
 	if (!ctx.hasUI) {
-		notify(ctx, `Configuration file: ${configPath(getAgentDir())}`);
+		notify(ctx, `Configuration file: ${configPath(runtime.agentDir)}`);
 		return;
 	}
 	// The two-pane panel is a custom component and needs a terminal; other hosts
@@ -341,21 +344,13 @@ async function queueReduction(
 		return;
 	}
 	const result = runtime.reduce(parsed.targets, "user", viewFrom(ctx));
-	const parts: string[] = [];
-	if (result.accepted.length > 0)
-		parts.push(
-			`queued ${result.accepted.length} item(s): ${result.accepted.map((entry) => entry.label).join(", ")}`,
-		);
-	if (parsed.invalid.length > 0)
-		parts.push(`unparsed: ${parsed.invalid.join(", ")}`);
-	for (const rejected of result.rejected)
-		parts.push(`${rejected.label}: ${rejected.reason}`);
-	if (result.accepted.length === 0) parts.push("nothing queued");
-	else parts.push("applies at the next trigger (/ctx-flush or threshold)");
+	const timing = result.accepted.length
+		? " · eligible items batch across requests; /ctx-flush applies ready work now"
+		: "";
 	notify(
 		ctx,
-		parts.join(" · "),
-		result.accepted.length > 0 ? "info" : "warning",
+		reductionText(result, parsed.invalid) + timing,
+		result.rejected.length || parsed.invalid.length ? "warning" : "info",
 	);
 }
 
@@ -482,20 +477,77 @@ function notifyThrottled(
 }
 
 export default function dynamite(pi: ExtensionAPI): void {
+	registerDynamite(pi, getAgentDir());
+}
+
+/** An explicit host profile separates Dynamite data without relocating Pi credentials. */
+export function registerDynamite(
+	pi: ExtensionAPI,
+	agentDir: string,
+	verifyRequest?: (ctx: ExtensionContext) => void,
+): void {
+	if (!isAbsolute(agentDir)) throw new Error("Dynamite profile requires an absolute directory");
 	const runtime = new DynamiteRuntime({
-		agentDir: getAgentDir(),
+		agentDir,
 		version: DYNAMITE_VERSION,
+		storage: "sqlite",
 	});
 
 	pi.on("session_shutdown", () => {
-		// After this point Pi rejects the captured extension ctx; background
-		// compression must finish silently into the store instead of notifying.
+		// Close the Session lease; a late compressor cannot publish through it.
 		runtime.shutdown();
 	});
 
+	let failure: string | undefined;
+	let managed = false;
+	pi.registerCommand("ctx-takeover", {
+		description: "Authorize one local history cut on this branch (no auxiliary model). /ctx-takeover cut",
+		handler: async (args, ctx) => {
+			if (args.trim() !== "cut") {
+				notify(
+					ctx,
+					"/ctx-takeover cut permits truncating early context on your next request. Original Session entries stay searchable. No automatic retry or generation.",
+				);
+				return;
+			}
+			runtime.authorizeCut(viewFrom(ctx), true);
+			notify(
+				ctx,
+				"History Cut authorized for the next request on this branch. Submit your next input when ready.",
+			);
+		},
+	});
+	pi.on("before_provider_request", (event, ctx) => {
+		try {
+			verifyRequest?.(ctx);
+			if (!managed) return;
+			if (failure) throw Error(failure);
+			if (!ctx.model) throw Error("Select a model with a known input allowance");
+			const { provider, id: model, api, contextWindow, maxTokens } = ctx.model;
+			return runtime.admit(viewFrom(ctx), event.payload, { provider, model, api, contextWindow, maxTokens });
+		} catch (error) {
+			ctx.abort();
+			notify(ctx, "Dynamite blocked this request: " + describe(error), "error");
+		}
+	});
+	pi.on("message_end", (event) => {
+		if (event.message.role === "assistant")
+			runtime.requestFinished(!["aborted", "error"].includes(event.message.stopReason));
+	});
 	pi.on("context", (event, ctx) => {
+		failure = undefined;
+		managed = true;
 		const view = viewFrom(ctx);
 		try {
+			verifyRequest?.(ctx);
+			managed = runtime.config(view).enabled;
+			if (ctx.model) {
+				const { provider, id: model, api } = ctx.model;
+				view.feedbackModel = { provider, model, api };
+			}
+			const active = pi.getActiveTools();
+			view.canReduce = active.includes("ctx_reduce");
+			view.feedbackScope = JSON.stringify([ctx.getSystemPrompt(), active]);
 			const messages = runtime.onContext(
 				event.messages,
 				view,
@@ -515,11 +567,13 @@ export default function dynamite(pi: ExtensionAPI): void {
 			// its structural message type only narrows the fields it inspects.
 			return { messages: messages as typeof event.messages };
 		} catch (error) {
+			failure = describe(error);
 			notify(ctx, `dynamite context projection failed: ${describe(error)}`, "error");
 			return undefined;
 		}
 	});
 
+	registerContextTools(pi, runtime, viewFrom);
 	pi.registerTool({
 		...createReduceTool({
 			runtime,
