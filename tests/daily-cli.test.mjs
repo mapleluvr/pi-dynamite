@@ -1,0 +1,653 @@
+// Native Pi, no personal profile. Provider, user and tool inputs are local fixtures.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { start, respond, chat as chatReply } from "./wire/provider.mjs";
+import { protocolFixture } from "./wire/protocol-fixture.mjs";
+import { inspectJournal, journalPath } from "../src/journal.ts";
+
+const root = resolve(import.meta.dirname, "..");
+const pkg = process.env.DY_TEST_PACKAGE || root;
+const responses = "openai-responses",
+	chat = "openai-completions";
+const image = ["read", { path: "shot.png" }];
+const read = ["read", { path: "source.txt" }];
+
+async function setup(t, api, actions, native = false, tour = []) {
+	const cwd = mkdtempSync(join(tmpdir(), "dy-native-"));
+	const agent = join(cwd, "agent"),
+		sessions = join(cwd, "sessions"),
+		session = join(sessions, "active.jsonl");
+	const transport = protocolFixture(api);
+	const service = await start({
+		actions,
+		reply: tour.length
+			? (res, n, call, usage) => {
+					const step = tour[Math.floor((n - 1) / 2)];
+					const reply = protocolFixture(step)?.reply ?? (step === chat ? chatReply : respond);
+					reply(res, n, call, usage, true);
+				}
+			: transport?.reply,
+		encrypted: api === responses,
+		syntheticUsage: true,
+		observe(body) {
+			const history = JSON.stringify(body.input ?? body.messages ?? body.contents);
+			return {
+				model: body.model,
+				layout: body.contents ? "contents" : body.input ? "input" : body.messages ? "messages" : undefined,
+				readResults: history.split("SOURCE_572").length - 1,
+				copies: history.split("TASK_572").length - 1,
+				reasoning: history.includes("opaque-"),
+				image: history.includes("data:image/") || history.includes("iVBORw0KGgoAAA"),
+				signed: history.includes("Zml4dHVyZQ==") || history.includes("opaque-"),
+				prompt: JSON.stringify(body.system ?? body.systemInstruction ?? body.input ?? "").length,
+				result: history.includes("SOURCE_572"),
+				archive: history.includes("PAST_572"),
+				cut: history.includes("<earlier-history>"),
+				foreignTail: history.includes("RETAINED_572"),
+				reread: history.includes("FOSSIL_572"),
+				withdrawn: history.includes("withdrew the pending task"),
+				dig: body.tools?.some((tool) => (tool.name ?? tool.function?.name) === "ctx_dig"),
+			};
+		},
+	});
+	let child;
+	t.after(async () => {
+		if (child && child.exitCode === null && !child.signalCode) {
+			child.kill();
+			await once(child, "close").catch(() => {});
+		}
+		service.stop();
+		rmSync(cwd, { recursive: true, force: true });
+	});
+	mkdirSync(join(agent, "dynamite"), { recursive: true });
+	mkdirSync(sessions);
+	const provider = native ? "openai" : "localtest",
+		model = transport?.model ?? "gpt-6.3-astra";
+	const profile = (extras, policy = {}) =>
+		writeFileSync(
+			join(agent, "dynamite/config.json"),
+			JSON.stringify({ ...policy, tokenProfiles: [{ api, provider, model, ...extras }] }),
+		);
+	writeFileSync(
+		join(cwd, "shot.png"),
+		Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+			"base64",
+		),
+	);
+	writeFileSync(join(cwd, "source.txt"), "SOURCE_572");
+	writeFileSync(
+		join(agent, "settings.json"),
+		JSON.stringify({
+			packages: [pkg],
+			transport: "sse",
+			compaction: { enabled: false },
+			retry: { enabled: false },
+			lastChangelogVersion: "1.10.0",
+		}),
+	);
+	writeFileSync(
+		join(agent, "models.json"),
+		JSON.stringify({
+			providers: {
+				[provider]: {
+					api,
+					apiKey: transport?.key ?? "fixture-only",
+					baseUrl: native ? "https://api.openai.com/v1" : service.url,
+					models: [
+						{ id: model, reasoning: true, input: ["text", "image"], contextWindow: 272000, maxTokens: 128000 },
+						{ id: "gpt-4o", input: ["text", "image"], contextWindow: 128000, maxTokens: 16384 },
+					],
+				},
+			},
+		}),
+	);
+	const env = {
+		HOME: cwd,
+		USERPROFILE: cwd,
+		LOCALAPPDATA: join(cwd, "local"),
+		APPDATA: join(cwd, "app"),
+		PI_OFFLINE: "1",
+		DO_NOT_TRACK: "1",
+	};
+	for (const k of ["PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP"]) env[k] = process.env[k];
+	// Exercise the stock route policy without contacting an external provider.
+	writeFileSync(
+		join(cwd, "local.mjs"),
+		`import net from 'node:net';
+	const connect = net.Socket.prototype.connect;
+	net.Socket.prototype.connect = function(...args) {
+		const opts = Array.isArray(args[0]) ? args[0][0] : args[0];
+		if (opts.host !== '127.0.0.1') throw Error('non-test socket');
+		return connect.apply(this,args);
+	};
+	`,
+	);
+	writeFileSync(
+		join(cwd, "insert.ts"),
+		`import {existsSync} from 'node:fs';
+	const local = globalThis.fetch;
+	globalThis.fetch=(input,options)=>{
+		const url=new URL(input.url ?? input);
+		if(url.origin==='https://api.openai.com') return local(${JSON.stringify(new URL(service.url).origin)}+url.pathname,options);
+		if(url.hostname!=='127.0.0.1')throw Error('non-test fetch');
+		return local(input,options);
+	};
+	export default function(pi){pi.on('before_agent_start',e=>{
+		if(existsSync('insert') && e.messageType==='custom')return {message:{customType:'intercom',content:'UNRELATED',display:false}};
+	})}`,
+	);
+	const tourRoute = (api) => ({ provider: "tour-" + api, model: protocolFixture(api)?.model ?? "gpt-4o", api });
+	if (tour.length) {
+		const settings = join(agent, "models.json");
+		const catalog = JSON.parse(readFileSync(settings, "utf8"));
+		const tokenProfiles = [];
+		const policy = { encoding: "o200k_base", trustReasoningOutput: true, imageReserveTokens: 4096 };
+		tokenProfiles.push({ provider, api, model, ...policy });
+		for (const step of new Set(tour.slice(1))) {
+			const route = tourRoute(step);
+			catalog.providers[route.provider] = {
+				api: step,
+				apiKey: protocolFixture(step)?.key ?? "fixture-only",
+				baseUrl: service.url,
+				models: [
+					{
+						id: route.model,
+						reasoning: true,
+						input: ["text", "image"],
+						contextWindow: 272000,
+						maxTokens: 128000,
+					},
+				],
+			};
+			tokenProfiles.push({ ...route, ...policy });
+		}
+		writeFileSync(settings, JSON.stringify(catalog));
+		writeFileSync(join(agent, "dynamite/config.json"), JSON.stringify({ tokenProfiles }));
+	}
+	const launch = (...args) =>
+		spawn(
+			process.execPath,
+			[
+				"--import",
+				"./local.mjs",
+				join(root, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
+				"--offline",
+				"--agent-dir",
+				agent,
+				"--no-mcp",
+				"--no-approve",
+				"--no-skills",
+				"--no-context-files",
+				"--model",
+				provider + "/" + model,
+				"--session-dir",
+				sessions,
+				"--session",
+				session,
+				"-e",
+				join(cwd, "insert.ts"),
+				...args,
+			],
+			{ env, cwd, timeout: 35000 },
+		);
+	async function open() {
+		child = launch("--mode", "rpc");
+		let stderr = "";
+		child.stderr.on("data", (s) => (stderr += s));
+		const events = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+		const notices = [];
+		async function until(done) {
+			for (;;) {
+				const raw = await events.next();
+				assert(!raw.done, JSON.stringify({ stderr, notices }));
+				const e = JSON.parse(raw.value);
+				if (e.method === "notify") notices.push(e.message);
+				if (e.type === "message_end" && e.message.errorMessage)
+					notices.push(e.message.errorMessage.slice(0, 400));
+				if (e.type === "extension_error" || e.success === false) throw Error(JSON.stringify(e));
+				if (done(e)) return e;
+			}
+		}
+		const send = (type, message) => child.stdin.write(JSON.stringify({ type, message }) + "\n");
+		send("get_commands");
+		const commands = (await until((e) => e.command === "get_commands")).data.commands;
+		assert(
+			commands.some((c) => c.name === "ctx-continue"),
+			stderr,
+		);
+		assert.doesNotMatch(stderr, /Host-provided extension packages/);
+		return {
+			notices,
+			async changeApi(step) {
+				const route = tourRoute(step);
+				await this.select(route.model, route.provider);
+			},
+			async select(modelId, selected = provider) {
+				child.stdin.write(JSON.stringify({ type: "set_model", provider: selected, modelId }) + "\n");
+				await until((e) => e.command === "set_model");
+			},
+			async prompt(message, notice) {
+				send("prompt", message);
+				await until((e) =>
+					notice ? e.method === "notify" && e.message.includes(notice) : e.type === "agent_end",
+				);
+				service.check();
+			},
+			async close() {
+				// Separate the Windows native RPC close race from request observations.
+				await delay(500);
+				child.stdin.end();
+				assert.equal((await once(child, "close"))[0], 0, stderr);
+			},
+		};
+	}
+	const entries = () =>
+		readFileSync(session, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+	const journal = () => inspectJournal(journalPath(agent, entries()[0].id));
+	return { open, rows: service.rows, profile, cwd, sessions, entries, journal, launch };
+}
+
+for (const api of [responses, chat]) {
+	test(api + ": ordinary Pi, no tokenProfiles, archaeology then read source and screenshot", async (t) => {
+		const f = await setup(t, api, [["ctx_dig", {}], read, image], true);
+		const timestamp = new Date().toISOString();
+		writeFileSync(
+			join(f.sessions, "prior.jsonl"),
+			[
+				{ type: "session", id: randomUUID(), version: 3, cwd: f.cwd, timestamp },
+				{
+					type: "message",
+					id: "u",
+					parentId: null,
+					timestamp,
+					message: { role: "user", content: "PAST_572", timestamp: Date.now() },
+				},
+			]
+				.map((x) => JSON.stringify(x))
+				.join("\n") + "\n",
+		);
+		const pi = await f.open();
+		await pi.prompt("/ctx-check", "Usage Delta");
+		assert.match(pi.notices.at(-1), /inline image reserve: 8192/);
+		assert.equal(f.rows.length, 0);
+		await pi.prompt("/ctx-dig");
+		assert.equal(f.rows.length, 4, JSON.stringify([pi.notices, f.entries().at(-1).message?.errorMessage]));
+		const final = f.rows.at(-1);
+		assert(final.archive && final.result && final.image && final.dig);
+		assert.equal(final.reasoning, api === responses);
+		assert.equal(f.entries().at(-1).message.stopReason, "stop");
+		await pi.close();
+	});
+	test(api + ": stop after read, reopen, bind configuration and continue once", async (t) => {
+		const f = await setup(t, api, [api === responses ? read : image]);
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		assert.equal(f.rows.length, 1);
+		assert(
+			pi.notices.some(
+				(m) =>
+					m.includes(api === responses ? "[REASONING/continuation]" : "[MEDIA/continuation]") &&
+					m.includes("read"),
+			),
+			JSON.stringify(pi.notices),
+		);
+		const [pause] = f.journal().filter((e) => e.type === "pause");
+		assert.equal(pause.phase, "continuation");
+		assert(!/TASK_572|data:image|SOURCE_572/.test(JSON.stringify(pause)));
+		await pi.prompt("NEW_TASK", "New input not submitted");
+		await pi.close();
+		f.profile({ trustReasoningOutput: true, imageReserveTokens: 8192 });
+		const again = await f.open();
+		assert(
+			again.notices.some((x) => x.includes("/ctx-continue")),
+			JSON.stringify(again.notices),
+		);
+		await again.prompt("/ctx-continue");
+		assert.equal(f.rows.length, 2, JSON.stringify(again.notices));
+		assert.equal(f.rows[1].copies, 1);
+		assert(api === responses ? f.rows[1].reasoning && f.rows[1].result : f.rows[1].image);
+		await again.prompt("/ctx-continue", "NO_PENDING");
+		assert.equal(f.rows.length, 2);
+		const messages = f
+			.entries()
+			.map((e) => e.message)
+			.filter(Boolean);
+		assert.equal(messages.filter((m) => m.role === "user").length, 1);
+		assert.equal(messages.filter((m) => m.role === "toolResult" && m.toolName === "read").length, 1);
+		assert.deepEqual(
+			messages.filter((m) => m.role === "assistant").map((m) => m.stopReason),
+			["toolUse", "aborted", "stop"],
+		);
+		await again.close();
+	});
+}
+
+test("invalid route profile holds the task locally until repaired, then continues once", async (t) => {
+	const f = await setup(t, chat, [undefined]);
+	f.profile({ encoding: "typo", hardInputTokens: 30000 });
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	assert.equal(f.rows.length, 0);
+	assert(pi.notices.some((s) => s.includes("[PROFILE/input]")));
+	f.profile({ encoding: "o200k_base", hardInputTokens: 30000 });
+	await pi.prompt("/ctx-continue");
+	assert.equal(f.rows.length, 1, JSON.stringify(pi.notices));
+	assert.equal(f.rows[0].copies, 1);
+	await pi.close();
+});
+
+test("one running Pi switches across five APIs, keeps call results and drops foreign signatures", async (t) => {
+	const tour = [
+		responses,
+		chat,
+		"anthropic-messages",
+		"google-generative-ai",
+		"openai-codex-responses",
+		responses,
+	];
+	const f = await setup(
+		t,
+		responses,
+		tour.flatMap((_, i) => [i === 1 ? image : read, undefined]),
+		false,
+		tour,
+	);
+	const pi = await f.open();
+	for (const [i, step] of tour.entries()) {
+		if (i) await pi.changeApi(step);
+		await pi.prompt(i ? "Next check " + i : "TASK_572");
+		assert.equal(f.rows.length, 2 * (i + 1), JSON.stringify(pi.notices));
+		const [first, last] = f.rows.slice(-2);
+		assert.equal(first.signed, false, step);
+		assert.equal(last.signed, step !== chat, step);
+		assert.equal(
+			last.layout,
+			step === chat || step === "anthropic-messages"
+				? "messages"
+				: step === "google-generative-ai"
+					? "contents"
+					: "input",
+		);
+		assert.equal(last.copies, 1);
+		assert.equal(last.readResults, Math.max(1, i));
+		assert.equal(last.image, i >= 1);
+	}
+	await pi.close();
+	assert.deepEqual(
+		f
+			.entries()
+			.filter((e) => e.message?.stopReason === "toolUse")
+			.map((e) => e.message.api),
+		tour,
+	);
+	assert.equal(f.entries().filter((e) => e.message?.role === "toolResult").length, tour.length);
+});
+test("a pending continuation can switch model, using the new allowance and original image", async (t) => {
+	const f = await setup(t, chat, [image]);
+	f.profile({ model: "gpt-4o", imageReserveTokens: 8192 });
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	assert.equal(f.rows.length, 1);
+	assert(pi.notices.some((m) => m.includes("[MEDIA/continuation]")));
+	await pi.select("gpt-4o");
+	assert.equal(f.rows.length, 1);
+	await pi.prompt("/ctx-check", "inline image reserve: 8192");
+	assert.match(pi.notices.at(-1), /gpt-4o.*8192/);
+	await pi.prompt("/ctx-continue");
+	assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
+	assert.equal(f.rows[1].model, "gpt-4o");
+	assert.equal(f.rows[1].copies, 1);
+	assert(f.rows[1].image);
+	assert.equal(f.entries().filter((e) => e.message?.role === "toolResult").length, 1);
+	await pi.close();
+});
+
+test("unknown hidden insertion cannot borrow a cut; cancellation is visible to the next request", async (t) => {
+	const f = await setup(t, responses, [read]);
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	f.profile({ trustReasoningOutput: true });
+	await pi.prompt("/ctx-takeover cut", "authorized");
+	writeFileSync(join(f.cwd, "insert"), "");
+	await pi.prompt("/ctx-continue");
+	assert.equal(f.rows.length, 1);
+	assert(pi.notices.some((m) => m.includes("[CHANGED]")));
+	await pi.prompt("/ctx-continue", "[CHANGED]");
+	await pi.prompt("/ctx-cancel", "[WITHDRAWN]");
+	assert.equal(f.rows.length, 1);
+	await pi.prompt("FRESH");
+	assert.equal(f.rows.length, 2);
+	assert(f.rows.at(-1).withdrawn);
+	await pi.close();
+});
+
+test("a known missing prerequisite does not pile up continuation requests or run the tool twice", async (t) => {
+	const f = await setup(t, responses, [read]);
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	const before = f.entries().length;
+	await pi.prompt("/ctx-continue", "[REASONING/continuation]");
+	assert.equal(f.rows.length, 1);
+	assert.equal(f.entries().length, before);
+	f.profile({ trustReasoningOutput: true });
+	await pi.prompt("/ctx-continue");
+	assert.equal(f.rows.length, 2);
+	assert.equal(f.rows[1].copies, 1);
+	assert(f.rows[1].result);
+	assert.equal(f.entries().filter((e) => e.message?.role === "toolResult").length, 1);
+	await pi.close();
+});
+
+test("a transport failure after dispatch never grants continuation", async (t) => {
+	const f = await setup(t, responses, [new Error("provider unavailable")]);
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	assert.equal(f.rows.length, 1);
+	assert.equal(
+		f
+			.journal()
+			.filter((e) => e.type === "admission")
+			.at(-1).outcome,
+		"unknown",
+	);
+	assert(!f.journal().some((e) => e.type === "pause"));
+	await pi.prompt("/ctx-continue", "[UNKNOWN]");
+	assert.equal(f.rows.length, 1);
+	await pi.close();
+});
+
+test("a stopped dig may carry existing evidence, but continuing cannot reopen access", async (t) => {
+	const f = await setup(t, responses, [["ctx_dig", {}]]);
+	const timestamp = new Date().toISOString();
+	writeFileSync(
+		join(f.sessions, "prior.jsonl"),
+		[
+			{ type: "session", id: randomUUID(), version: 3, cwd: f.cwd, timestamp },
+			{
+				type: "message",
+				id: "u",
+				parentId: null,
+				timestamp,
+				message: { role: "user", content: "PAST_572", timestamp: Date.now() },
+			},
+		]
+			.map((x) => JSON.stringify(x))
+			.join("\n") + "\n",
+	);
+	const pi = await f.open();
+	await pi.prompt("/ctx-dig");
+	assert.equal(f.rows.length, 1);
+	assert(f.rows[0].dig);
+	const before = f.entries().length;
+	await pi.prompt("/ctx-dig alternate", "[PENDING]");
+	assert.equal(f.entries().length, before);
+	f.profile({ trustReasoningOutput: true });
+	await pi.prompt("/ctx-continue");
+	assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
+	assert(f.rows[1].archive && !f.rows[1].dig);
+	await pi.close();
+});
+
+test("reopening a changed result cannot resume with the same entry IDs", async (t) => {
+	const f = await setup(t, chat, [image]);
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	await pi.close();
+	const lines = f.entries();
+	lines.find((e) => e.message?.role === "toolResult").message.content = [{ type: "text", text: "replacement" }];
+	writeFileSync(join(f.sessions, "active.jsonl"), lines.map((e) => JSON.stringify(e)).join("\n") + "\n");
+	const again = await f.open();
+	await again.prompt("/ctx-continue", "[CHANGED]");
+	assert.equal(f.rows.length, 1);
+	await again.close();
+});
+
+for (const api of [responses, chat, "anthropic-messages", "google-generative-ai", "openai-codex-responses"]) {
+	test(api + ": resume foreign calls, authorize cut once, reopen and expand original #3", async (t) => {
+		const expand = ["ctx_expand", { tag: 3, tokenLimit: 512 }];
+		const f = await setup(t, api, [undefined, expand, expand, undefined]);
+		f.profile(
+			{ encoding: "o200k_base", trustReasoningOutput: true, imageReserveTokens: 8192 },
+			{ threshold: { mode: "tokens", tokens: 35000 }, protectedTail: { steps: 3, tokens: 4000 } },
+		);
+		const timestamp = new Date().toISOString();
+		const seed = [{ type: "session", id: randomUUID(), version: 3, cwd: f.cwd, timestamp }];
+		function add(message) {
+			seed.push({
+				type: "message",
+				id: "mx" + seed.length,
+				parentId: seed.at(-1).type === "session" ? null : seed.at(-1).id,
+				timestamp,
+				message: { timestamp: Date.now(), ...message },
+			});
+		}
+		add({ role: "user", content: "Prior task" });
+		for (let i = 0; i < 13; i++) {
+			const id = "old:" + i + "." + "x".repeat(44) + "|fc_origin";
+			add({
+				role: "assistant",
+				api: api === chat ? responses : chat,
+				provider: "other",
+				model: "different",
+				stopReason: "toolUse",
+				usage: { input: 4000, output: 140, cacheRead: 0, cacheWrite: 0, totalTokens: 4140 },
+				content: [
+					{ type: "text", text: "check " + i, textSignature: "old-text-id-" + i },
+					{ type: "toolCall", id, name: "read", arguments: { path: "file" + i } },
+				],
+			});
+			add({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "read",
+				isError: false,
+				content: [
+					{
+						type: "text",
+						text: (i === 0 ? "FOSSIL_572" : i === 12 ? "RETAINED_572" : "") + " material".repeat(3900),
+					},
+				],
+			});
+		}
+		const original = seed.map((x) => JSON.stringify(x)).join("\n") + "\n";
+		const file = join(f.sessions, "active.jsonl");
+		writeFileSync(file, original);
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		assert.equal(f.rows.length, 0);
+		assert(
+			pi.notices.some((m) => m.includes("[TAKEOVER/input]")),
+			JSON.stringify(pi.notices),
+		);
+		await pi.prompt("/ctx-takeover cut", "authorized");
+		await pi.prompt("/ctx-continue");
+		assert.equal(f.rows.length, 1, JSON.stringify(pi.notices));
+		await pi.close();
+		const again = await f.open();
+		await again.prompt("Read the original evidence");
+		assert.equal(f.rows.length, 4, JSON.stringify(again.notices));
+		// This cold reader has bounded indexing. The first page may be pending.
+		const pages = f
+			.entries()
+			.filter((e) => e.message?.toolName === "ctx_expand")
+			.map((e) => JSON.parse(e.message.content[0].text));
+		assert.equal(pages.length, 2);
+		assert.equal(pages[0].version, pages[1].version);
+		assert(pages.every((p) => p.id === "entry:mx3" && p.tokenCount <= 512));
+		if (!pages[0].text) assert.equal(pages[0].complete, false);
+		assert(pages[1].text.includes("FOSSIL_572"));
+		assert(f.rows.every((x) => x.cut && x.foreignTail && x.copies === 1));
+		assert.deepEqual(
+			f.rows.map((x) => x.reread),
+			[false, false, !!pages[0].text, true],
+		);
+		assert(readFileSync(file, "utf8").startsWith(original));
+		await again.close();
+	});
+}
+for (const api of ["anthropic-messages", "google-generative-ai", "openai-codex-responses"]) {
+	test(api + ": real SDK sends signed tools, screenshot and restart to loopback", async (t) => {
+		const f = await setup(t, api, [read, image, undefined]);
+		f.profile({ encoding: "o200k_base", trustReasoningOutput: true, imageReserveTokens: 4096 });
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		assert.equal(f.rows.length, 3, JSON.stringify(pi.notices));
+		const last = f.rows.at(-1);
+		assert(last.result && last.image && last.signed && last.prompt > 20, JSON.stringify(last));
+		assert.equal(f.entries().at(-1).message.stopReason, "stop");
+		await pi.close();
+		const again = await f.open();
+		await again.prompt("NEXT");
+		assert.equal(f.rows.length, 4, JSON.stringify(again.notices));
+		assert.equal(f.rows.at(-1).copies, 1);
+		assert(f.rows.at(-1).result && f.rows.at(-1).image && f.rows.at(-1).signed);
+		assert.equal(f.entries().filter((e) => e.message?.role === "toolResult").length, 2);
+		await again.close();
+	});
+	test(api + ": stop before a second request without evidence for the signed result", async (t) => {
+		const f = await setup(t, api, [read]);
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		assert.equal(f.rows.length, 1, JSON.stringify(pi.notices));
+		assert(
+			pi.notices.some((s) => s.includes("[REASONING/continuation]")),
+			JSON.stringify(pi.notices),
+		);
+		await pi.close();
+	});
+}
+for (const mode of ["print", "json"])
+	test(mode + ": stable refusal on stderr, stdout retains its native format", async (t) => {
+		const f = await setup(t, "google-vertex", []);
+		const pi = f.launch(...(mode === "json" ? ["--mode", "json"] : ["--print"]), "TASK_572");
+		let stderr = "",
+			stdout = "";
+		pi.stdout.on("data", (s) => (stdout += s));
+		pi.stderr.on("data", (s) => (stderr += s));
+		pi.stdin.end();
+		// Pi 1.10 reports aborts through the event stream in JSON mode.
+		assert.equal((await once(pi, "close"))[0], mode === "json" ? 0 : 1);
+		assert.equal(f.rows.length, 0);
+		assert.match(stderr, /\[PROTOCOL\/input\].*\/model/);
+		assert.doesNotMatch(stdout, /\[PROTOCOL\/input\]/);
+		if (mode === "json") {
+			const events = stdout
+				.trim()
+				.split(/\r?\n/)
+				.map((s) => JSON.parse(s));
+			assert(events.some((e) => e.type === "message_end" && e.message?.stopReason === "aborted"));
+			assert(events.some((e) => e.type === "agent_end"));
+		} else assert.doesNotMatch(stdout, /Dynamite/);
+	});

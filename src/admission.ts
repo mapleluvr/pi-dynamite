@@ -10,12 +10,96 @@ import { newRecordId, type CutRecord } from "./store.ts";
 
 export const MARKER =
 	"<earlier-history>Earlier history omitted. Use ctx_search to locate evidence and ctx_expand to read the original by version or tag.</earlier-history>";
-export type Route = FeedbackModel & { contextWindow: number; maxTokens: number };
-type Item = Record<string, unknown>;
+export type Route = FeedbackModel & { contextWindow: number; maxTokens: number; baseUrl?: string };
+import {
+	anthropic,
+	chat,
+	google,
+	historyField,
+	groups,
+	checkPairs,
+	codexEfforts,
+	object,
+	hasGoogleId,
+	sanitizeSurrogates,
+	type Item,
+	type Part,
+} from "./transcript.ts";
 type Counter = (text: string) => number | undefined;
-type Part = { wire: Item; weight: number; index: number };
-const object = (v: unknown): v is Item => !!v && typeof v === "object" && !Array.isArray(v);
 const positive = (x: unknown): x is number => typeof x === "number" && Number.isSafeInteger(x) && x > 0;
+
+export class AdmissionError extends Error {
+	readonly code: string;
+	constructor(code: string, message: string) {
+		super(message);
+		this.code = code;
+	}
+}
+
+// No network lookup. An OpenAI-compatible API or a familiar model ID alone
+// says nothing about an endpoint's accounting. Do not log URLs/credentials.
+export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: string) {
+	const matches = config.tokenProfiles?.filter(
+		(p) => p.provider === route.provider && p.model === route.model && p.api === route.api,
+	);
+	const profile = matches?.length === 1 ? matches[0] : undefined;
+	const url = route.baseUrl?.replace(/\/$/, "");
+	const native =
+		(route.provider === "openai" &&
+			url === "https://api.openai.com/v1" &&
+			(route.api === chat || route.api === "openai-responses")) ||
+		(route.provider === "openai-codex" &&
+			route.api === "openai-codex-responses" &&
+			url === "https://chatgpt.com/backend-api") ||
+		(route.provider === "anthropic" && route.api === anthropic && url === "https://api.anthropic.com") ||
+		(route.provider === "google" &&
+			route.api === google &&
+			url === "https://generativelanguage.googleapis.com/v1beta");
+	const supported = !!historyField(route.api);
+	const invalid = config.profileErrors?.find(({ route: p }) =>
+		!p || (p.provider === route.provider && p.model === route.model && p.api === route.api),
+	);
+	const block = invalid ? new AdmissionError("PROFILE", invalid.message) : !supported
+		? new AdmissionError(
+				"PROTOCOL",
+				"Select a full-history OpenAI Completions, Responses, Codex Responses, Anthropic Messages or Google Generative AI route via /model.",
+			)
+		: (matches?.length ?? 0) > 1
+			? new AdmissionError("PROFILE", "Ambiguous route: select a single token profile in dynamite/config.json")
+			: !positive(route.contextWindow) ||
+				  !positive(route.maxTokens) ||
+				  (!profile?.hardInputTokens && route.maxTokens >= route.contextWindow)
+				? new AdmissionError("WINDOW", "Unknown capacity; verify model window and output allowance")
+				: undefined;
+	const { status, countText } = feedbackFor(config, route, agentDir);
+	return {
+		block,
+		profile,
+		status,
+		countText,
+		billing: profile?.trustUsage === true,
+		output: supported && route.api !== chat && (profile?.trustReasoningOutput ?? profile?.trustUsage ?? !!native),
+		// Local planning reserve, not a claim about image prices or a hard cap.
+		images: supported ? (profile?.imageReserveTokens ?? (native ? 8192 : undefined)) : undefined,
+	};
+}
+
+export function describeRoute(config: DynamiteConfig, route: Route, agentDir: string) {
+	const p = routePolicy(config, route, agentDir);
+	const label = [route.provider, route.model, route.api].join(" / ");
+	if (p.block) return `[${p.block.code}] ${label}: ${p.block.message}`;
+	const conditions: string[] = [];
+	if (route.api !== chat && !p.output) conditions.push("signed reasoning needs trustReasoningOutput");
+	if (!p.images) conditions.push("inline images need imageReserveTokens");
+	if (!p.countText) conditions.push("conservative text byte ceiling");
+	const state = conditions.length ? "CONDITIONAL" : "READY";
+	return [
+		`[${state}] ${label} · ${p.status}`,
+		`signed output: ${route.api === chat ? "n/a" : p.output ? "bound to signature" : "off"} · inline image reserve: ${p.images ?? "unset"}`,
+		`Usage Delta / input evidence: ${p.billing ? "trusted" : "off"} · automatic cut: ${p.countText && p.profile?.hardInputTokens ? "explicit ceiling" : "off"}`,
+		...conditions,
+	].join(" · ");
+}
 
 // Never tokenize ciphertext or base64 as prose. An original output is a
 // conservative allowance for its signed reasoning; it may include visible
@@ -35,8 +119,27 @@ function allowances(projected: ProjectionOutcome, route: Route, trust?: boolean,
 			)
 				continue;
 			for (const part of msg.content) {
+				if (route.api === google || route.api === anthropic) {
+					const sig = part.thinkingSignature ?? part.thoughtSignature ?? part.textSignature;
+					if (!sig) continue;
+					const block: Item = part;
+					const key =
+						part.type === "toolCall"
+							? [part.name, part.arguments ?? {}, hasGoogleId(route.model) ? part.id : undefined]
+							: block.redacted
+								? null
+								: sanitizeSurrogates(String(part.text ?? block.thinking ?? ""));
+					const hash = digest([part.type, sig, key]);
+					reasoning.set(hash, Math.max(msg.usage.output, reasoning.get(hash) ?? 0));
+					continue;
+				}
 				if (part.type !== "thinking" || !part.thinkingSignature) continue;
-				const native = JSON.parse(part.thinkingSignature);
+				let native;
+				try {
+					native = JSON.parse(part.thinkingSignature);
+				} catch {
+					continue;
+				} // An opaque signature cannot authorize an encrypted wire item.
 				if (native?.type === "reasoning" && native.encrypted_content)
 					reasoning.set(digest(native), msg.usage.output);
 			}
@@ -45,12 +148,25 @@ function allowances(projected: ProjectionOutcome, route: Route, trust?: boolean,
 }
 
 function frames(payload: unknown, api: string, count: Counter, budget?: ReturnType<typeof allowances>) {
-	if (!object(payload) || payload.previous_response_id || payload.conversation)
-		throw Error("Unknown payload or server-side history; send full history");
-	const field = api === "openai-completions" ? "messages" : api === "openai-responses" ? "input" : undefined;
-	if (!field) throw Error("Capacity guard requires a supported full-history OpenAI route");
+	if (
+		!object(payload) ||
+		payload.previous_response_id ||
+		payload.conversation ||
+		payload.thread ||
+		payload.container ||
+		payload.cachedContent ||
+		(object(payload.config) && payload.config.cachedContent)
+	)
+		throw new AdmissionError(
+			"HISTORY",
+			"Unknown payload or server-side history. Select a route that sends full history.",
+		);
+	const field = historyField(api);
+	if (!field)
+		throw new AdmissionError("PROTOCOL", "Unsupported request type. Select a full-history route via /model.");
 	const list = payload[field];
-	if (!Array.isArray(list) || !list.every(object)) throw Error("Missing full request history");
+	if (!Array.isArray(list) || !list.every(object))
+		throw new AdmissionError("HISTORY", "Missing full request history. Select a full-history route via /model.");
 	const tokens = (s: string) => {
 		const n = count(s);
 		if (n === undefined || !Number.isSafeInteger(n) || n < 0) throw Error("Input count unavailable");
@@ -58,156 +174,148 @@ function frames(payload: unknown, api: string, count: Counter, budget?: ReturnTy
 	};
 	const weigh = (item: Item) => tokens(JSON.stringify(item) + "\n");
 	let fixed = 0;
-	for (const key of ["tools", "tool_choice", "response_format", "text", "instructions"])
+	for (const key of [
+		"tools",
+		"tool_choice",
+		"response_format",
+		"text",
+		"instructions",
+		"output_config",
+		"toolConfig",
+		"systemInstruction",
+	])
 		if (payload[key] !== undefined) fixed += tokens(JSON.stringify([key, payload[key]]) + "\n");
+	if (api === google && object(payload.config)) {
+		// This hook sees the GenAI SDK arguments, including an AbortSignal.
+		const { abortSignal, ...config } = payload.config;
+		fixed += weigh(config);
+	}
 	let uncertain = 0;
-	const parts = list.map((wire, index): Part => {
-		const content = wire.content ?? wire.output;
-		if (wire.type === "item_reference") throw Error("Unmeasured server reference; send full history");
-		if (wire.encrypted_content !== undefined) {
-			const weight = budget?.reasoning.get(digest(wire));
-			if (!weight)
-				throw Error("Unbound reasoning signature or missing trusted output; inspect the original route");
-			uncertain += weight;
-			return { wire, index, weight };
-		}
-		let weight = 0;
-		if (Array.isArray(content)) {
-			const visible = content.filter((p) => {
-				if (object(p) && /^(text|input_text|output_text|refusal)$/.test(String(p.type))) return true;
-				if (object(p) && (p.type === "image_url" || p.type === "input_image") && budget?.images) {
-					const url = object(p.image_url) ? p.image_url.url : p.image_url;
-					if (typeof url === "string" && url.startsWith("data:image/")) {
-						weight += budget.images;
-						uncertain += budget.images;
-						return false;
-					}
+	const media = (): never => {
+		throw new AdmissionError(
+			"MEDIA",
+			"Unmeasured media: use inline PNG/JPEG/GIF/WebP and set imageReserveTokens for the route in dynamite/config.json, or use a text-only Session",
+		);
+	};
+	let signed = 0;
+	function opaque(key: string) {
+		const weight = budget?.reasoning.get(key);
+		if (!weight)
+			throw new AdmissionError(
+				"REASONING",
+				"Unbound reasoning signature or missing trusted output; check the original route and output usage. Only for a verified route set trustReasoningOutput:true in dynamite/config.json.",
+			);
+		// Anthropic and Gemini pack several signed blocks into one reply.
+		// The usage allowance covers the entire assistant once per carrier.
+		uncertain += Math.max(0, weight - signed);
+		signed = Math.max(signed, weight);
+	}
+	function image(mime: unknown, data: unknown) {
+		if (
+			!budget?.images ||
+			typeof mime !== "string" ||
+			!/^image\/(png|jpe?g|webp|gif)$/i.test(mime) ||
+			typeof data !== "string" ||
+			!/^[A-Za-z0-9+/]+={0,2}$/.test(data)
+		)
+			return media();
+		uncertain += budget.images;
+	}
+	// Visit only protocol-owned content fields. Tool arguments and JSON
+	// schemas can legitimately contain keys such as "data" or "image_url".
+	function blocks(v: unknown, nested = false): unknown {
+		if (!Array.isArray(v)) return v;
+		const out: Item[] = [];
+		for (const p of v) {
+			if (!object(p)) return media();
+			if (api === google) {
+				if (object(p.inlineData)) {
+					image(p.inlineData.mimeType, p.inlineData.data);
+					continue;
 				}
-				throw Error("Unmeasured media: set a route image allowance or use a text-only Session");
-			});
-			if (weight)
-				return {
-					wire,
-					index,
-					weight: weight + weigh({ ...wire, [wire.content ? "content" : "output"]: visible }),
-				};
+				if (p.fileData || p.videoMetadata || p.inline_data || p.file_data) return media();
+				const { thoughtSignature, ...visible } = p;
+				if (thoughtSignature) {
+					const c = p.functionCall;
+					opaque(
+						digest(
+							object(c)
+								? ["toolCall", thoughtSignature, [c.name, c.args, c.id]]
+								: [p.thought ? "thinking" : "text", thoughtSignature, p.text],
+						),
+					);
+				}
+				if (object(p.functionResponse))
+					out.push({
+						...visible,
+						functionResponse: { ...p.functionResponse, parts: blocks(p.functionResponse.parts, true) },
+					});
+				else if (typeof p.text === "string" || object(p.functionCall)) out.push(visible);
+				else return media();
+			} else if (api === anthropic) {
+				if (p.type === "image" && object(p.source) && p.source.type === "base64")
+					image(p.source.media_type, p.source.data);
+				else if (p.type === "tool_result" && !nested) out.push({ ...p, content: blocks(p.content, true) });
+				else if (p.type === "redacted_thinking") opaque(digest(["thinking", p.data, null]));
+				else if (p.type === "thinking") {
+					const { signature, ...visible } = p;
+					if (signature) opaque(digest(["thinking", signature, p.thinking]));
+					out.push(visible);
+				} else if (["text", "tool_use", "tool_addition", "tool_removal"].includes(String(p.type))) out.push(p);
+				else return media();
+			} else if (["text", "input_text", "output_text", "refusal"].includes(String(p.type))) out.push(p);
+			else if (p.type === "image_url" || p.type === "input_image") {
+				const url = object(p.image_url) ? p.image_url.url : p.image_url;
+				const match = typeof url === "string" ? /^data:([^;]+);base64,(.+)$/i.exec(url) : null;
+				if (!match) return media();
+				image(match[1], match[2]);
+			} else return media();
 		}
-		return { wire, index, weight: weigh(wire) };
+		return out;
+	}
+	if (payload.system !== undefined) fixed += weigh({ system: blocks(payload.system) }) + uncertain;
+	const parts = list.map((wire, index): Part => {
+		if (wire.type === "item_reference")
+			throw new AdmissionError("HISTORY", "Unmeasured server reference. Select a route that sends full history.");
+		const before = uncertain;
+		signed = 0;
+		// Some Responses routes emit an empty encrypted field alongside
+		// ordinary summary text. Only an actual opaque item needs an allowance.
+		if (wire.encrypted_content != null && wire.encrypted_content !== "") {
+			opaque(digest(wire));
+			return { wire, index, weight: uncertain - before };
+		}
+		const key = api === google ? "parts" : wire.content !== undefined ? "content" : "output";
+		const value = wire[key];
+		if (
+			field === "input" &&
+			wire.type === "reasoning" &&
+			Array.isArray(value) &&
+			value.every((b) => object(b) && b.type === "reasoning_text" && typeof b.text === "string")
+		)
+			return { wire, index, weight: weigh(wire) };
+		const visible = blocks(value);
+		return {
+			wire,
+			index,
+			weight: weigh(Array.isArray(visible) ? { ...wire, [key]: visible } : wire) + uncertain - before,
+		};
 	});
 	const total = parts.reduce((sum, p) => sum + p.weight, fixed);
 	return { payload, field, parts, total, uncertain, weigh };
 }
 export const measure = (body: unknown, api: string, count: Counter) => frames(body, api, count).total;
 
-function checkPairs(parts: Part[]) {
-	const pending = new Set<string>();
-	const call = (id: unknown) => {
-		if (typeof id !== "string" || !id || pending.has(id)) throw Error("Invalid call identity");
-		pending.add(id);
-	};
-	for (const { wire: m } of parts) {
-		if (m.type === "function_call" || m.type === "custom_tool_call") call(m.call_id);
-		else if (m.role === "tool" || m.type === "function_call_output" || m.type === "custom_tool_call_output") {
-			const id = m.call_id ?? m.tool_call_id;
-			if (typeof id !== "string" || !pending.delete(id)) throw Error("Unpaired tool result");
-		} else if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
-			for (const c of m.tool_calls) call(object(c) && c.id);
-		} else if (m.role === "user" && pending.size) throw Error("Interrupted tool pair");
+function mapped<T>(read: () => T): T {
+	try {
+		return read();
+	} catch (error) {
+		throw new AdmissionError(
+			"MAPPING",
+			(error instanceof Error ? error.message : "Cannot align this transcript") +
+				". No conversion committed. Check the original route via /model or start a new Session and use /ctx-dig.",
+		);
 	}
-	if (pending.size) throw Error("Missing paired tool result");
-}
-
-type Group = { ids: string[]; parts: Part[]; fixed: boolean };
-/** Joining by message position is allowed only when the protocol expansion
- * accounts for every item. Host instructions never join a removable group. */
-function groups(parts: Part[], projected: ProjectionOutcome, snapshot: Snapshot) {
-	const body = parts.filter(
-		(p) =>
-			!["system", "developer"].includes(String(p.wire.role)) &&
-			!["configuration_update", "tool_search_call", "tool_search_output"].includes(String(p.wire.type)),
-	);
-	const units: Group[] = [];
-	const fallback = new Map<number, { index: number; suffix: string }>();
-	let at = 0,
-		old: Part | undefined;
-	const user = snapshot.visible
-		.slice()
-		.reverse()
-		.find((e) => e.messages.some((m) => m.role === "user"))?.entryId;
-	for (const [i, msg] of projected.messages.entries()) {
-		// Pi omits failed attempts during its transcript conversion.
-		if (msg.role === "assistant" && (msg.stopReason === "aborted" || msg.stopReason === "error")) continue;
-		const ids = projected.owners[i],
-			p = body[at];
-		if (!p) throw Error("Incomplete wire mapping; inspect the Session");
-		const m = p.wire;
-		if (!ids.length) {
-			if (old || !snapshot.state.cut || m.role !== "user" || !JSON.stringify(m.content).includes(MARKER))
-				throw Error("Unbound host message; cannot cut");
-			old = p;
-			at++;
-			continue;
-		}
-		const first = at;
-		if (msg.role === "assistant") {
-			if (
-				m.type === "message" ||
-				m.type === "function_call" ||
-				m.type === "reasoning" ||
-				m.type === "custom_tool_call"
-			) {
-				if (!Array.isArray(msg.content)) throw Error("Unknown assistant format");
-				let textIndex = 0;
-				for (const part of msg.content) {
-					const item = body[at]?.wire;
-					if (part.type === "thinking") {
-						if (item?.type !== "reasoning") continue;
-						if (!part.thinkingSignature || digest(JSON.parse(part.thinkingSignature)) !== digest(item))
-							throw Error("Thinking signature mismatch");
-					} else if (part.type === "text") {
-						if (item?.type !== "message" || item.role !== "assistant") throw Error("Assistant wire mismatch");
-						const suffix = textIndex ? "_" + textIndex : "";
-						if (!part.textSignature && item.id === "msg_pi_" + i + suffix)
-							fallback.set(body[at].index, { index: i, suffix });
-						textIndex++;
-					} else if (part.type === "toolCall") {
-						if (
-							!item ||
-							!["function_call", "custom_tool_call"].includes(String(item.type)) ||
-							item.call_id !== part.id?.split("|")[0] ||
-							item.name !== part.name
-						)
-							throw Error("Call mapping mismatch");
-					} else throw Error("Unknown assistant part");
-					at++;
-				}
-				if (first === at) throw Error("Empty assistant mapping");
-			} else {
-				if (m.role !== "assistant") throw Error("Assistant wire mismatch");
-				at++;
-			}
-		} else if (msg.role === "toolResult") {
-			if (m.role !== "tool" && m.type !== "function_call_output" && m.type !== "custom_tool_call_output")
-				throw Error("Tool wire mismatch");
-			at++;
-		} else {
-			if (m.role !== "user") throw Error("Host boundary mismatch");
-			at++;
-		}
-		const segment = body.slice(first, at);
-		const mandatory =
-			ids.some((id) => id === user || snapshot.protectedIds.has(id) || snapshot.boundaryIds.has(id)) ||
-			!["user", "assistant", "toolResult"].includes(msg.role);
-		const step = snapshot.stepByEntry.get(ids[0]);
-		const prior = units.at(-1);
-		if (prior && snapshot.stepByEntry.get(prior.ids.at(-1)!) === step) {
-			prior.ids.push(...ids);
-			prior.parts.push(...segment);
-			prior.fixed ||= mandatory;
-		} else units.push({ ids: [...ids], parts: segment, fixed: mandatory });
-	}
-	if (at !== body.length) throw Error("Unknown wire additions; inspect the final request before cutting");
-	return { units, old, fallback };
 }
 
 export function admitRequest(input: {
@@ -221,18 +329,21 @@ export function admitRequest(input: {
 	timestamp: string;
 }): { payload: unknown; tokens: number; cut?: CutRecord } {
 	const { snapshot, projected, config, route, authorized } = input;
-	const profiles = config.tokenProfiles?.filter(
-		(p) => p.provider === route.provider && p.model === route.model && p.api === route.api,
-	);
-	if (profiles && profiles.length > 1) throw Error("Ambiguous route: select a single token profile");
-	const profile = profiles?.[0];
-	const encoder = feedbackFor(config, route).countText;
-	if (!positive(route.contextWindow) || !positive(route.maxTokens))
-		throw Error("Unknown capacity; verify model window and output allowance");
+	const {
+		block,
+		profile,
+		countText: encoder,
+		output,
+		images,
+	} = routePolicy(config, route, snapshot.identity.agentDir);
+	if (block) throw block;
 	const count: Counter = encoder ?? ((text) => Buffer.byteLength(text));
-	const budget = allowances(projected, route, profile?.trustUsage, profile?.imageReserveTokens);
+	const budget = allowances(projected, route, output, images);
 	const { payload, field, parts, total, uncertain, weigh } = frames(input.payload, route.api, count, budget);
-	const explicit = payload.max_completion_tokens ?? payload.max_output_tokens ?? payload.max_tokens;
+	const explicit =
+		route.api === google && object(payload.config)
+			? payload.config.maxOutputTokens
+			: (payload.max_completion_tokens ?? payload.max_output_tokens ?? payload.max_tokens);
 	if ((explicit !== undefined && !positive(explicit)) || payload.model !== route.model)
 		throw Error("Selected route or output budget changed; recheck model");
 	// Sign-in routes omit max_output_tokens. An explicit input ceiling already
@@ -245,38 +356,54 @@ export function admitRequest(input: {
 			? config.threshold.tokens
 			: Math.floor((route.contextWindow * config.threshold.percentage) / 100),
 	);
-	if (limit <= 0) throw Error("No input capacity after output reservation");
+	if (limit <= 0)
+		throw new AdmissionError(
+			"WINDOW",
+			"No input capacity after output reservation. Check the output limit or switch via /model.",
+		);
 	const unmanaged =
 		!snapshot.state.managed && snapshot.visible.some((e) => e.messages.some((m) => m.role === "assistant"));
 	const takeover = unmanaged && total > target;
-	if (takeover && !authorized)
-		throw Error(
-			`Existing history ~${total}, target ${target}, input ceiling ${limit}. Inspect the branch; use /ctx-takeover cut or raise the target and retry.`,
+	if (!encoder && (takeover || total > limit) && !input.ready)
+		throw new AdmissionError(
+			"ENCODER",
+			`Conservative byte estimate ${total} exceeds ${takeover ? "target " + target : "input limit " + limit}. Check /ctx-check and configure a verified encoding, select a larger window, or use /new then /ctx-dig. History Cut requires an encoder.`,
 		);
+	if (takeover && !authorized)
+		throw new AdmissionError(
+			"TAKEOVER",
+			`Existing history ~${total}, target ${target}, input ceiling ${limit}. For history from another manager, use /new then /ctx-dig [topic]. Otherwise inspect the branch; use /ctx-takeover cut or raise the target before /ctx-continue.`,
+		);
+	mapped(() => checkPairs(parts, route, projected));
 	if (!takeover && total <= limit) return { payload, tokens: total };
 	// At this point native conversion has finished. Applying a different plan
 	// needs a fresh conversion, including the host's call IDs and signatures.
 	// Never cut additional history or mark the ready plan as applied instead.
 	if (input.ready)
-		throw Error(
-			"Final payload needs space and changes are ready. Use /ctx-flush, then retry to remeasure before cutting history.",
+		throw new AdmissionError(
+			"FLUSH",
+			"Final payload needs space and changes are ready. Use /ctx-flush, then /ctx-continue to remeasure before cutting history.",
 		);
-	if (
-		!encoder ||
-		(!authorized && (!profile?.hardInputTokens || total - uncertain <= profile.hardInputTokens))
-	)
-		throw Error(
+	if (!authorized && (!profile?.hardInputTokens || total - uncertain <= profile.hardInputTokens))
+		throw new AdmissionError(
+			"CAPACITY",
 			`Input ~${total} exceeds safe estimate ${limit}. Verify the tokenizer and window or authorize /ctx-takeover cut.`,
 		);
-	checkPairs(parts);
-	const { units, old, fallback } = groups(parts, projected, snapshot);
-	const marker = {
-		role: "user",
-		content: [{ type: field === "input" ? "input_text" : "text", text: MARKER }],
-	};
+	const { units, old, fallback, levels } = mapped(() => groups(parts, projected, snapshot, route, MARKER));
+	const marker =
+		field === "contents"
+			? { role: "user", parts: [{ text: MARKER }] }
+			: {
+					role: "user",
+					content: [{ type: field === "input" ? "input_text" : "text", text: MARKER }],
+				};
 	const remove = new Set<number>();
+	const droppedPositions = new Map<number, number>();
 	const ids = new Set(snapshot.state.cut?.ids);
-	if (old) remove.add(old.index);
+	if (old) {
+		remove.add(old.index);
+		droppedPositions.set(old.index, 1);
+	}
 	let remaining = total - (old?.weight ?? 0) + weigh(marker);
 	let tail = 0;
 	for (const g of units.slice().reverse()) {
@@ -285,7 +412,8 @@ export function admitRequest(input: {
 	}
 	for (const g of units) {
 		if (remaining <= target) break;
-		if (g.fixed) continue;
+		if (g.fixed || !g.parts.length) continue;
+		droppedPositions.set(g.parts[0].index, g.positions);
 		for (const id of g.ids) ids.add(id);
 		for (const p of g.parts) {
 			remaining -= p.weight;
@@ -293,31 +421,38 @@ export function admitRequest(input: {
 		}
 	}
 	if (remaining > limit || (takeover && remaining > target) || remaining >= total || !remove.size)
-		throw Error(
+		throw new AdmissionError(
+			"MANDATORY",
 			`Mandatory input and protected tail require ~${remaining} tokens. Shorten current input, raise available capacity or start a new Session.`,
 		);
+	const efforts =
+		route.api === "openai-codex-responses"
+			? mapped(() => codexEfforts(payload, parts, levels, remove))
+			: undefined;
 	const revised: Item[] = [];
+	const inject = (at: number) => {
+		const update = efforts?.before.get(at);
+		if (update) {
+			revised.push(update);
+			remaining += weigh(update);
+		}
+	};
 	// Pi 1.10 assigns unsigned assistant text fallback IDs by transcript position.
 	// Emit the same ID that conversion of the committed cut will produce next
 	// time. Never alter native item signatures, call IDs or result identities.
-	const removed = new Set(ids);
-	let position = 0,
+	let delta = 0,
 		inserted = false;
-	const positions = projected.owners.map((group) => {
-		if (!group.length || group.some((id) => removed.has(id))) {
-			if (!inserted) {
-				position++;
-				inserted = true;
-			}
-			return -1;
-		}
-		return position++;
-	});
-	inserted = false;
 	for (const p of parts) {
+		if (efforts?.skip.has(p.index)) {
+			remaining -= p.weight;
+			continue;
+		}
+		inject(p.index);
 		if (remove.has(p.index)) {
+			delta += droppedPositions.get(p.index) ?? 0;
 			if (!inserted) {
 				revised.push(marker);
+				delta--;
 				inserted = true;
 			}
 			continue;
@@ -326,14 +461,24 @@ export function admitRequest(input: {
 		const wire =
 			original === undefined
 				? p.wire
-				: { ...p.wire, id: "msg_pi_" + positions[original.index] + original.suffix };
+				: { ...p.wire, id: "msg_pi_" + (original.position - delta) + original.suffix };
 		if (original !== undefined) remaining += weigh(wire) - p.weight;
 		revised.push(wire);
 	}
-	const outgoing = { ...payload, [field]: revised };
+	inject(parts.length);
+	const outgoing = {
+		...payload,
+		...(efforts?.reasoning ? { reasoning: efforts.reasoning } : {}),
+		[field]: revised,
+	};
 	const final = frames(outgoing, route.api, count, budget);
-	checkPairs(final.parts);
-	if (final.total !== remaining || final.total > limit)
+	mapped(() => checkPairs(final.parts, route));
+	if (
+		final.total !== remaining ||
+		final.total > limit ||
+		(takeover && final.total > target) ||
+		final.total >= total
+	)
 		throw Error("Final projection exceeded input allowance");
 	const sources = snapshot.alignmentEntries.filter((e) => ids.has(e.entryId));
 	if (

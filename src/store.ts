@@ -155,7 +155,16 @@ export type Admission = Anchored & {
 	route?: string;
 	outcome: "prepared" | "sent" | "unknown";
 };
+/** SQLite only. A stop receipt carries a fingerprint, never a copy of the prompt. */
+export type PauseRecord = Anchored & {
+	type: "pause";
+	phase: "input" | "continuation" | "withdrawn";
+	route?: string;
+	code: string;
+	fingerprint: string;
+};
 export type StoreRecord =
+	| PauseRecord
 	| PrefixRecord
 	| CutRecord
 	| Admission
@@ -171,6 +180,8 @@ export type StoreState = {
 	retiredBlockIds: Set<number>;
 	cut?: CutRecord;
 	managed?: boolean;
+	/** Last on-path transport observation, including unconfirmed attempts. */
+	lastAdmission?: Admission;
 	pairRecords: PairRecord[];
 	appliedPairIds: Set<string>;
 	header?: HeaderRecord;
@@ -664,6 +675,7 @@ export function foldRecords(
 			continue;
 		}
 		if (record.type === "admission") {
+			state.lastAdmission = record;
 			if (record.outcome === "sent") state.managed = true;
 			continue;
 		}

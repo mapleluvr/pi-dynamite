@@ -1,7 +1,8 @@
 import { createServer } from "node:http";
+import * as zlib from "node:zlib";
 import { listenHttp } from "../helpers/listen-http.mjs";
 import { PrefixCache } from "./cache.mjs";
-function respond(res, n, call, t) {
+export function respond(res, n, call, t, encrypted) {
 	const id = "resp_" + n;
 	const item = call
 		? {
@@ -28,19 +29,26 @@ function respond(res, n, call, t) {
 	const emit = (type, fields) =>
 		res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...fields }) + "\n\n");
 	emit("response.created", { response: { id, status: "in_progress", output: [] } });
+	const reason = encrypted
+		? { type: "reasoning", id: "rs_" + n, summary: [], encrypted_content: "opaque-" + n }
+		: undefined;
+	if (reason) {
+		emit("response.output_item.added", { item: reason, output_index: 0 });
+		emit("response.output_item.done", { item: reason, output_index: 0 });
+	}
 	emit("response.output_item.added", {
 		item: call
 			? { ...item, arguments: "", status: "in_progress" }
 			: { ...item, content: [], status: "in_progress" },
-		output_index: 0,
+		output_index: reason ? 1 : 0,
 	});
-	emit("response.output_item.done", { item, output_index: 0 });
+	emit("response.output_item.done", { item, output_index: reason ? 1 : 0 });
 	emit("response.completed", {
-		response: { id, object: "response", status: "completed", output: [item], usage },
+		response: { id, object: "response", status: "completed", output: reason ? [reason, item] : [item], usage },
 	});
 	res.end();
 }
-function chat(res, n, call, t) {
+export function chat(res, n, call, t) {
 	const delta = call
 		? {
 				tool_calls: [
@@ -80,26 +88,44 @@ function chat(res, n, call, t) {
 	res.end("data: [DONE]\n\n");
 }
 // Local, single-run server. Nothing is forwarded. Only numeric measurements and hashes escape.
-export async function start({ actions, observe, cacheOptions }) {
+export async function start({
+	actions,
+	observe,
+	cacheOptions,
+	syntheticUsage = false,
+	encrypted = false,
+	selectAction,
+	reply,
+}) {
 	const cache = new PrefixCache(cacheOptions),
 		rows = [];
 	let failure;
 	const server = createServer(async (req, res) => {
 		try {
-			let data = "";
-			req.setEncoding("utf8");
+			const chunks = [];
+			let length = 0;
 			for await (const x of req) {
-				data += x;
-				if (data.length > 8e6) throw Error("oversize fixture");
+				length += x.length;
+				if (length > 8e6) throw Error("oversize fixture");
+				chunks.push(x);
 			}
-			const body = JSON.parse(data),
+			const raw = Buffer.concat(chunks);
+			const data =
+				req.headers["content-encoding"] === "zstd" ? zlib.zstdDecompressSync(raw, { maxOutputLength: 8e6 }) : raw;
+			const body = JSON.parse(data.toString("utf8")),
 				n = rows.length + 1;
-			if (n > actions.length + 1 || !body.stream) throw Error("unexpected request");
-			const t = cache.request(req.url, body, "local", n);
+			if (n > actions.length + 1 || (!reply && !body.stream)) throw Error("unexpected request");
+			const t = syntheticUsage ? { total: 1200, hit: 0 } : cache.request(req.url, body, "local", n);
 			rows.push({ n, ...t, ...observe(body) });
+			const action = selectAction ? await selectAction(body, n) : actions[n - 1];
+			if (action instanceof Error) {
+				res.writeHead(503);
+				res.end("local fixture unavailable");
+				return;
+			}
 			res.writeHead(200, { "content-type": "text/event-stream" });
-			const send = req.url === "/v1/responses" ? respond : chat;
-			send(res, n, actions[n - 1], t);
+			const send = reply ?? (req.url === "/v1/responses" ? respond : chat);
+			send(res, n, action, t, encrypted);
 		} catch (e) {
 			failure = e;
 			res.writeHead(400);

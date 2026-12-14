@@ -2,11 +2,19 @@
 
 A Pi Coding Agent extension that projects an append-only session into a smaller request context. It combines Agent-selected edits, a stable displayed prefix and a final capacity check. Asynchronous summarization is optional. The original session transcript is not rewritten.
 
-**Compatibility:** the enabled adapter checks full-history OpenAI Responses and Chat Completions. Unsupported payloads or missing measurement evidence can pause sending. Read [admission and takeover](docs/ctx-runtime-model.md#final-admission-and-takeover) first. For an isolated, single-manager Pakka run use the [trial launcher](docs/pakka-trial.md) instead of changing the global installation.
+**Use one context manager.** Disable Magic Context and any competing automatic compaction or projection. Load Dynamite after other request editors. Pi gives extensions sequential hooks: another extension can still enlarge or rewrite a request after Dynamite checks it. Pi cannot guarantee the final payload or a hard safety boundary here. Prefer the Pakka host when you need stronger control of the request path.
+
+**Compatibility:** Pi can switch between OpenAI Responses, Chat Completions, Codex Responses, Anthropic Messages and Google Generative AI in the same Session. Dynamite checks the full history available at Pi's request hook. Run `/ctx-check` after changing models. See [supported routes and measurement](docs/ctx-runtime-model.md#route-capabilities) and [what to do if history cannot be mapped](docs/ctx-runtime-model.md#changing-protocols). The optional [Pakka workspace trial launcher](docs/pakka-trial.md) runs an isolated Pi profile; it has the same Pi host boundary.
 
 ## Install
 
-Install this package from a local checkout:
+Install the revision you reviewed (replace `<commit>` with the full Git commit ID), restart Pi and run `/ctx-check` in a new Session:
+
+```text
+pi install git:github.com/mapleluvr/pi-dynamite@<commit>
+```
+
+For a local checkout, run `npm ci` in the package directory first. Then point Pi at that directory:
 
 ```text
 pi install D:\Pi\extensions\pi-dynamite
@@ -18,19 +26,60 @@ For a one-invocation trial without changing package settings:
 pi -e D:\Pi\extensions\pi-dynamite
 ```
 
-The extension imports Pi's `pi-ai` and `pi-coding-agent` APIs as peer dependencies and does not bundle them. Review [docs/ctx-runtime-model.md](docs/ctx-runtime-model.md) for the runtime contract and storage layout.
+The extension uses Pi's host-provided `pi-ai`, `pi-coding-agent` and `typebox` as peers. Review [docs/ctx-runtime-model.md](docs/ctx-runtime-model.md) for the runtime contract and storage layout.
 
 ### Separate profiles
 
 To isolate settings and sidecars for one experiment while keeping Pi's own login and sessions, load a single local extension that calls the named `registerDynamite(pi, absoluteDirectory)` export from `pi-dynamite/index.ts`. Choose a private user-owned directory outside the repository. Its `dynamite/` child holds config and session state, including changes made through `/dynamite`. Register only this entry point for that process. Normal loading still uses Pi's agent directory.
 
+## Picking up work from another context manager
+
+Disable Magic Context or the previous manager before loading Dynamite. Start **`pi` in the same working directory with the same Pi session storage**. In a fresh session run one command:
+
+```text
+/ctx-dig
+```
+
+Or narrow it down, e.g. `/ctx-dig SQLite writer`. The agent can find old requests, corrections and receipts, check your current files and Git state, and report the next step with sources. If the work is ambiguous, repeat the command with a topic before sending an ordinary message.
+
+Use a fresh session rather than resuming or forking a transcript from the previous manager. Already opened it? Run `/new` first. Old tags, reminders, memory databases and permissions stay behind. Regular Dynamite sessions can still use Pi's normal resume.
+
+**Privacy:** this starts a real agent turn. Requested text excerpts can include sensitive material, are sent to your selected model and become part of the new transcript. The history reader is read-only. Other Pi tools retain their usual permissions. See [scope and examples](docs/ctx-runtime-model.md#session-archaeology).
+
+## Local workers with pi-subagents
+
+Install both as normal Pi packages in the same profile. Run `/ctx-check` in the parent to inspect the local registration. No new launcher or additional model call is needed.
+
+- For an authorized implementation task, select **`dynamite-worker`**. It has **write and shell access** plus the four context tools. The scheduler lists it in its agent catalog, subject to discovery limits and permissions. In dynamic mode the catalog arrives with `subagents_enable`.
+- For a restricted role, keep its existing permissions. Built-in `worker`, `scout` and `reviewer` can have explicit lists that omit the four tools. To enable active management on your own role, include `ctx_reduce, ctx_compress, ctx_search, ctx_expand` in its allowed tools. Keep any task-specific restrictions.
+- Each local Pi child reads the profile with **its own model** and maintains its own history and queue. A missing or incomplete child receipt means you should check that run before retrying. To leave extension loading to the scheduler, set `"workerPolicy": "manual"` and reopen the parent. See [scope and receipts](docs/ctx-runtime-model.md#local-pi-workers).
+
+## Continuing on another model
+
+Use Pi's `/model` normally. A model change lets ready edits take effect and refreshes sizing. Your existing call results stay in the Session even when the new API needs different call IDs, image layout or reasoning history. Switching API does not grant access to a different Session.
+
+If a switch reports `MAPPING`, try the original route first. For example, a target without call IDs can make two parallel reads indistinguishable when results came back in reverse order. Inspect `/ctx-check`; use `/ctx-continue` only with a confirmed pending task. For history managed by another plugin, prefer a new Session and `/ctx-dig [topic]`.
+
+## When a task stops before sending
+
+If Pi has already read the file, **keep the result and continue the same task**:
+
+1. Run `/ctx-check`. It reports local capabilities and any pending step without calling a model.
+2. Correct the reported issue. For a verified compatible route, see the [profile example](docs/ctx-runtime-model.md#route-capabilities). Changing the model with `/model` also triggers a check.
+3. When a pending input or continuation is confirmed, run `/ctx-continue` once. Leave the original prompt in place. Dynamite asks Pi to start a real model turn with the existing evidence. To drop the task instead, use `/ctx-cancel`. Check the effects of earlier tools separately.
+
+A saved Session can be reopened with the same profile. An unknown delivery outcome or a changed branch requires inspection. A command cannot turn an ambiguous request into a safe retry. [Recovery rules and CLI signals](docs/ctx-runtime-model.md#continuing-a-stopped-task).
+
 ## Commands
 
 - `/dynamite` opens the Pi UI settings dialog for projection, thresholds, protected tail, compression windows, the compressor model, per-model attempts, and ordered fallback models. The active session model is only a final fallback when explicitly enabled.
+- `/ctx-dig [topic]` starts a one-run, same-directory history investigation in a fresh session.
 - `/ctx-info` reports the active session's projection, queue, compression, token-accounting, and model ledger state. `/ctx-info <sessionId>` reads that session's sidecar without a live session view.
 - `/ctx-reduce <tags>` queues raw message ordinals (`#4`, `#2,5-7`) or completed blocks (`Compaction:2-3`) for reduction.
 - `/ctx-flush` applies ready blocks, pair edits and queued reductions immediately.
-- `/ctx-takeover cut` authorizes one local conversion of the current branch. Submit the next input yourself.
+- `/ctx-check` shows the current provider, model and API, text sizing, reasoning, image and usage policies, and any confirmed stop.
+- `/ctx-continue` continues one verified pending task. `/ctx-cancel` records a visible withdrawal without generation.
+- `/ctx-takeover cut` authorizes one local conversion on this branch. For paused native history or a Fork, follow it with `/ctx-continue`. With no pending task it applies to the next direct input.
 
 The model-side `ctx_reduce` tool shares the `/ctx-reduce` queue. Queueing does not change the current request; ready changes stay queued while there is headroom. They take effect on pressure, a compatible rewrite, or `/ctx-flush`. With no usable occupancy signal, queue volume or three more successful requests can also trigger a batch.
 
@@ -38,12 +87,24 @@ The model can use `ctx_search` and `ctx_expand` to read original material from t
 
 Large text results and serialized call arguments carry separate sizes, including calls to other plugins. A trusted billing profile adds immediate assistant output and the previous step's input growth on the next batch. To release a completed group's arguments, mark the assistant and **all** results only when none is needed. [How whole interactions are projected](docs/ctx-runtime-model.md#2-request-projection). Review reminders and numbers can be disabled independently. See [feedback, optional tokenizers and route configuration](docs/ctx-runtime-model.md#request-only-feedback-for-the-model).
 
+## Tokenizers and switching models
+
+Run `/ctx-info` to see which tokenizer is active, why it was selected or why sizing is approximate. Recognized OpenAI text encodings work with a normal installation including optional dependencies. Other supported families share one verified vocabulary per family. From the installed package root, for example:
+
+```text
+node scripts/install-tokenizer.mjs qwen3
+```
+
+This explicitly downloads a pinned tokenizer from Hugging Face. For an offline install append the path to the matching local `tokenizer.json`. Use the same `PI_CODING_AGENT_DIR` as the Pi profile. Normal requests never fetch tokenizers. Review [available assets and licenses](src/tokenizer-assets.json) and [selection, overrides and limits](docs/ctx-runtime-model.md#tokenizer-families-and-model-switches).
+
+Switching models assumes a cold prompt cache. The first request can apply ready edits and refresh size labels even when both models use the same tokenizer. On the same model, changing only the tokenizer preserves prior labels and applies the new count to new results and reads.
+
 ## Runtime boundary
 
 - A Pi `context` hook projects each outgoing request using the canonical session projection, including append-only context edits.
 - Ordinals are assigned against the raw append-only entries, so omitted messages do not renumber later tags.
 - Summaries are generated through Pi's exported `compact()` API with the selected model's Pi-resolved credentials. Compression windows are fixed before the first call; each model gets the configured number of attempts on the same window before the ordered fallback chain is tried.
-- Projection and reduction affect request messages only. The plugin does not write Pi session entries, replace Pi's `/compact`, or claim ownership of host storage.
+- Projection and reduction affect request messages only. Pi persists the `/ctx-dig` custom message and its ordinary tool calls in the new session. Dynamite keeps the source transcript intact and leaves `/compact` and host storage to Pi.
 - The extension uses a Session SQLite journal under the selected profile's `dynamite/` directory. A compatible old Dynamite sidecar is imported read-only. Preserve the original profile and transcript.
 - An unaligned request pauses at the provider boundary. A permitted History Cut leaves a search marker in the outgoing history.
 
@@ -51,7 +112,7 @@ The default configuration is created at `~/.pi/agent/dynamite/config.json` (or u
 
 ## Development
 
-Use Node 24 and the lockfile for the Pi 1.10.0 test harness. `npm test` checks the pinned [standalone Dynamite export](docs/feedback-source.md) and runs an isolated CLI test against a local synthetic provider.
+Use Node 24 and the lockfile for the Pi 1.10.0 test harness. `npm test` checks the pinned [standalone Dynamite export](docs/feedback-source.md) and runs Pi against local fixtures for all five API layouts. `npm run test:wire` separately checks OpenAI prefix reuse, capacity and session operations.
 
 ```text
 npm ci
@@ -59,3 +120,5 @@ npm test
 npm run typecheck
 npm run test:wire
 ```
+
+Optional integration: `npm run test:workers -- <path-to-installed-pi-subagents-package>` runs isolated local Pi processes against a scripted loopback provider. The harness targets pi-subagents 0.90.0.

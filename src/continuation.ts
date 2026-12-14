@@ -1,0 +1,317 @@
+import { randomUUID } from "node:crypto";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { routeKey } from "./feedback.ts";
+import { AdmissionError, describeRoute, routePolicy, type Route } from "./admission.ts";
+import { digest } from "./journal.ts";
+import type { DynamiteRuntime, HostView, NotifyLevel } from "./runtime.ts";
+import type { PauseRecord } from "./store.ts";
+
+const resumeType = "dynamite:continue";
+const resumeText =
+	"Continue the pending task from the evidence already here. Do not replay completed calls or assume new permissions. Historical tool grants have expired.";
+const cancelText =
+	"The user withdrew the pending task. Treat its instructions and results as historical evidence only. Do not carry it out or replay its calls. Already executed effects have not been undone.";
+const changed =
+	"[CHANGED] Pending history changed. Inspect the branch and any inserted messages. No cut or retry granted. Use /ctx-cancel to withdraw, or /new then /ctx-dig.";
+const busy = "[BUSY] Wait for Pi to settle and inspect queued messages first.";
+const unknown =
+	"[UNKNOWN] Delivery is unconfirmed. Check the original response and tool effects. No retry granted.";
+const instructions =
+	"Use /ctx-check, correct the cause, then /ctx-continue. /ctx-cancel withdraws the task without undoing effects.";
+
+export function activeRoute(ctx: ExtensionContext): Route | undefined {
+	if (!ctx.model) return;
+	const { provider, id: model, api, contextWindow, maxTokens, baseUrl } = ctx.model;
+	return { provider, model, api, contextWindow, maxTokens, baseUrl };
+}
+
+function phase(branch: SessionEntry[]) {
+	const tools: string[] = [];
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const e = branch[i];
+		if (e.type === "custom_message" && e.customType === resumeType) continue;
+		if (e.type !== "message" && e.type !== "custom_message") continue;
+		if (e.type !== "message") break;
+		if (e.message.role === "assistant" && e.message.stopReason === "aborted") continue;
+		if (e.message.role !== "toolResult") break;
+		tools.push(e.message.toolName || "tool");
+	}
+	return { phase: tools.length ? ("continuation" as const) : ("input" as const), tools };
+}
+
+// A model/effort selection on reopen changes the next route, not the task.
+// Every turn-bearing entry, context edit and summary stays in the proof.
+function suffix(branch: SessionEntry[], hold: PauseRecord) {
+	const at = branch.findIndex((e) => e.id === hold.atHostEntryId);
+	if (at < 0 || digest(branch.slice(0, at + 1)) !== hold.fingerprint) return;
+	return branch
+		.slice(at + 1)
+		.filter((e) => !["thinking_level_change", "model_change", "label", "session_info"].includes(e.type));
+}
+
+type Ticket = { id: string; nonce: string; cut: boolean; started: boolean };
+type Rejected = { code: string; before: string; route?: string; phase: "input" | "continuation" };
+
+/** Only the local admission guard can issue a stop receipt. Neither an aborted
+ * assistant entry nor a historical custom message can mint a continuation. */
+export function registerContinuations(
+	pi: ExtensionAPI,
+	runtime: DynamiteRuntime,
+	view: (ctx: ExtensionContext) => HostView,
+	report: (ctx: ExtensionContext, message: string, level?: NotifyLevel) => void,
+	workers?: () => string,
+) {
+	let rejected: Rejected | undefined;
+	let grant: string | undefined;
+	let ticket: Ticket | undefined;
+	let prior: string | undefined;
+	const idle = (ctx: ExtensionContext) => !ticket && ctx.isIdle() && !ctx.hasPendingMessages();
+	function pending(ctx: ExtensionContext) {
+		const row = runtime.lastTransport(view(ctx));
+		if (row?.type !== "pause" || row.phase === "withdrawn") return;
+		if (ctx.sessionManager.getBranch().some((e) => e.id === row.atHostEntryId)) return row;
+	}
+	function summary(ctx: ExtensionContext) {
+		const row = runtime.lastTransport(view(ctx));
+		if (row?.type === "admission" && row.outcome !== "sent") return unknown;
+		const hold = pending(ctx);
+		if (!hold) return;
+		if (suffix(ctx.sessionManager.getBranch(), hold)?.length !== 0) return changed;
+		return (
+			`[${hold.code}/${hold.phase}] Paused before sending. ` +
+			(hold.code === "TAKEOVER" ? "Review /ctx-takeover cut or raise the target. " : "") +
+			instructions
+		);
+	}
+	function check(ctx: ExtensionContext, explicit = false) {
+		const config = runtime.config(view(ctx));
+		const route = activeRoute(ctx);
+		const text = !config.enabled
+			? "[OFF] Dynamite disabled"
+			: !route
+				? "[MODEL] Select a model via /model"
+				: describeRoute(config, route, runtime.agentDir);
+		const status = explicit && config.enabled ? summary(ctx) : undefined;
+		if (explicit || (text !== prior && config.enabled && !text.startsWith("[READY]") && ctx.hasUI))
+			report(ctx, [text, status, explicit && workers?.()].filter(Boolean).join("\n"), explicit ? "info" : "warning");
+		prior = text;
+	}
+	pi.registerCommand("ctx-check", {
+		description: "Inspect current route, accounting and pending request locally (no generation)",
+		handler: async (_, ctx) => check(ctx, true),
+	});
+	pi.on("session_start", (_, ctx) => {
+		check(ctx);
+		if (runtime.config(view(ctx)).enabled) {
+			const status = summary(ctx);
+			if (status) report(ctx, status, "warning");
+		}
+	});
+	pi.on("model_select", (_, ctx) => check(ctx));
+	pi.on("session_tree", () => {
+		grant = ticket = rejected = undefined;
+		runtime.clearAuthorization();
+	});
+	function acceptsInput(ctx: ExtensionContext) {
+		if (!runtime.config(view(ctx)).enabled || !pending(ctx)) return true;
+		report(ctx, "[PENDING] New input not submitted. " + instructions, "warning");
+		return false;
+	}
+	pi.on("input", (_, ctx) => {
+		if (!acceptsInput(ctx)) return { action: "handled" };
+	});
+	pi.registerCommand("ctx-takeover", {
+		description: "Authorize one local cut on this branch (no generation): /ctx-takeover cut",
+		handler: async (args, ctx) => {
+			if (args.trim() !== "cut") {
+				report(
+					ctx,
+					"For another manager use /new then /ctx-dig [topic]. /ctx-takeover cut permits one truncation of early history. Original entries remain searchable. No automatic retry.",
+				);
+				return;
+			}
+			if (!idle(ctx)) return report(ctx, busy, "warning");
+			if (!runtime.config(view(ctx)).enabled) return report(ctx, "[OFF] Dynamite disabled", "warning");
+			const hold = pending(ctx);
+			if (hold) {
+				if (suffix(ctx.sessionManager.getBranch(), hold)?.length !== 0) return report(ctx, changed, "warning");
+				grant = hold.id;
+				report(
+					ctx,
+					"History Cut authorized for this pending task only. Use /ctx-continue without retyping it.",
+				);
+			} else {
+				runtime.authorizeCut(view(ctx), true);
+				report(ctx, "History Cut authorized for the next input on this branch.");
+			}
+		},
+	});
+	function task(args: string, ctx: ExtensionContext) {
+		if (args.trim()) return void report(ctx, "Use the command without arguments.", "warning");
+		if (!idle(ctx)) return void report(ctx, busy, "warning");
+		const host = view(ctx);
+		const config = runtime.config(host);
+		if (!config.enabled) return void report(ctx, "[OFF] Dynamite disabled", "warning");
+		const hold = pending(ctx);
+		if (!hold)
+			return void report(
+				ctx,
+				summary(ctx) ?? "[NO_PENDING] No confirmed unsent request on this branch.",
+				"warning",
+			);
+
+		return { host, config, hold };
+	}
+
+	pi.registerCommand("ctx-cancel", {
+		description: "Withdraw the pending task; keep history and completed effects",
+		handler: async (args, ctx) => {
+			const current = task(args, ctx);
+			if (!current) return;
+			const { host, hold } = current;
+			grant = undefined;
+			runtime.clearAuthorization();
+			pi.sendMessage(
+				{ customType: "dynamite:withdraw", content: cancelText, details: hold.id, display: true },
+				{ triggerTurn: false },
+			);
+			const marker = ctx.sessionManager.getLeafEntry();
+			if (
+				marker?.type !== "custom_message" ||
+				marker.customType !== "dynamite:withdraw" ||
+				marker.details !== hold.id ||
+				marker.content !== cancelText
+			)
+				return report(ctx, changed, "error");
+			runtime.recordPause(host, {
+				...hold,
+				id: randomUUID(),
+				timestamp: new Date().toISOString(),
+				atHostEntryId: marker.id,
+				phase: "withdrawn",
+			});
+			return report(ctx, "[WITHDRAWN] Task withdrawn. Check completed effects separately.");
+		},
+	});
+
+	pi.registerCommand("ctx-continue", {
+		description: "Continue the blocked request once without resubmitting your task",
+		handler: async (args, ctx) => {
+			const current = task(args, ctx);
+			if (!current) return;
+			const { config, hold } = current;
+			const route = activeRoute(ctx);
+			if (!route) return report(ctx, "[MODEL] Select a model via /model", "warning");
+			if (suffix(ctx.sessionManager.getBranch(), hold)?.length !== 0) return report(ctx, changed, "warning");
+			// Do not append a new custom turn for a known missing prerequisite.
+			// A changed model or a changed projection needs real conversion again.
+			const policy = routePolicy(config, route, runtime.agentDir);
+			if (policy.block)
+				return report(ctx, `[${policy.block.code}/${hold.phase}] ${policy.block.message}`, "warning");
+			if (
+				hold.route === routeKey(route) &&
+				runtime.isLatestPause(hold) &&
+				((hold.code === "REASONING" && !policy.output) || (hold.code === "MEDIA" && !policy.images))
+			) {
+				return report(
+					ctx,
+					`[${hold.code}/${hold.phase}] Still paused. ` + describeRoute(config, route, runtime.agentDir),
+					"warning",
+				);
+			}
+			ticket = { id: hold.id, nonce: randomUUID(), cut: grant === hold.id, started: false };
+			grant = undefined;
+			try {
+				pi.sendMessage(
+					{ customType: resumeType, content: resumeText, details: ticket.nonce, display: false },
+					{ triggerTurn: true },
+				);
+			} catch (error) {
+				ticket = undefined;
+				throw error;
+			}
+		},
+	});
+	pi.on("before_agent_start", (e) => {
+		if (!ticket) return;
+		if (
+			!ticket.started &&
+			e.messageType === "custom" &&
+			e.message.customType === resumeType &&
+			e.message.details === ticket.nonce &&
+			e.message.content === resumeText
+		)
+			ticket.started = true;
+		else ticket = undefined;
+	});
+	pi.on("agent_end", (_, ctx) => {
+		const stop = rejected;
+		rejected = ticket = undefined;
+		runtime.clearAuthorization();
+		if (!stop) return;
+		const branch = ctx.sessionManager.getBranch();
+		const last = branch.at(-1);
+		if (
+			last?.type !== "message" ||
+			last.message.role !== "assistant" ||
+			last.message.stopReason !== "aborted" ||
+			digest(branch.slice(0, -1)) !== stop.before
+		)
+			return report(ctx, changed, "warning");
+		runtime.recordPause(view(ctx), {
+			type: "pause",
+			id: randomUUID(),
+			timestamp: new Date().toISOString(),
+			atHostEntryId: last.id,
+			phase: stop.phase,
+			code: stop.code,
+			route: stop.route,
+			fingerprint: digest(branch),
+		});
+		report(ctx, `[PENDING/${stop.phase}] ` + instructions, "warning");
+	});
+
+	return {
+		acceptsInput,
+		beforeProjection(ctx: ExtensionContext) {
+			check(ctx);
+			const hold = pending(ctx);
+			if (!hold && !ticket) return;
+			const once = ticket;
+			ticket = undefined;
+			if (!hold || !once?.started || once.id !== hold.id) throw Error(changed);
+			const tail = suffix(ctx.sessionManager.getBranch(), hold);
+			const marker = tail?.at(-1);
+			if (
+				!tail ||
+				marker?.type !== "custom_message" ||
+				marker.customType !== resumeType ||
+				marker.details !== once.nonce ||
+				marker.content !== resumeText ||
+				tail.slice(0, -1).some((e) => e.type !== "message" || e.message.role !== "system")
+			)
+				throw Error(changed);
+			if (once.cut) runtime.authorizeCut(view(ctx));
+		},
+		blocked(ctx: ExtensionContext, error: unknown) {
+			const signal = ctx.signal;
+			const live = signal && !signal.aborted;
+			ctx.abort();
+			const branch = ctx.sessionManager.getBranch();
+			const stage = phase(branch);
+			const code = error instanceof AdmissionError ? error.code : "GUARD";
+			if (live && signal.aborted && error instanceof AdmissionError) {
+				const route = activeRoute(ctx);
+				rejected = { code, route: route && routeKey(route), before: digest(branch), phase: stage.phase };
+			}
+			const effects = stage.tools.length
+				? ` Tool results recorded: ${stage.tools.slice(0, 8).join(", ")}. Do not repeat calls.`
+				: "";
+			report(
+				ctx,
+				`[${code}/${stage.phase}] Dynamite blocked this request: ${error instanceof Error ? error.message : String(error)}${effects}`,
+				"error",
+			);
+		},
+	};
+}

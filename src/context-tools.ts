@@ -13,14 +13,8 @@ const strict = { additionalProperties: false };
 export function registerContextTools(
 	pi: ExtensionAPI,
 	runtime: DynamiteRuntime,
-	from: (ctx: ExtensionContext) => HostView,
+	view: (ctx: ExtensionContext) => HostView,
 ) {
-	const view = (ctx: ExtensionContext) => {
-		const host = from(ctx);
-		if (ctx.model)
-			host.feedbackModel = { provider: ctx.model.provider, model: ctx.model.id, api: ctx.model.api };
-		return host;
-	};
 	pi.registerTool({
 		name: "ctx_search",
 		label: "Find session evidence",

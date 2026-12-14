@@ -17,21 +17,27 @@ import {
 } from "./protected-tail.ts";
 import { QUEUE_THRESHOLD_TOKENS, type OccupancyThreshold } from "./queue.ts";
 import { dynamiteRoot } from "./store.ts";
+import { isFamily, type TokenizerFamily } from "./tokenizer-families.ts";
 
 export type TokenProfile = {
 	provider: string;
 	model: string;
 	api: string;
 	trustUsage?: boolean;
+	/** Bind signed Responses reasoning to its own assistant output only. */
+	trustReasoningOutput?: boolean;
 	/** Explicit host input cap after output reservation, measured in the configured wire metric. */
 	hardInputTokens?: number;
 	/** Conservative local allowance per inline image. Never evidence for an automatic cut. */
 	imageReserveTokens?: number;
-	encoding?: "o200k_base" | "cl100k_base";
+	encoding?: TokenizerFamily | "estimate";
 };
 
 export type DynamiteConfig = {
+	workerPolicy?: "inherit" | "manual";
 	tokenProfiles?: TokenProfile[];
+	/** Derived on read only. Never write a partial configuration back over the user's file. */
+	profileErrors?: { message: string; route?: Pick<TokenProfile, "provider" | "model" | "api"> }[];
 	reviewTools?: boolean;
 	showTokenHints?: boolean;
 	enabled: boolean;
@@ -196,17 +202,40 @@ export function normalizeConfig(raw: unknown): {
 	}
 	if (input.tokenProfiles !== undefined) {
 		const profiles = input.tokenProfiles;
-		if (Array.isArray(profiles) && profiles.every(p => p &&
-			[p.provider, p.model, p.api].every(key => typeof key === "string" && key.trim()) &&
-			(p.trustUsage === undefined || typeof p.trustUsage === "boolean") &&
-			(p.imageReserveTokens === undefined || asPositiveInt(p.imageReserveTokens) !== undefined) &&
-			(p.hardInputTokens === undefined || (asPositiveInt(p.hardInputTokens) !== undefined && !!p.encoding)) &&
-			(p.encoding === undefined || p.encoding === "o200k_base" || p.encoding === "cl100k_base"))) {
-			config.tokenProfiles = profiles.map(({provider,model,api,trustUsage,encoding,hardInputTokens,imageReserveTokens}) =>
-				({provider,model,api,trustUsage,encoding,...(hardInputTokens ? {hardInputTokens}:{}),...(imageReserveTokens ? {imageReserveTokens}:{})}));
-		} else warnings.push("Ignoring invalid tokenProfiles; using text estimates");
+		const invalid = (field: string, route?: Pick<TokenProfile, "provider" | "model" | "api">) => {
+			const message = `Fix ${field} in dynamite/config.json before sending.`;
+			warnings.push(message);
+			(config.profileErrors ??= []).push({ message, route });
+		};
+		if (!Array.isArray(profiles)) invalid("tokenProfiles");
+		else {
+			config.tokenProfiles = [];
+			for (const [i, p] of profiles.entries()) {
+				const field = `tokenProfiles[${i}]`;
+				if (!p || ![p.provider, p.model, p.api].every(key => typeof key === "string" && key.trim())) {
+					invalid(field + " (provider, model and api required)");
+					continue;
+				}
+				const { provider, model, api, trustUsage, trustReasoningOutput, encoding, hardInputTokens, imageReserveTokens } = p;
+				const route = { provider, model, api };
+				if ((trustUsage !== undefined && typeof trustUsage !== "boolean") ||
+					(trustReasoningOutput !== undefined && typeof trustReasoningOutput !== "boolean") ||
+					(imageReserveTokens !== undefined && asPositiveInt(imageReserveTokens) === undefined) ||
+					(hardInputTokens !== undefined && (asPositiveInt(hardInputTokens) === undefined || !isFamily(encoding))) ||
+					(encoding !== undefined && encoding !== "estimate" && !isFamily(encoding))) {
+					invalid(field, route);
+					continue;
+				}
+				config.tokenProfiles.push({ ...route, trustUsage, trustReasoningOutput, encoding, hardInputTokens, imageReserveTokens });
+			}
+		}
 	}
 
+	if (input.workerPolicy === "inherit" || input.workerPolicy === "manual") config.workerPolicy = input.workerPolicy;
+	else if (input.workerPolicy !== undefined) {
+		config.workerPolicy = "manual";
+		warnings.push("workerPolicy must be inherit or manual; leaving worker selection to the host");
+	}
 	const enabled = readBoolean(input.enabled);
 	if (enabled !== undefined) config.enabled = enabled;
 	else if (input.enabled !== undefined)
@@ -359,6 +388,7 @@ function cloneConfig(config: DynamiteConfig): DynamiteConfig {
 		protectedTail: { ...config.protectedTail },
 		compressionFallbackModels: [...config.compressionFallbackModels],
 		...(config.tokenProfiles ? { tokenProfiles: config.tokenProfiles.map(p => ({...p})) } : {}),
+		...(config.profileErrors ? { profileErrors: config.profileErrors.map(e => ({ ...e, route: e.route && { ...e.route } })) } : {}),
 	};
 }
 
@@ -368,11 +398,20 @@ export function readConfig(agentDir: string): {
 	warnings: string[];
 } {
 	const path = configPath(agentDir);
+	const unreadable = () => {
+		configCache.delete(path);
+		const message = "Cannot read dynamite/config.json. Check permissions and JSON before sending.";
+		const config = cloneConfig(DEFAULT_CONFIG);
+		config.workerPolicy = "manual";
+		config.profileErrors = [{ message }];
+		return { config, path, warnings: [message] };
+	};
 	let stamp: { mtimeMs: number; size: number } | undefined;
 	try {
 		const stat = statSync(path);
 		stamp = { mtimeMs: stat.mtimeMs, size: stat.size };
-	} catch {
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return unreadable();
 		stamp = undefined;
 	}
 
@@ -401,20 +440,18 @@ export function readConfig(agentDir: string): {
 
 	try {
 		const parsed = JSON.parse(readFileSync(path, "utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return unreadable();
 		const { config, warnings } = normalizeConfig(parsed);
 		configCache.set(path, { ...stamp, config, warnings });
 		return { config: cloneConfig(config), path, warnings };
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		return {
-			config: cloneConfig(DEFAULT_CONFIG),
-			path,
-			warnings: [`config unreadable (${message}); using defaults`],
-		};
+	} catch {
+		// A JSON parse error may quote private configuration values.
+		return unreadable();
 	}
 }
 
 export function writeConfig(agentDir: string, config: DynamiteConfig): string {
+	if (config.profileErrors?.length) throw Error(config.profileErrors[0].message);
 	const path = configPath(agentDir);
 	mkdirSync(dirname(path), { recursive: true });
 	writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, "utf8");

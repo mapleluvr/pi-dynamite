@@ -2,6 +2,8 @@
 
 适用范围：Windows、PowerShell 7、Node 24、Pi 1.10.0 和本机的 Pakka 开发工具。先在**新 Session** 里做一次真实开发，用同一目录的 `-Continue` 验证重开。操作前保存当前工作的书面接续入口。正式的 Pi 启动习惯和其他项目保持原样。
 
+换用上下文管理插件时，建议保留旧 Session，在原 cwd 和同一套 Pi Session 存储下用原生 `pi` 开新 Session，运行 [`/ctx-dig [主题]`](ctx-runtime-model.md#session-archaeology)。先关闭原管理插件，再加载 Dynamite。下述隔离试用有自己的 Session 目录，只能考古该试用目录的历史；公共 Pi 历史留在原处。
+
 ## 从工作区或子仓启动
 
 在目标目录打开交互式 PowerShell。把第一行改为安装位置；从源码使用时先在该工作树执行 `npm ci`。
@@ -27,10 +29,12 @@ $launch = 'D:\Projects\PiAgent\.worktrees\pi-dynamite-workbench-design\scripts\S
 
 ## 遇到暂停
 
+先看 `/ctx-check`。出现 `[PENDING/input]` 时，原任务已在 Session 中；`[PENDING/continuation]` 还意味着已有工具结果。修正设置后用 `/ctx-continue`，无需重新输入任务。重开同一 Session 后可再检查。若放弃，`/ctx-cancel` 会写入撤回提示，已执行的操作需另行核对。遇到 `[CHANGED]` 或 `[UNKNOWN]`，先核实新增消息、实际送达情况和工具效果。
+
 | 现象 | 下一步 |
 | --- | --- |
-| 首次管理的历史或新 Fork 超过目标 | 检查原 Session、当前任务和预期工作集。可以在 `/dynamite` 调高目标；愿意从请求中省略早段时，运行 `/ctx-takeover cut`，再提交一次下一步输入。授权只用于当前分支的下一次转换，先兑现就绪编辑，必要时才截断。 |
-| 发送前才发现空间不足且有其他就绪编辑 | 检查 `/ctx-info`，选择 `/ctx-flush` 后重试，让 Pi 重新转换原生调用。 |
+| 首次管理的历史或新 Fork 超过目标 | 检查原 Session、当前任务和预期工作集。可以在 `/dynamite` 调高目标；愿意从请求中省略早段时，运行 `/ctx-takeover cut`，收到授权回执后用 `/ctx-continue` 接续，保留原输入一份。授权只用于当前分支的下一次转换，先兑现就绪编辑，必要时才截断。 |
+| 发送前才发现空间不足且有其他就绪编辑 | 检查 `/ctx-info`，选择 `/ctx-flush` 后用 `/ctx-continue`，让 Pi 重新转换原生调用。 |
 | 当前输入、保护尾部或不可计量的内容已不容纳 | 缩短输入、核对路由和容量配置，或另开新 Session 并使用交接文档。切勿靠清库或删除原文腾空间。 |
 | 占用、截断的旧日志、身份漂移、缺库或未知提交 | 先停止该 Session 的其他 writer。保全原始 Session、整个 profile 及其 SQLite 配套文件。检查原操作回执；不要删除 `.owner`、截掉坏行、重复发送业务操作或重置 profile。 |
 

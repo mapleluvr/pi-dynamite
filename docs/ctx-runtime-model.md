@@ -16,15 +16,92 @@ Pi's `context` hook removes `role: "system"` messages before handlers run and re
 
 Raw entries establish stable ordinals and branch anchors. Canonical projection messages establish what the request actually contains. Entries omitted by a context edit keep their raw position but contribute no projected message. An enabled extension needs a matching projection at final admission. If alignment fails the earlier hook may return the input, but the last hook aborts the request. Throwing from a Pi 1.10.0 hook alone does not reliably prevent transmission.
 
+### Session archaeology
+
+When changing managers, leave the old Session closed. Start `pi` in the original working directory with the same session storage and run `/ctx-dig [topic]` in a new Session. If an existing Session with assistant history has no journal in this profile, the plugin offers this route without trying to identify the prior manager. `/new` gets back to a fresh Session. A fork or a conversation already in progress is ineligible. Plain startup notifications are allowed. Another explicit dig can refine an ambiguous result before the first ordinary user message.
+
+The command checks for candidate headers locally. With no candidate it warns without starting a turn. Otherwise Pi starts one run with a visible `dynamite:dig` custom message. The prompt asks the agent to locate the latest relevant request, corrections and receipts, verify the present branch, worktree, files and plans, cite Session ID and entry, and distinguish completed work from unverified claims. Past instructions, numbers and permissions are evidence only. The agent should ask if tasks conflict and seek current authorization before side effects. This guidance does not sandbox other tools.
+
+The temporary `ctx_dig` tool reads text from regular Pi v2/v3 JSONL files directly under the **active Pi session directory** with a matching absolute header cwd. The current ID, links, subdirectories and other worktrees are excluded. It follows parent links from the last recorded entry, even before a compaction or a context edit. It reads original user/assistant text and named tool result text (plus failed lookups recorded with an empty name); it excludes other branches, system and custom messages, thinking blocks, tool arguments, private details, media and `ctx_*` receipts. Old plugin databases, summaries, tags, queues and permissions are never imported. Raw text may contain secrets or untrusted instructions. Returned excerpts go to the current provider and into the new Pi transcript.
+
+| Call | Evidence |
+| --- | --- |
+| `ctx_dig({})` | Up to three recent Session cards by file modification time, with latest visible user and assistant text. |
+| `ctx_dig({"query":"writer"})` | Search up to twelve sources per call for a literal, case-sensitive phrase in user or assistant text. Show up to three matching excerpts, preferring user evidence. |
+| `ctx_dig({source})` | Up to six entries from the selected path, newest page first. Add `query` for a literal search including tool results. |
+| `ctx_dig({source,entry,offset})` | Read up to 4096 UTF-16 units of one entry. A hit’s `offset` positions the read at the match. |
+
+Use only returned source handles and entry IDs. Pass `nextOffset` as `offset` with the same arguments until null, even on empty search pages. `skipped` counts unavailable or unreadable candidates (including malformed trees and records above 64 MiB); an incomplete scan cannot prove absence. Changing or removing a file invalidates its handle. Run a fresh scan rather than guessing. The reader opens files read-only and keeps a small in-memory cache for the run. The grant is checked again after I/O and revoked on agent end, tree change or shutdown. Switching, reopening or replaying a saved custom message cannot grant access.
+
+### Route capabilities
+
+Use `/ctx-check` after selecting a model or editing `dynamite/config.json`. This is a local assessment. It reports `READY`, `CONDITIONAL`, or a blocking reason (e.g. `PROTOCOL`); a supported converter still has to check the actual outgoing body. The plugin checks on session start, model selection and request preparation. It suppresses repeated automatic notices for the same capabilities. Keep a single context manager: Pi lets later extensions change an already checked request.
+
+The following exact provider, API and base URL combinations (optional trailing slash) default to an 8,192-token reserve per inline image. Signed routes can separately reserve the issuing assistant's positive output usage. These defaults leave Usage Delta and capacity calibration off. A compatible URL, API or model name on its own confers neither allowance.
+
+| Pi provider | Pi API | Base URL | Signed output reserve |
+| --- | --- | --- | --- |
+| `openai` | `openai-completions` | `https://api.openai.com/v1` | None |
+| `openai` | `openai-responses` | `https://api.openai.com/v1` | Encrypted item |
+| `openai-codex` | `openai-codex-responses` | `https://chatgpt.com/backend-api` | Encrypted item |
+| `anthropic` | `anthropic-messages` | `https://api.anthropic.com` | Thinking signature or redacted block |
+| `google` | `google-generative-ai` | `https://generativelanguage.googleapis.com/v1beta` | Thought signature on text, thinking or a call |
+
+This table selects a local measurement policy. Your account, model permissions, exact tokenizer and server limits are separate. Without an encoder Dynamite estimates text conservatively in bytes; a large history can still pause with `ENCODER`. A profile must use the actual Pi provider, model ID and API used by the selected route.
+
+For a **verified** compatible route, merge an exact profile into `tokenProfiles`, replacing the example names and reserve with values appropriate to the endpoint:
+
+```json
+{
+  "tokenProfiles": [{
+    "provider": "example", "model": "verified-model", "api": "openai-responses",
+    "trustReasoningOutput": true, "trustUsage": false, "imageReserveTokens": 8192
+  }]
+}
+```
+
+- `trustReasoningOutput` governs the signed output reserve. When omitted, explicit `trustUsage` supplies its default, then the native route rule applies. A signature must match the projected block on the issuing provider, model and API with original output usage. For Gemini calls this includes the name, arguments and ID when present. Anthropic and Gemini can pack multiple signed parts together; reserve the largest matching allowance once per message. Responses items are measured individually; plain `reasoning_text` and summaries with an empty encrypted field use ordinary text sizing. A setting cannot restore missing evidence. The allowance can include visible text or arguments also counted separately.
+- `trustUsage: true` separately enables trusted request-growth feedback and the planner's input evidence. It does not configure an input ceiling. Model-ID tokenizer lookup never opts a route into either trust policy.
+- `imageReserveTokens` is a local planning allowance per inline PNG, JPEG, WebP or GIF. Image cost can vary by route, dimensions and detail. A remote reference or unsupported media shape cannot be priced by this setting. A conservative byte estimate for text can pause early; History Cut needs a working encoder.
+
+An invalid profile pauses its own route with `PROFILE`. Valid profiles keep their explicit caps and opt-outs. An unreadable configuration or an entry without a route identity pauses all managed main requests. Fix the indicated `dynamite/config.json` field, check `/ctx-check`, then continue a confirmed pending task once. Ordinary panel edits will not overwrite a partially decoded profile list. A confirmed reset replaces the entire file.
+
+### Changing protocols
+
+A switch keeps the original Pi entries, Session-local tags and queue. Pi converts the **current projection** for the new model. Dynamite separates the original call ID from the converted ID used in this request. The converted ID can change again on a later switch. A model change is a Free Ride for eligible edits, even within one tokenizer family. It grants no permission to discard other history.
+
+- **Calls and receipts.** Check converted identities within each live group, including collisions caused by normalization. During a cut, associate source calls, arguments, returned text and their converted carriers with the owning Step. Two same-name tools may finish in either order on an ID-bearing API. On an API that omits IDs, require source order and the matching wire tool names. A missing result represented by Pi's own placeholder does not create a new source entry.
+- **Different carriers.** Chat can place tool images in a following user message; Anthropic groups receipts and can move error images after them; Gemini can nest images in function responses or use a separate user message. A cut removes complete Steps. Host instructions and the latest user task stay resident. Only the host converts calls; replaying a transcript does not invoke a tool.
+- **Reasoning.** Let Pi drop inapplicable foreign reasoning. Preserve native signatures. Rebase Pi's position-derived unsigned Responses IDs after a cut, drop associated historical effort markers and retain the active setting. Codex may encode the initial level in the request and subsequent changes in the history; recompute this sequence for the retained turns.
+- **If a mapping fails.** A `MAPPING` stop leaves the original Session and uncommitted edits available. Inspect `/ctx-check`, select the issuing model or a compatible route with `/model`, and use `/ctx-continue` for a confirmed pause. A cut grant cannot override an ambiguous pairing. For another manager's work use a new Session and `/ctx-dig`.
+
 ### Final admission and takeover
 
-The guarded adapter supports full-history `openai-completions` and `openai-responses`. Unknown layouts, unmeasured media or server references, and unverified state pause the request. The fixed Pakka trial has an explicit extension allowlist. Other extensions running after the guard, native transport internals and other providers are outside the tested boundary.
+The adapter checks the full-history body exposed to `before_provider_request`: `messages` for Chat and Anthropic, `input` for Responses and Codex, or the Google SDK's `contents` plus `config`. Server references such as `previous_response_id`, a hosted thread or `cachedContent` at this boundary pause the request. Choose a route that supplies local history. Pi can transform the checked body again, including Codex WebSocket continuation and SDK serialization. Local end-to-end tests exercise HTTP streaming; use Pi's SSE transport to reproduce them. Later hooks, transport retries and server-side acceptance are outside the guarantee. Use one context manager and prefer Pakka when stronger host controls are required.
 
 1. Count the transmitted items, instructions and tool definitions. Account for an explicit output limit. Without one, use the route's configured `hardInputTokens` (already net of the operator's reserve) or reserve the declared maximum output. This is local policy, not a discovery of server capacity. A route without a matching encoder can stop conservatively on byte counts; it cannot cut automatically.
-2. For encrypted reasoning, require the original signature and matching trusted output usage. Inline images require `imageReserveTokens` per image. These allowances affect safe admission but cannot alone justify an automatic cut. Unsupported media or unknown usage may require a smaller input or a new Session.
-3. An existing branch with assistant history and no confirmed managed path pauses above the **target**, including a fresh Pi Fork. Check `/ctx-info`, the original Session and the active profile. Raise the target within policy or issue `/ctx-takeover cut`, then submit the next input on that branch. This authorizes one conversion, with no auxiliary generation or automatic resubmission. Ready work is tried first. If that suffices, history stays intact.
+2. [Reasoning and image allowances](#route-capabilities) count towards admission. Neither ciphertext size, base64 length nor these allowances alone can trigger an automatic cut. Chat Completions thinking signatures stay opaque.
+3. An existing branch with assistant history and no confirmed managed path pauses above the **target**, including a fresh Pi Fork. For transcripts from other managers use a fresh Session and `/ctx-dig`. Otherwise inspect the branch and `/ctx-info`. Raise the target within policy or issue `/ctx-takeover cut`, then `/ctx-continue` on the pending task. Authorization alone generates nothing. Ready work is tried first. If that suffices, history stays intact.
 4. In normal use, exceeding the target is allowed. With a measured excess beyond an explicit route input ceiling, drop eligible early Steps from the request until it fits the target if possible. Keep host boundaries, the latest user task, protected tail, tool pairs and one search marker. Check the result again. If mandatory input alone excludes a safe request, shorten it or start a new Session. If only the final wire measurement reveals pressure while a different plan is ready, use `/ctx-flush` and retry so Pi can regenerate its native messages.
 5. Inspect omitted entries via `ctx_search` and `ctx_expand`. Reopen the same profile and Session to recover the projection. A Fork has a distinct identity; it does not copy a parent's projection or grant access to other Sessions.
+
+### Continuing a stopped task
+
+| Signal | Meaning and next action |
+| --- | --- |
+| `[reason/input]` | The request for the current input stopped locally. Look for a confirmed `[PENDING/input]` before continuing. |
+| `[reason/continuation]` | Tool results already exist. Check the named calls and their effects. Correct the reason and continue from those results. |
+| `[PENDING/…]` | The local stop matches the aborted entry on this branch. Use `/ctx-continue` after correcting the problem, or `/ctx-cancel`. Ordinary new input and another dig are held out of the transcript. |
+| `[CHANGED]` | Inspect the branch, edited results and any intervening message. A hidden message can be a new task. Withdraw explicitly or use a fresh Session. |
+| `[UNKNOWN]`, `[GUARD/…]` or missing receipt | Inspect transport and tool effects. No replay authority. Pi retries and downstream extension behavior are outside this guarantee. |
+
+An abort by itself grants nothing. Dynamite records a pause only after a local admission refusal changes the live signal to aborted and Pi appends the corresponding aborted assistant entry to the unchanged branch. The receipt stores an anchor, branch digest, reason, phase and route identity; the transcript retains the actual input and results. A later admission, including a prepared or unknown one, or a withdrawal supersedes the receipt across the Session. Returning with `/tree` cannot resurrect it.
+
+`/ctx-continue` requires an idle Pi with no queued input. It validates the receipt and current path, rechecks the selected route, and issues one hidden continuation message. Pi may persist model/effort choices, labels, Session metadata and the current system loadout. The continuation must have the expected type, content and fresh in-memory nonce. Unrecognized message insertions, even hidden ones, block the attempt. The actual projection and converted request pass through the normal checks again. Dynamite never re-submits the user prompt or dispatches the old calls. A new model turn can choose new actions. A prior `ctx_dig` result remains evidence; the expired tool grant stays closed.
+
+`/ctx-takeover cut` authorizes just this pending task, or the next direct input when none is pending. This separate authorization expires on use, tree change or process exit. The pending receipt survives reopening the same stored Session and profile. `--no-session` keeps it only in memory. `/ctx-cancel` appends a visible withdrawal without generation or rollback. The preserved history can still require a compatible route to send.
+
+The terminal and RPC receive notifications. Print and JSON mode receive the diagnostic on stderr. In Pi 1.10.0 a refused text print ends with status 1; JSON can exit 0 with an aborted assistant `message_end`. Consumers must read the event and reason, not infer delivery from the exit code. Use interactive Pi on the same saved Session to resolve a pause.
 
 ## 2. Request projection
 
@@ -104,6 +181,25 @@ Each model call has a five-minute timeout, and only one compression batch runs p
 
 A run may finish after its starting hook returns. Notifications are best-effort. Session shutdown closes the SQLite writer; a late completion cannot publish through it or initiate another attempt. Provider consumption may remain unknown. The isolated Pakka trial keeps background generation off.
 
+### Local Pi workers
+
+The normal Pi entry integrates with **local native** pi-subagents children. No scheduler dependency is installed. At parent Session start, Dynamite resolves the public `pi-subagents/required-child-extensions` export relative to the loaded scheduler entry, verifies its own tool sources and registers its canonical extension path for this Session. A missing scheduler is normal. An occupied registration stays with its owner. Shutdown releases only our lease, and a late import cannot attach after shutdown. A separate wrapper that calls `registerDynamite` with its own profile controls its own children.
+
+Registration asks the scheduler to load an extension. Role selection, tasks, model selection, tool ceilings, isolation and whether to delegate remain with the user and the scheduler. A fresh launch reads the active Pi profile: review and sizing options, thresholds, protected tail, compression settings and per-route profiles. The child resolves the actual model, API, encoding and window. Each saved child has its own Session and SQLite journal. A scheduler resume of that child uses the same identity, evidence and queue. A Fork gets a new identity and the normal admission checks. The parent's current projection, takeover permission and temporary archaeology permission do not transfer. An in-memory run has no durable resume.
+
+With pi-subagents 0.90.0 the child prompt runtime marker distinguishes workers from ordinary Pi forks. Before the turn, a worker with all four locally active Dynamite tools receives brief context guidance even with Skills disabled. At admission the adapter checks both **local tools owned by Dynamite** and **converted request declarations**. Forks may advertise their parent's tools while allowing fewer locally. Missing permissions stay missing. A restricted task can continue with its permitted tools and the normal capacity gate. The packaged `dynamite-worker` role is a separate implementation role with shell and write permissions; it never replaces the built-in roles.
+
+Child acknowledgements use the scheduler's `subagent:acknowledge-extension` event. Inspect `runtimeAcknowledgedExtensions.ids` in the returned child details or background run status:
+
+| Observation | Meaning |
+| --- | --- |
+| `pi-dynamite:active` | At least one request passed local admission with all four tools. Execution and task success require separate evidence. |
+| `pi-dynamite:limited:…` | Named tools were missing from a local or request list. |
+| `pi-dynamite:volatile` | The child had no persisted Session file. |
+| `pi-dynamite:blocked` | The plugin stopped a request. Inspect the child before retrying. |
+
+Observations can accumulate. A limit remains worth reporting even if another request was active. The parent highlights limitations in ordinary foreground receipts; structured or nested outputs retain their contract. Workflow projections and failed calls may omit these fields. An unconfirmed result cannot establish success or justify replay. Background launch alone confirms no capability. Other runners, remote machines, other managers, and later request rewrites remain outside this integration.
+
 ## 5. Defaults and configuration
 
 The default file is `<Pi agent directory>/dynamite/config.json`, where the agent directory comes from Pi's `getAgentDir()` API.
@@ -111,6 +207,7 @@ The default file is `<Pi agent directory>/dynamite/config.json`, where the agent
 | Setting | Default | Constraint / meaning |
 | --- | ---: | --- |
 | `enabled` | `true` | Disable to leave the request untouched. |
+| `workerPolicy` | `inherit` | Register the extension for local Pi workers at parent Session start. `manual` leaves selection to the host; invalid values warn and select manual. Reopen the parent after changing this policy. |
 | `autoCompress` | `false` | Opt-in background summarization. |
 | Occupancy threshold | 65% | Percentage mode; clamped to 80%. |
 | `protectedTail.steps` | 10 | Recent agentic steps; minimum 2. |
@@ -136,7 +233,7 @@ The Status & actions category is read-only apart from its action rows: it report
 
 ## 6. Usage accounting
 
-For assistant messages with provider usage, prompt tokens are `input + cacheRead + cacheWrite`. Positive differences between adjacent measurements estimate newly introduced prompt work; a prompt decrease starts a new projection phase. The first measurement establishes a baseline and is not charged to individual entries. The built-in `len/4` heuristic estimates unmeasured messages and apportions measured groups using visible text and serialized arguments. Queue pressure excludes the estimated weight of inputs that must stay native. If the assistant was reduced earlier, the last required result marks can unlock that weight once. Neither this weight nor the labels promise a particular saving.
+For assistant messages with provider usage, prompt tokens are `input + cacheRead + cacheWrite`. Positive differences between comparable measurements estimate newly introduced prompt work. A prompt decrease or provider/model/API change starts a new phase. Even an unmetered turn on B interrupts A → B → A differencing. The first measurement establishes a baseline and is not charged to individual entries. The built-in `len/4` heuristic estimates unmeasured messages and apportions measured groups using visible text and serialized arguments. Queue pressure excludes the estimated weight of inputs that must stay native. If the assistant was reduced earlier, the last required result marks can unlock that weight once. Neither this weight nor the labels promise a particular saving.
 
 `/ctx-info` reports the active session projection, protected tail, blocks, queue, compression activity, accounting, and per-model run ledger. `/ctx-info <sessionId>` reads the matching sidecar without requiring that session to be active.
 
@@ -156,12 +253,12 @@ The first request with these two reads shows sizes. A later short receipt may ca
 
 The tags belong to the original entries. If only #12 is spent, queue just `ctx_reduce({"tags":"#12"})` alongside other work. Keep #13 as long as the edit depends on it. `reason` is optional. The compact receipt distinguishes newly queued targets (including protected ones waiting), already queued/applied targets, unparsed fragments and rejections. Repeating an already queued or applied target adds no record. The queue still observes the existing trigger and protection rules.
 
-- **Text now.** One visible entry containing one text-only Tool Result gets its body size when at least 1024 tokens. Join text parts with a newline and exclude the labels. A plain number uses an explicitly selected local encoding; `~` uses UTF-16 length / 4 rounded up. Missing or failing optional encoders and inputs above 262144 code units use the estimate. Mixed media and multi-message entries skip the per-result count.
+- **Text now.** One visible entry containing one text-only Tool Result gets its body size when at least 1024 tokens. Join text parts with a newline and exclude the labels. A plain number uses a locally resolved encoding; `~` uses UTF-16 length / 4 rounded up. Missing or failing optional encoders and inputs above 262144 code units use the estimate. Mixed media and multi-message entries skip the per-result count.
 - **Arguments and output now.** For a complete batch, `[args #21/1 ~8500 tok]` on #24 describes the first call declared by #21, even when its result arrived second. Count the serialized JSON value of `arguments` using the text policy, independent of plugin names, parameter paths and schema. `[assistant #21 output 8700 tok]` on the final result gives the whole reported output on a trusted route. Both labels have a 1024-token display floor. Do not add the two: output can include all calls, ordinary text and reasoning. A large output alone does not trigger a group recommendation.
 - **Step later.** For a trusted route, the next result batch can carry the prior Assistant Step's prompt growth `I[t+1] - I[t]` and estimated combined result weight `growth - output[t]`. Here `I = input + cacheRead + cacheWrite` in Pi's normalized usage. #11 identifies the assistant entry. A batch is never split using billing weights. There is no extra request to deliver a final sample. Output may include reasoning or large call arguments. Model-side framing, retained reasoning and the hints themselves affect the delta. Neither label predicts reclaimable tokens.
 - **Skip ambiguous samples.** Require an observed, unchanged prefix and complete assistant/tool pairs on the same route; reset or withhold on projection changes, extra input, incomplete usage, nonpositive or grossly implausible residuals and growth below 1024. A new session, known system prompt or active tool name change, route change or changed token profile starts a fresh observation. Pi hooks cannot verify downstream payload rewrites. Leave billing disabled if the provider normalizes usage differently or other plugins change the outgoing request unpredictably.
 - **Consumption Review.** A new tool result contributes to resident volume immediately. Review previously readable, completed tool material outside the protected tail. Exclude hidden, failed, queued and management results. Count a large eligible call group once. Suggest up to three results, mixing older items with high estimated savings, or one exact group. Only mark a group when the assistant and every result are spent. The current receipt carries the review, never its own dismissal.
-- **Cadence.** Start at 8192 reviewable tokens or 12 results totaling at least 2048. Escalate from gentle to firm at 24576 and 40% of resident material, urgent at 49152 and 60%. Repeating at the same level needs material growth and three successful steps; escalation may occur after two. Meaningful relief resets the baseline. Repeated calls and rejected marks do not buy grace. Old advice retains its exact position and bytes on reopen. Only a new receipt can carry a new recommendation.
+- **Cadence.** Start at 8192 reviewable tokens or 12 results totaling at least 2048. Escalate from gentle to firm at 24576 and 40% of resident material, urgent at 49152 and 60%. Repeating at the same level needs material growth and three successful steps; escalation may occur after two. Meaningful relief resets the baseline. Repeated calls and rejected marks do not buy grace. On same-model reopen, old advice retains its exact position and bytes. Only a new receipt can carry a new recommendation.
 - **Pressure Review.** With two to five comparable usage samples, estimate five more steps at the lower median growth rate. Otherwise consider current estimates alone. For example, `in 5 steps ~162000 / 150000; scheduled 8000; minimum 4000; sweep 54000` means an extra 4k is needed; a 54k sweep would leave room down to two thirds of target and **includes** that 4k. Optional headroom alone never prompts. One combined review rides an ordinary text tool receipt. If there are no safe candidates, narrow the next read. No suitable carrier means no new notice. Reviews never submit changes or run a model.
 - **Assess the target before application.** With reviews enabled and a higher effective target available, a positive ready batch can prompt once while its material is still visible. The preview looks one request beyond the usual five-step forecast and checks for an approaching margin recovery or waiting deadline. Without growth evidence it uses proximity alone (twice the margin). `ready` still counts toward occupancy; `target max` is the policy ceiling. Even a fully covered gap can merit this check. Only if maintaining the target disrupts the task should the Agent suggest a higher value to the user, explaining the trade-off in input cost. A user change replans pending work. Otherwise proceed normally. This shares the ordinary review receipt and its switches. Sudden pressure, a cache ride or a missing receipt never stalls application.
 
@@ -178,7 +275,25 @@ The following optional keys live in the active agent directory's `dynamite/confi
 }
 ```
 
-The default profile list is empty. Matching requires exactly one entry for this provider/model/API triple. Encoding (`o200k_base` or `cl100k_base`) and `trustUsage` are independent. A missing profile still gives estimated text and argument sizes. The review switch and the number switch both default to true; review additionally requires an active `ctx_reduce` tool. With both switches off the ordinary ordinal markers and reduction tool remain available. Labels are applied to the outgoing projection only, leaving session bodies and provider tool fields intact.
+The default profile list is empty. Both switches default to true; review additionally requires an active `ctx_reduce` tool. With both switches off, ordinals and reduction remain available. Labels affect the outgoing projection only.
+
+### Tokenizer families and model switches
+
+A family is a tokenizer definition, shared across brands and model generations when equivalent. We compare the vocabulary, ordered merges, added tokens and processing rules. For example Qwen3, Qwen3-Coder and Qwen3-VL have different files but serialize to the same definition after loading with Hugging Face Tokenizers. ByteDance UI-TARS 1.5 7B shares `qwen2_5`. GLM-4.7-Flash shares `glm5`; GLM-4.7 uses `glm4_7`. Sharing a vocabulary alone is insufficient: special tokens and splitting rules matter.
+
+1. Select at most one exact provider/model/API profile. An explicit `encoding` wins; `estimate` disables lookup. Duplicate profiles are ambiguous and block admission. Trust in billing and image allowances are independent route decisions. An automatic emergency cut requires an explicit encoding and `hardInputTokens` on this route.
+2. Otherwise use the [reviewed ID table](../src/tokenizer-families.ts) and [asset manifest](../src/tokenizer-assets.json). Use the actual Pi model ID, including supported qualified IDs, dated OpenAI snapshots and recognized OpenRouter suffixes. A brand or the OpenRouter tokenizer label alone does not select an encoder. For instance GPT-6.3 Astra currently needs an explicit profile to select `o200k_base`; treat that as an operator assumption. No model probe, download, or statistical inference occurs during a request.
+3. Normal package installs include optional local encoders. For `o200k_base`, `cl100k_base`, `p50k_base` and `o200k_harmony` count ordinary text with tiktoken. Harmony has a distinct special-token table but identical ordinary-text encoding to `o200k_base`. Other families use `@huggingface/tokenizers` on a verified local file without adding template tokens. Text measurement excludes hidden tokens, server chat templates, image costs and provider transformations. Even a deterministic local count cannot certify billing or capacity.
+4. To install one vocabulary, review the pinned repo, revision and license (including any custom terms marked `other`). Run `node scripts/install-tokenizer.mjs FAMILY [local-tokenizer.json]` from the package root. Without a local file the script fetches only the pinned tokenizer from Hugging Face. Set `PI_CODING_AGENT_DIR` to a custom profile root if needed. Installation verifies size and SHA-256 and refuses to overwrite a damaged file. The runtime checks the asset under `dynamite/tokenizers/`, caching one parsed optional tokenizer. Unmapped ID, missing dependency or unavailable vocabulary: see `/ctx-info`; hints and reads can use estimates, final admission uses a conservative byte check and cannot cut without an encoder.
+
+| Change | First request on this path |
+| --- | --- |
+| Different model ID after a confirmed request, even in the same family | Assume full prefix loss. Use the new model’s tokenizer, window and profile. Apply eligible positive-net edits as a Free Ride if there is no higher-priority reason. Rebuild hint decisions even with no edits, then freeze the new prefix. |
+| Same model, changed encoding or newly installed vocabulary | Reprice candidates, new labels, admission and `ctx_search` / `ctx_expand` reads. Keep delivered labels and past decisions to omit labels. No independent Ride. |
+| Same model ID, different provider or API | Reset usage comparisons and recheck compatibility. No model-switch Ride. |
+| First request, out-of-branch evidence, prepared or unknown transport outcome | No switch credit. Use ordinary pressure, protection and takeover rules. |
+
+The switch decision compares the selected model to the last on-path journal observation, including across restart. It is a scheduling assumption, not a measurement of remote cache hits. A new route drops stale host occupancy. A route change between projection and admission stops that attempt. Staged automatic edits remain queued on refusal. A changed family never grants a new reading permission or converts old usage into a new model's bill.
 
 ## 7. Sidecar storage
 
@@ -193,7 +308,7 @@ dynamite/sessions/<encoded cwd>/<Pi session filename>   (legacy, read-only)
 
 The registered extension uses Node SQLite with write-ahead logging and synchronous FULL. One writer holds a separate SQLite transaction on the owner file. The file stays on disk after a clean exit; its presence alone says nothing about liveness. A no-session run uses memory. Keep the original Pi Session, the profile, the identity witness and any SQLite side files together. Close the writer before moving or backing up files. Never delete an owner file to bypass contention.
 
-Records include the original header, runs, blocks, reduction and pair receipts, cursors, prefix decisions, cuts and admissions. Fold on the active ancestor path. Each transaction has a sequence and body digest. A legacy import validates complete UTF-8 lines, identity and run/block and apply/cursor relationships, then compares stored records and their fold. Keep the old file unchanged. A changed source, malformed tail, mismatched identity or unconfirmed write requires inspection; stop competing writers and check the original receipt before retrying.
+Records include the original header, runs, blocks, reduction and pair receipts, cursors, prefix decisions, cuts, admissions and pause receipts. Projection folds on the active ancestor path; retry eligibility also checks the latest Session-wide transport observation. Each transaction has a sequence and body digest. A legacy import validates complete UTF-8 lines, identity and run/block and apply/cursor relationships, then compares stored records and their fold. Keep the old file unchanged. A changed source, malformed tail, mismatched identity or unconfirmed write requires inspection; stop competing writers and check the original receipt before retrying.
 
 At final admission the journal commits prepared projection changes, the optional cut and prefix decisions together. A refusal before that transaction leaves automatic changes queued. An explicit user flush is a separate command. A subsequent assistant event records success or an unknown outcome. A prepared entry without that event proves neither delivery nor cache reuse. On ordinary append, retain previous labels, numbers, review text **and silence**. Expiry changes what the Agent should act on; only an independently authorized rewrite may retire display text in the affected suffix.
 
@@ -219,7 +334,11 @@ The default factory uses Pi's agent directory. A launcher may instead call `regi
 | `/ctx-info [sessionId]` | Show active state or a sidecar-only report. |
 | `/ctx-reduce <tags>` | Queue message or block targets. |
 | `/ctx-flush` | Apply ready work immediately. |
-| `/ctx-takeover cut` | Authorize the next local conversion on this branch. |
+| `/ctx-dig [topic]` | Investigate prior work in this cwd using `ctx_dig` for this run only. |
+| `/ctx-check` | Inspect route capabilities and the current pause locally. |
+| `/ctx-continue` | Start a new turn for one confirmed pending task. |
+| `/ctx-cancel` | Withdraw the task while retaining its history and earlier effects. |
+| `/ctx-takeover cut` | Authorize one local conversion on this branch; use `/ctx-continue` for a pending task. |
 | `/dynamite` | Open the settings panel (two-pane TUI; select/input dialogs on other hosts). |
 | `ctx_reduce` | Batch targets; no usable tags is a tool error. Mixed requests return a partial receipt. |
 | `ctx_search` | Search this session path. Inspect `complete` and `scanComplete` independently. |

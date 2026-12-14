@@ -105,8 +105,8 @@ export function createApplicationPlanner() {
         }
         // Wait and volume are fallbacks for missing occupancy, not expiry dates
         // for a warm prefix. Only an already affected suffix can ride for free.
-        const ride = advanced && rewrite !== undefined && earliestChange !== undefined &&
-            earliestChange >= rewrite && net > 0;
+        const ride = earliestChange !== undefined && net > 0 &&
+            (input.prefixInvalidated === true || (advanced && rewrite !== undefined && earliestChange >= rewrite));
         const unknown = !knownTokens && !knownPercent;
         const relief = knownTokens && coversCurrentDemand(target, tokens, net, waited);
         let reason;
@@ -244,6 +244,7 @@ export function createRequestPlanner() {
             tokens = Math.max(resident, confirmed.estimate);
         const decision = decide({
             scope: JSON.stringify([scope, route]),
+            prefixInvalidated: input.prefixInvalidated,
             path,
             success: evidence.success,
             provenInput: advanced ? evidence.provenInput : undefined,
