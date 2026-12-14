@@ -2,25 +2,26 @@
 import { createHash } from "node:crypto";
 import { link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { extname, join, resolve } from "node:path";
 import assets from "../src/tokenizer-assets.json" with { type: "json" };
 
 const [name, source, ...extra] = process.argv.slice(2);
 if (!Object.hasOwn(assets, name) || extra.length) {
-	console.error("Usage: node scripts/install-tokenizer.mjs FAMILY [local-tokenizer.json]");
+	console.error("Usage: node scripts/install-tokenizer.mjs FAMILY [local-tokenizer-file]");
 	console.error("Available families: " + Object.keys(assets).join(", "));
 	process.exitCode = 1;
 } else {
 	const asset = assets[name];
 	const root = resolve(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"));
 	const dir = join(root, "dynamite", "tokenizers");
-	const dest = join(dir, asset.sha256 + ".json");
+	const filename = asset.file ?? "tokenizer.json";
+	const dest = join(dir, asset.sha256 + extname(filename));
 	const verify = bytes => {
 		if (bytes.length !== asset.size || createHash("sha256").update(bytes).digest("hex") !== asset.sha256)
 			throw Error("Tokenizer checksum mismatch. Check the pinned revision and file; no replacement performed.");
 		return bytes;
 	};
-	const url = "https://huggingface.co/" + asset.repo + "/resolve/" + asset.revision + "/tokenizer.json";
+	const url = "https://huggingface.co/" + asset.repo + "/resolve/" + asset.revision + "/" + filename;
 	async function download() {
 		const response = await fetch(url, {signal: AbortSignal.timeout(90000)});
 		if (!response.ok || !response.body) throw Error("Tokenizer download failed: HTTP " + response.status);

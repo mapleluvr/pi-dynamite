@@ -89,13 +89,19 @@ Large text results and serialized call arguments carry separate sizes, including
 
 ## Tokenizers and switching models
 
-Run `/ctx-info` to see which tokenizer is active, why it was selected or why sizing is approximate. Recognized OpenAI text encodings work with a normal installation including optional dependencies. Other supported families share one verified vocabulary per family. From the installed package root, for example:
+Run `/ctx-info` to see which tokenizer is active, why it was selected or why sizing is approximate. Recognized OpenAI text encodings work with a normal installation including optional dependencies. GPT-5.x and GPT-6.x IDs with recognized variants, including Sol and Astra, select `o200k_base` automatically. This leaves billing trust and automatic History Cut opt-in. Other supported families share one verified vocabulary per family. Choose the ones you use and run their commands from the installed package root:
 
 ```text
+node scripts/install-tokenizer.mjs deepseek_v4_1
+node scripts/install-tokenizer.mjs deepseek_v4
+node scripts/install-tokenizer.mjs kimi_k3
+node scripts/install-tokenizer.mjs gemma4
 node scripts/install-tokenizer.mjs qwen3
 ```
 
-This explicitly downloads a pinned tokenizer from Hugging Face. For an offline install append the path to the matching local `tokenizer.json`. Use the same `PI_CODING_AGENT_DIR` as the Pi profile. Normal requests never fetch tokenizers. Review [available assets and licenses](src/tokenizer-assets.json) and [selection, overrides and limits](docs/ctx-runtime-model.md#tokenizer-families-and-model-switches).
+DeepSeek's own `deepseek-flash` and `deepseek-v4-flash` use `deepseek_v4_1`; OpenRouter’s `deepseek/deepseek-v4-flash` uses `deepseek_v4`. Kimi K3 and K3.1 Pro share [one Kimi vocabulary](docs/Kimi-K3-LICENSE.txt). Google's SDK maps Gemini 3.1 Pro Preview, 3.1 Flash Lite and 3.5 Flash to Gemma 4. Check the selected route with `/ctx-check`. If it paused for a missing encoder, install the vocabulary and run `/ctx-continue` once.
+
+Each command explicitly downloads a pinned tokenizer from Hugging Face. For an offline install append the path to the matching local `tokenizer.json` or, for Kimi, `tiktoken.model`. Use the same `PI_CODING_AGENT_DIR` as the Pi profile. Normal requests never fetch tokenizers. Review [available assets and licenses](src/tokenizer-assets.json) and [selection, overrides and limits](docs/ctx-runtime-model.md#tokenizer-families-and-model-switches).
 
 Switching models assumes a cold prompt cache. The first request can apply ready edits and refresh size labels even when both models use the same tokenizer. On the same model, changing only the tokenizer preserves prior labels and applies the new count to new results and reads.
 

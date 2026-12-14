@@ -66,9 +66,7 @@ export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: str
 			)
 		: (matches?.length ?? 0) > 1
 			? new AdmissionError("PROFILE", "Ambiguous route: select a single token profile in dynamite/config.json")
-			: !positive(route.contextWindow) ||
-				  !positive(route.maxTokens) ||
-				  (!profile?.hardInputTokens && route.maxTokens >= route.contextWindow)
+			: !positive(route.contextWindow) || !positive(route.maxTokens)
 				? new AdmissionError("WINDOW", "Unknown capacity; verify model window and output allowance")
 				: undefined;
 	const { status, countText } = feedbackFor(config, route, agentDir);
@@ -92,6 +90,9 @@ export function describeRoute(config: DynamiteConfig, route: Route, agentDir: st
 	if (route.api !== chat && !p.output) conditions.push("signed reasoning needs trustReasoningOutput");
 	if (!p.images) conditions.push("inline images need imageReserveTokens");
 	if (!p.countText) conditions.push("conservative text byte ceiling");
+	// Pi can clamp a full-window output maximum after it has the actual context.
+	if (!p.profile?.hardInputTokens && route.maxTokens >= route.contextWindow)
+		conditions.push("final output limit must leave input space");
 	const state = conditions.length ? "CONDITIONAL" : "READY";
 	return [
 		`[${state}] ${label} · ${p.status}`,
