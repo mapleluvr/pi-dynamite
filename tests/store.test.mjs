@@ -323,6 +323,17 @@ test("a foreign store folds every record regardless of anchors", () => {
 	assert.equal(foldRecords(records, null).offPath, 0);
 });
 
+test("skip the entire reduce record when a group proof is malformed", () => {
+  const agentDir = mkdtempSync(join(tmpdir(),"dynamite-"));
+  const path = storePathFor(identity(agentDir));
+  const timestamp = "2026-09-17T06:38:00.000Z";
+  appendRecords(path,[{
+    type:"reduce",id:"damaged",timestamp,atHostEntryId:"e",op:"apply",
+    targets:[{kind:"message",entryId:"a",callGroup:"broken"},{kind:"message",entryId:"b"}],
+  }],{header:makeHeader(identity(agentDir),"0.1.0",timestamp)});
+  assert.equal(readRecords(path).some(r=>r.id==="damaged"),false);
+});
+
 test("malformed lines are skipped instead of breaking every later request", () => {
 	const agentDir = mkdtempSync(join(tmpdir(), "dynamite-store-"));
 	const identity = {

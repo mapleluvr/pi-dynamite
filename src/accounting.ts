@@ -1,27 +1,7 @@
 /**
- * Token accounting from the provider's own billing (docs/ctx-runtime-model.md §5).
- *
- * The live measurement is a **billed differential**: every assistant step reports
- * what the provider charged for the prompt it answered (`input + cacheRead +
- * cacheWrite`, the same identity magic-context uses), and the difference between
- * two consecutive steps is exactly the material that entered the request in
- * between — the user message, the tool call, the tool results. That difference is
- * attributed to the entries of that group, so per-entry numbers are real
- * measurements rather than local guesses.
- *
- * Two properties of the measurement are load-bearing:
- *   - it measures "how much entered the context", which is the same thing the
- *     trigger needs ("how much is still in the raw region"), so trigger and queue
- *     are decided on the same number;
- *   - it assumes nothing changed the projection between the two requests, so a
- *     prompt **drop** is a phase boundary: the projection was applied (a block
- *     committed or reduce items landed) and the baseline resets there. Drops are
- *     counted, not hidden.
- *
- * A local estimator is still needed for two things, and only two: splitting a
- * measured group across the entries inside it (a group can hold several entries
- * and the provider bills the group), and covering entries with no measurement yet
- * (the in-flight tail, the first request of a session). See `src/tokenizer.ts`.
+ * Internal accounting for windows and triggers (docs/ctx-runtime-model.md §6).
+ * A billed group can include changed projections and protocol overhead. Its
+ * per-entry shares use local weights. Model-facing hints are computed separately.
  */
 
 import type { MessageLike } from "./entries.ts";
@@ -51,7 +31,7 @@ export function billedPromptTokens(usage: unknown): number | undefined {
 }
 
 export type TokenAccounting = {
-	/** Tokens per entry: measured where the provider billed for them. */
+	/** Per-entry estimates, using billed group totals where available. */
 	tokensByEntry: Map<string, number>;
 	/** Entries whose number came from a billed group. */
 	measuredEntries: number;

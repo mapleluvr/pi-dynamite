@@ -106,18 +106,19 @@ export type TriggerDecision =
 function occupancyState(
 	usage: ContextUsageLike | undefined,
 	threshold: OccupancyThreshold,
-): { fired: boolean; description: string } {
-	if (!usage) return { fired: false, description: "usage unavailable" };
-	const used = typeof usage.tokens === "number" ? usage.tokens : undefined;
-	const percent = typeof usage.percent === "number" ? usage.percent : undefined;
-	const window =
-		typeof usage.contextWindow === "number" ? usage.contextWindow : undefined;
+): { fired?: boolean; description: string } {
+	if (!usage) return { description: "usage unavailable" };
+	const valid = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+	const window = valid(usage.contextWindow) && usage.contextWindow > 0 ? usage.contextWindow : undefined;
+	const used = valid(usage.tokens) ? usage.tokens :
+		window && valid(usage.percent) ? Math.round(window * usage.percent / 100) : undefined;
+	const percent = valid(usage.percent) ? usage.percent :
+		window && used !== undefined ? 100 * used / window : undefined;
 
 	if (threshold.mode === "percentage") {
 		const limit = Math.min(threshold.percentage, MAX_TRIGGER_PERCENTAGE);
 		if (percent === undefined)
 			return {
-				fired: false,
 				description: `percent unavailable (limit ${limit}%)`,
 			};
 		return {
@@ -133,13 +134,13 @@ function occupancyState(
 			)
 		: threshold.tokens;
 	if (used === undefined)
-		return { fired: false, description: `tokens unavailable (limit ${limit})` };
+		return { description: `tokens unavailable (limit ${limit})` };
 	return { fired: used >= limit, description: `${used} / ${limit} tokens` };
 }
 
 /**
- * Evaluates the two "or" conditions. Occupancy wins when both fire, so the
- * reported cause matches the more urgent reason.
+ * Stateless occupancy check. Queue volume is a fallback for unavailable usage.
+ * The request planner also considers trend, projection differences and retries.
  */
 export function evaluateTrigger(input: {
 	usage: ContextUsageLike | undefined;
@@ -159,7 +160,7 @@ export function evaluateTrigger(input: {
 			},
 		};
 	}
-	if (input.queuedTokens >= queueThreshold) {
+	if (occupancy.fired === undefined && input.queuedTokens >= queueThreshold) {
 		return {
 			trigger: true,
 			cause: "reduce-threshold",
@@ -171,7 +172,7 @@ export function evaluateTrigger(input: {
 	}
 	return {
 		trigger: false,
-		reason: `occupancy ${occupancy.description}; queued ${input.queuedTokens} < ${queueThreshold} tokens`,
+		reason: `occupancy ${occupancy.description}; queued ${input.queuedTokens} tokens`,
 		details: {
 			occupancy: occupancy.description,
 			queuedTokens: input.queuedTokens,

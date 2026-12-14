@@ -155,7 +155,7 @@ test("absolute token threshold is clamped by the context window", () => {
 	assert.match(decision.details.occupancy, new RegExp(String(80000)));
 });
 
-test("reduce queue threshold is the second trigger condition", () => {
+test("reduce queue threshold only substitutes for unavailable occupancy", () => {
 	const quiet = evaluateTrigger({
 		usage: { percent: 10, contextWindow: 100000 },
 		occupancy: { mode: "percentage", percentage: 65 },
@@ -163,11 +163,10 @@ test("reduce queue threshold is the second trigger condition", () => {
 	});
 	assert.equal(quiet.trigger, false);
 
-	const fired = evaluateTrigger({
-		usage: { percent: 10, contextWindow: 100000 },
-		occupancy: { mode: "percentage", percentage: 65 },
-		queuedTokens: QUEUE_THRESHOLD_TOKENS,
-	});
+	const config = { occupancy: { mode: "percentage", percentage: 65 }, queuedTokens: QUEUE_THRESHOLD_TOKENS };
+	assert.equal(evaluateTrigger({ ...config, usage: { percent: 10 } }).trigger, false);
+	assert.equal(evaluateTrigger({ ...config, usage: { tokens: 10000, contextWindow: 100000 } }).trigger, false);
+	const fired = evaluateTrigger({ ...config, usage: undefined });
 	assert.equal(fired.trigger, true);
 	assert.equal(fired.cause, "reduce-threshold");
 });

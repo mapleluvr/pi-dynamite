@@ -33,6 +33,7 @@ import {
 	type ProjectionState,
 	type VisibleEntry,
 } from "./projection.ts";
+import { queueTokenWeights } from "./vendor/step-feedback.js";
 import { type QueueItemState, surveyQueue } from "./queue.ts";
 import {
 	type BlockRecord,
@@ -43,6 +44,11 @@ import {
 	type StoreState,
 	storePathFor,
 } from "./store.ts";
+
+import { digest } from "./journal.ts";
+import { currentSource } from "./replacement.ts";
+import type { StoreRecord } from "./store.ts";
+import { pairProjection } from "./vendor/tool-pairs.js";
 
 export type Snapshot = {
 	identity: SessionIdentity;
@@ -75,6 +81,7 @@ export type Snapshot = {
 };
 
 export type SnapshotInput = {
+	records?: StoreRecord[];
 	agentDir: string;
 	session: SessionIdentityInput;
 	leafId: string | null;
@@ -93,7 +100,7 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
 	};
 	const byId = new Map(input.fileEntries.map((entry) => [entry.id, entry]));
 	const state = foldRecords(
-		readRecords(storePathFor(identity)),
+		input.records ?? readRecords(storePathFor(identity)),
 		ancestorIds(byId, input.leafId),
 	);
 
@@ -127,6 +134,7 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
 	const turnByEntry = new Map<string, number>();
 	const stepByEntry = new Map<string, number>();
 	const accountingEntries: AccountingEntry[] = [];
+	const cut = new Set(state.cut?.ids);
 	let turn = 0;
 	let step = 0;
 	for (const entry of input.contextEntries) {
@@ -144,7 +152,7 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
 			boundary,
 		};
 		alignmentEntries.push(visibleEntry);
-		if (excludedFromContext || (ordinal === undefined && !boundary)) continue;
+		if (excludedFromContext || (ordinal === undefined && !boundary) || cut.has(entry.id)) continue;
 
 		const startsTurn = isTurnStartEntry(entry, messages);
 		if (startsTurn) turn += 1;
@@ -153,6 +161,12 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
 		accountingEntries.push({ entryId: entry.id, messages });
 		turnByEntry.set(entry.id, turn);
 		stepByEntry.set(entry.id, step);
+	}
+
+	if (state.cut) {
+		const old = alignmentEntries.filter((e) => cut.has(e.entryId));
+		if (old.length !== cut.size || digest(old.map((e) => [e.entryId, e.messages])) !== state.cut.fingerprint)
+			throw Error("History Cut source changed; check the Session branch before continuing");
 	}
 
 	// Real billing first (input + cacheRead + cacheWrite differencing), estimator
@@ -196,7 +210,12 @@ export function committedBlocks(snapshot: Snapshot): BlockRecord[] {
 	const blocks: BlockRecord[] = [];
 	for (const blockId of snapshot.state.committedBlockIds) {
 		const block = snapshot.state.blocks.get(blockId);
-		if (block) blocks.push(block);
+		if (
+			block &&
+			!block.originalBlockIds.some((id) => snapshot.state.cut?.ids.includes(id)) &&
+			currentSource(block, snapshot)
+		)
+			blocks.push(block);
 	}
 	return blocks.sort((a, b) => a.blockId - b.blockId);
 }
@@ -230,9 +249,11 @@ function appliedEntryIds(snapshot: Snapshot): Set<string> {
 
 export function projectionState(snapshot: Snapshot): ProjectionState {
 	return {
+		cut: snapshot.state.cut,
 		committedBlocks: projectionBlocks(committedBlocks(snapshot)),
 		reducedBlocks: appliedBlockIds(snapshot),
 		reducedEntries: appliedEntryIds(snapshot),
+		callMarks: snapshot.state.applied,
 	};
 }
 
@@ -242,11 +263,21 @@ export function projectionState(snapshot: Snapshot): ProjectionState {
  * later block can never overtake an earlier one.
  */
 export function candidates(snapshot: Snapshot): BlockRecord[] {
+	const paired = pairProjection(snapshot).occupied;
 	const all = [...snapshot.state.blocks.values()].sort(
 		(a, b) => a.blockId - b.blockId,
 	);
 	const result: BlockRecord[] = [];
+	const claimed = new Set(
+		all
+			.filter((b) => b.change && !snapshot.state.retiredBlockIds.has(b.blockId))
+			.flatMap((b) => b.originalBlockIds),
+	);
 	for (const block of all) {
+		if (snapshot.state.retiredBlockIds.has(block.blockId) || !currentSource(block, snapshot)) continue;
+		if (block.originalBlockIds.some((id) => snapshot.state.cut?.ids.includes(id))) continue;
+		if (!block.change && block.originalBlockIds.some((id) => claimed.has(id))) continue;
+		if (block.originalBlockIds.some((id) => paired.has(id))) continue;
 		if (snapshot.state.committedBlockIds.has(block.blockId)) continue;
 		const readiness = blockReadiness(
 			block,
@@ -255,7 +286,10 @@ export function candidates(snapshot: Snapshot): BlockRecord[] {
 			snapshot.boundaryIds,
 			snapshot.visible,
 		);
-		if (!readiness.ready) break;
+		if (!readiness.ready) {
+			if (block.change) continue;
+			break;
+		}
 		result.push(block);
 	}
 	return result;
@@ -267,15 +301,22 @@ export function surveyFor(
 ): { items: QueueItemState[]; queuedTokens: number } {
 	const available = new Set<number>();
 	for (const block of snapshot.state.blocks.values()) {
-		if (block.verified) available.add(block.blockId);
+		if (block.verified && !snapshot.state.retiredBlockIds.has(block.blockId)) available.add(block.blockId);
 	}
+	const covered = coveredEntryIds(projectionBlocks(committed));
 	return surveyQueue({
 		pending: snapshot.state.pending,
 		visibleIds: snapshot.visibleIds,
 		protectedIds: snapshot.protectedIds,
 		boundaryIds: snapshot.boundaryIds,
-		coveredIds: coveredEntryIds(projectionBlocks(committed)),
-		tokensByEntry: snapshot.tokensByEntry,
+		coveredIds: covered,
+		tokensByEntry: queueTokenWeights(
+			snapshot.alignmentEntries,
+			snapshot.state,
+			snapshot.protectedIds,
+			covered,
+			snapshot.tokensByEntry,
+		),
 		availableBlockIds: available,
 		reducedBlockIds: appliedBlockIds(snapshot),
 	});

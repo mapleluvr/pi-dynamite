@@ -19,6 +19,14 @@ test("the default estimator is characters / 4 of the rendered text", () => {
 	);
 });
 
+test("local weights include serialized arguments of arbitrary plugin calls even with no assistant text", () => {
+  const args = {nested:[{patch:"body".repeat(2500)}]};
+  const message = {role:"assistant",content:[{type:"toolCall",name:"custom",arguments:args}]};
+  const json = JSON.stringify(args);
+  assert.equal(estimateMessageTokens(message), Math.ceil(json.length/4));
+  assert.equal(createBpeEstimator(s=>s.length)(message),json.length);
+});
+
 test("rendered fields count, not only content parts", () => {
 	const bash = {
 		role: "bashExecution",

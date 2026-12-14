@@ -37,6 +37,16 @@ function projectMessages(
 	});
 }
 
+test("request tool slots follow substituted blocks and exclude reduced results", () => {
+  const messages = [msg("user","start"),msg("assistant","ok"),msg("toolResult","old"),msg("toolResult","useful")];
+  const state = {
+    ...emptyState, reducedEntries:new Set(["e3"]),
+    committedBlocks:[{blockId:1,originalBlockIds:["e1","e2"],text:"summary",verified:true}],
+  };
+  const { toolSlots } = projectMessages(messages,state);
+  assert.deepEqual([...toolSlots], [["e4",{index:2,ordinal:4,source:messages[3]}]]);
+});
+
 test("raw messages are tagged with their ordinal", () => {
 	const messages = [
 		msg("user", "hi"),
