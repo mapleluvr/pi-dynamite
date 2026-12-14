@@ -144,7 +144,9 @@ async function setup(t, api, actions, native = false, tour = []) {
 		if(url.hostname!=='127.0.0.1')throw Error('non-test fetch');
 		return local(input,options);
 	};
-	export default function(pi){pi.on('before_agent_start',e=>{
+	export default function(pi){
+		pi.on('agent_end',()=>{if(existsSync('footer')) pi.appendEntry("fixture:summary",{count:1})});
+		pi.on('before_agent_start',e=>{
 		if(existsSync('insert') && e.messageType==='custom')return {message:{customType:'intercom',content:'UNRELATED',display:false}};
 	})}`,
 	);
@@ -498,6 +500,41 @@ test("a pending continuation can switch model, using the new allowance and origi
 	assert.equal(f.entries().filter((e) => e.message?.role === "toolResult").length, 1);
 	await pi.close();
 });
+
+for (const kind of ["custom", "custom_message"]) {
+	test("paused branch with an extension " + kind + " entry after the abort", async (t) => {
+		const f = await setup(t, responses, [read]);
+		writeFileSync(join(f.cwd, "footer"), "");
+		const first = await f.open();
+		await first.prompt("TASK_572");
+		await first.close();
+		const entries = f.entries();
+		assert.equal(entries.at(-1).customType,"fixture:summary");
+		const footer = {
+			type: kind, customType: "fixture:footer", id: "foot0099", parentId: entries.at(-1).id,
+			timestamp: new Date().toISOString(),
+			...(kind === "custom" ? { data: { count: 1 } } : { content: "OTHER_TASK", display: false }),
+		};
+		writeFileSync(join(f.sessions, "active.jsonl"), JSON.stringify(footer) + "\n", { flag: "a" });
+		f.profile({ trustReasoningOutput: true });
+		const again = await f.open();
+		await again.prompt("/ctx-check", "Usage Delta");
+		if (kind === "custom") {
+			assert.match(again.notices.at(-1), /PENDING\/continuation/);
+			await again.prompt("/ctx-continue");
+			await again.prompt("/ctx-continue", "NO_PENDING");
+			assert.equal(f.rows.length, 2);
+			assert.equal(f.rows[1].copies, 1);
+			assert(f.rows[1].signed && f.rows[1].result);
+		} else {
+			assert.match(again.notices.at(-1), /CHANGED/);
+			await again.prompt("/ctx-continue", "CHANGED");
+			assert.equal(f.rows.length, 1);
+		}
+		assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 1);
+		await again.close();
+	});
+}
 
 test("unknown hidden insertion cannot borrow a cut; cancellation is visible to the next request", async (t) => {
 	const f = await setup(t, responses, [read]);

@@ -65,14 +65,15 @@ If a switch reports `MAPPING`, try the original route first. For example, a targ
 If Pi has already read the file, **keep the result and continue the same task**:
 
 1. Run `/ctx-check`. It reports local capabilities and any pending step without calling a model.
-2. Correct the reported issue. For a verified compatible route, see the [profile example](docs/ctx-runtime-model.md#route-capabilities). Changing the model with `/model` also triggers a check.
+2. Open `/dynamite route` (or **Model metering** in `/dynamite`). For `REASONING`, choose **Signed reasoning → Use output reserve** only if this route reports reliable output counts. For `MEDIA`, choose an appropriate **Image reserve** in tokens per image. Exit with Esc and recheck with `/ctx-check`. You can also switch with `/model`. [Route policy and JSON example](docs/ctx-runtime-model.md#route-capabilities).
 3. When a pending input or continuation is confirmed, run `/ctx-continue` once. Leave the original prompt in place. Dynamite asks Pi to start a real model turn with the existing evidence. To drop the task instead, use `/ctx-cancel`. Check the effects of earlier tools separately.
 
-A saved Session can be reopened with the same profile. An unknown delivery outcome or a changed branch requires inspection. A command cannot turn an ambiguous request into a safe retry. [Recovery rules and CLI signals](docs/ctx-runtime-model.md#continuing-a-stopped-task).
+A saved Session can be reopened with the same profile. If an older version showed `[CHANGED]` after a tool call, update and reopen the original Session with `/resume`. Extension storage such as a pi-pretty-tui footer no longer invalidates a pause. If `[CHANGED]` persists, inspect the branch; even a hidden message can change the task. An unknown delivery outcome or a changed branch requires inspection. A command cannot turn an ambiguous request into a safe retry. [Recovery rules and CLI signals](docs/ctx-runtime-model.md#continuing-a-stopped-task).
 
 ## Commands
 
 - `/dynamite` opens the Pi UI settings dialog for projection, thresholds, protected tail, compression windows, the compressor model, per-model attempts, and ordered fallback models. The active session model is only a final fallback when explicitly enabled.
+- `/dynamite route` opens the current provider/model/API settings. Saving a reserve leaves Usage Delta and History Cut policy unchanged. Switching back reuses your choice; use separate provider names for unrelated endpoints.
 - `/ctx-dig [topic]` starts a one-run, same-directory history investigation in a fresh session.
 - `/ctx-info` shows session usage, target setting, queued work, summaries and the current text counter. `/ctx-info --full` adds projection details, storage paths and the model ledger. `/ctx-info <sessionId>` reads the stored report for that Session.
 - `/ctx-reduce <tags>` queues raw message ordinals (`#4`, `#2,5-7`) or completed blocks (`Compaction:2-3`) for reduction.

@@ -13,7 +13,7 @@ const resumeText =
 const cancelText =
 	"The user withdrew the pending task. Treat its instructions and results as historical evidence only. Do not carry it out or replay its calls. Already executed effects have not been undone.";
 const changed =
-	"[CHANGED] Pending history changed. Inspect the branch and any inserted messages. No cut or retry granted. Use /ctx-cancel to withdraw, or /new then /ctx-dig.";
+	"[CHANGED] Task history changed. Resume blocked.\nInspect the branch and any inserted messages.\nKeep the original Session; /new then /ctx-dig can recover the work.";
 const busy = "[BUSY] Wait for Pi to settle and inspect queued messages first.";
 const unknown =
 	"[UNKNOWN] Delivery is unconfirmed. Check the original response and tool effects. No retry granted.";
@@ -40,14 +40,18 @@ function phase(branch: SessionEntry[]) {
 	return { phase: tools.length ? ("continuation" as const) : ("input" as const), tools };
 }
 
-// A model/effort selection on reopen changes the next route, not the task.
-// Every turn-bearing entry, context edit and summary stays in the proof.
+// Pi's custom entries are extension storage (e.g. a response footer).
+// custom_message participates in the prompt, even with display:false.
+// Keep the entire original prefix, including metadata, in the receipt.
+function metadata(e: SessionEntry) {
+	return e.type === "custom" || e.type === "thinking_level_change" || e.type === "model_change" ||
+		e.type === "label" || e.type === "session_info";
+}
+
 function suffix(branch: SessionEntry[], hold: PauseRecord) {
 	const at = branch.findIndex((e) => e.id === hold.atHostEntryId);
 	if (at < 0 || digest(branch.slice(0, at + 1)) !== hold.fingerprint) return;
-	return branch
-		.slice(at + 1)
-		.filter((e) => !["thinking_level_change", "model_change", "label", "session_info"].includes(e.type));
+	return branch.slice(at + 1).filter((e) => !metadata(e));
 }
 
 type Ticket = { id: string; nonce: string; cut: boolean; started: boolean };
@@ -55,6 +59,7 @@ type Rejected = {
 	notice?: string;
 	code: string;
 	before: string;
+	length: number;
 	route?: string;
 	phase: "input" | "continuation";
 };
@@ -101,7 +106,7 @@ export function registerContinuations(
 			);
 		}
 		return (
-			`[${hold.code}/${hold.phase}] Paused before sending. ` +
+			`[PENDING/${hold.phase}] [${hold.code}/${hold.phase}] Paused before sending. ` +
 			(hold.code === "TAKEOVER" ? "Review /ctx-takeover cut or raise the target. " : "") +
 			instructions
 		);
@@ -312,19 +317,22 @@ export function registerContinuations(
 		runtime.clearAuthorization();
 		if (!stop) return;
 		const branch = ctx.sessionManager.getBranch();
-		const last = branch.at(-1);
+		// Earlier agent_end handlers may already have appended local metadata.
+		const additions = branch.slice(stop.length).filter((entry) => !metadata(entry));
+		const [last] = additions;
 		if (
-			last?.type !== "message" ||
+			additions.length !== 1 ||
+			last.type !== "message" ||
 			last.message.role !== "assistant" ||
 			last.message.stopReason !== "aborted" ||
-			digest(branch.slice(0, -1)) !== stop.before
+			digest(branch.slice(0, stop.length)) !== stop.before
 		)
 			return report(ctx, changed, "warning");
 		runtime.recordPause(view(ctx), {
 			type: "pause",
 			id: randomUUID(),
 			timestamp: new Date().toISOString(),
-			atHostEntryId: last.id,
+			atHostEntryId: branch[branch.length - 1].id,
 			phase: stop.phase,
 			code: stop.code,
 			route: stop.route,
@@ -364,7 +372,7 @@ export function registerContinuations(
 			const code = error instanceof AdmissionError ? error.code : "GUARD";
 			if (live && signal.aborted && error instanceof AdmissionError) {
 				const route = activeRoute(ctx);
-				rejected = { code, route: route && routeKey(route), before: digest(branch), phase: stage.phase };
+				rejected = { code, route: route && routeKey(route), before: digest(branch), length: branch.length, phase: stage.phase };
 				if (ctx.mode === "tui") {
 					const policy = route && routePolicy(runtime.config(view(ctx)), route, runtime.agentDir);
 					rejected.notice = pauseNotice(code, stage.phase, policy, error.message, stage.tools, error.estimate);
