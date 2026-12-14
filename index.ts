@@ -1,4 +1,7 @@
+import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
+import { registerWorkers } from "./src/workers.ts";
 import { Type } from "typebox";
 import { reductionText } from "./src/vendor/step-feedback.js";
 import {
@@ -29,6 +32,9 @@ import {
 	statusCategory,
 } from "./src/panel.ts";
 import { createPiHostView } from "./src/pi-adapter.ts";
+import { registerArchaeology } from "./src/archaeology-pi.ts";
+import { journalPath } from "./src/journal.ts";
+import { activeRoute, registerContinuations } from "./src/continuation.ts";
 import {
 	DynamiteRuntime,
 	type CompressionModelAttempt,
@@ -52,18 +58,27 @@ import { DYNAMITE_VERSION } from "./src/version.ts";
 >;
 
 export function viewFrom(ctx: ExtensionContext): HostView {
-	return createPiHostView(ctx, (entry) => {
+	const view = createPiHostView(ctx, (entry) => {
 		// SAFETY: this callback receives entries from Pi's SessionManager projection;
 		// EntryLike only erases fields, so the runtime object is a SessionEntry.
 		return sessionEntryToContextMessages(entry as SessionEntry);
 	});
+	if (ctx.model) {
+		const { provider, id: model, api } = ctx.model;
+		view.feedbackModel = { provider, model, api };
+	}
+	return view;
 }
 
 function notify(
-	ctx: Pick<ExtensionContext, "ui">,
+	ctx: Pick<ExtensionContext, "ui" | "mode">,
 	message: string,
 	level: NotifyLevel = "info",
 ): void {
+	if (ctx.mode === "print" || ctx.mode === "json") {
+		process.stderr.write("Dynamite " + message.replace(/[\u0000-\u001f\u007f]/g, " ") + "\n");
+		return;
+	}
 	ctx.ui.notify(message, level);
 }
 
@@ -477,7 +492,7 @@ function notifyThrottled(
 }
 
 export default function dynamite(pi: ExtensionAPI): void {
-	registerDynamite(pi, getAgentDir());
+	registerDynamite(pi, getAgentDir(), undefined, fileURLToPath(import.meta.url));
 }
 
 /** An explicit host profile separates Dynamite data without relocating Pi credentials. */
@@ -485,6 +500,7 @@ export function registerDynamite(
 	pi: ExtensionAPI,
 	agentDir: string,
 	verifyRequest?: (ctx: ExtensionContext) => void,
+	workerEntry?: string,
 ): void {
 	if (!isAbsolute(agentDir)) throw new Error("Dynamite profile requires an absolute directory");
 	const runtime = new DynamiteRuntime({
@@ -500,34 +516,23 @@ export function registerDynamite(
 
 	let failure: string | undefined;
 	let managed = false;
-	pi.registerCommand("ctx-takeover", {
-		description: "Authorize one local history cut on this branch (no auxiliary model). /ctx-takeover cut",
-		handler: async (args, ctx) => {
-			if (args.trim() !== "cut") {
-				notify(
-					ctx,
-					"/ctx-takeover cut permits truncating early context on your next request. Original Session entries stay searchable. No automatic retry or generation.",
-				);
-				return;
-			}
-			runtime.authorizeCut(viewFrom(ctx), true);
-			notify(
-				ctx,
-				"History Cut authorized for the next request on this branch. Submit your next input when ready.",
-			);
-		},
-	});
+	// Only the ordinary Pi entry can be reloaded in a child with the same profile.
+	const workers = workerEntry ? registerWorkers(pi, workerEntry, ctx => runtime.config(viewFrom(ctx)),
+		(ctx, message) => notify(ctx, message, "warning")) : undefined;
+	const recovery = registerContinuations(pi, runtime, viewFrom, notify, workers?.status);
 	pi.on("before_provider_request", (event, ctx) => {
 		try {
 			verifyRequest?.(ctx);
 			if (!managed) return;
 			if (failure) throw Error(failure);
-			if (!ctx.model) throw Error("Select a model with a known input allowance");
-			const { provider, id: model, api, contextWindow, maxTokens } = ctx.model;
-			return runtime.admit(viewFrom(ctx), event.payload, { provider, model, api, contextWindow, maxTokens });
+			const route = activeRoute(ctx);
+			if (!route) throw Error("Select a model with a known input allowance");
+			const payload = runtime.admit(viewFrom(ctx), event.payload, route);
+			workers?.admitted(payload);
+			return payload;
 		} catch (error) {
-			ctx.abort();
-			notify(ctx, "Dynamite blocked this request: " + describe(error), "error");
+			recovery.blocked(ctx, error);
+			workers?.blocked();
 		}
 	});
 	pi.on("message_end", (event) => {
@@ -541,10 +546,7 @@ export function registerDynamite(
 		try {
 			verifyRequest?.(ctx);
 			managed = runtime.config(view).enabled;
-			if (ctx.model) {
-				const { provider, id: model, api } = ctx.model;
-				view.feedbackModel = { provider, model, api };
-			}
+			if (managed) recovery.beforeProjection(ctx);
 			const active = pi.getActiveTools();
 			view.canReduce = active.includes("ctx_reduce");
 			view.feedbackScope = JSON.stringify([ctx.getSystemPrompt(), active]);
@@ -573,6 +575,18 @@ export function registerDynamite(
 		}
 	});
 
+	pi.on("session_start", (_event, ctx) => {
+		const session = ctx.sessionManager;
+		if (workers?.isWorker() || !session.getSessionFile() || existsSync(journalPath(agentDir, session.getSessionId()))) return;
+		if (!session.getEntries().some(e => e.type === "message" && e.message.role === "assistant")) return;
+		if (runtime.config(viewFrom(ctx)).enabled) {
+			notify(ctx, "If Magic Context or another manager handled this history, use /new then /ctx-dig [topic] in this directory. Keep the original Session for reference.");
+		}
+	});
+	registerArchaeology(pi, (ctx) => {
+		verifyRequest?.(ctx);
+		return runtime.config(viewFrom(ctx)).enabled;
+	}, recovery.acceptsInput);
 	registerContextTools(pi, runtime, viewFrom);
 	pi.registerTool({
 		...createReduceTool({

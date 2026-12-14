@@ -96,7 +96,7 @@ export class PiReader {
 			this.active.index,
 			data,
 			entries,
-			feedbackFor(config, view.feedbackModel).countText,
+			feedbackFor(config, view.feedbackModel, snapshot.identity.agentDir).countText,
 		);
 	}
 }

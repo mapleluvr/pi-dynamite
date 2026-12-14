@@ -37,7 +37,7 @@ export type TokenAccounting = {
 	measuredEntries: number;
 	/** Entries that fell back to the estimator. */
 	estimatedEntries: number;
-	/** Prompt drops seen (a projection was applied): phase boundaries. */
+	/** Prompt drops or a new provider/model/API start a new phase. */
 	phaseResets: number;
 	/** New work billed since the last phase boundary. */
 	newWorkTokens: number;
@@ -51,16 +51,6 @@ export type AccountingEntry = {
 	entryId: string;
 	messages: readonly MessageLike[];
 };
-
-/** First measurable assistant prompt inside an entry, when there is one. */
-function measuredPrompt(messages: readonly MessageLike[]): number | undefined {
-	for (const message of messages) {
-		if (message.role !== "assistant") continue;
-		const prompt = billedPromptTokens(message.usage);
-		if (prompt !== undefined) return prompt;
-	}
-	return undefined;
-}
 
 /**
  * Attributes one measured group cost across its entries, proportional to the
@@ -117,28 +107,41 @@ export function accountTokens(input: {
 	let phasePeakTokens = 0;
 	let lastPromptTokens: number | undefined;
 	let previousPrompt: number | undefined;
+	let previousRoute: string | undefined;
 	// Entries whose content will be part of the *next* measured delta: the
 	// previous measurement entry (its own tool calls enter the following call) plus
 	// every entry after it.
 	let pending: AccountingEntry[] = [];
 
 	for (const entry of input.entries) {
-		const prompt = measuredPrompt(entry.messages);
+		// Even an unmetered B between two A requests breaks the A-to-A delta.
+		let prompt: number | undefined;
+		for (const message of entry.messages) {
+			if (message.role !== "assistant") continue;
+			const route = JSON.stringify([message.provider, message.model, message.api]);
+			if (previousPrompt !== undefined && route !== previousRoute) {
+				previousPrompt = lastPromptTokens = undefined;
+				phaseResets++;
+				newWorkTokens = phasePeakTokens = 0;
+				pending = [];
+			}
+			previousRoute = route;
+			prompt = billedPromptTokens(message.usage);
+			if (prompt !== undefined) break;
+		}
 		if (prompt === undefined) {
 			pending.push(entry);
 			continue;
 		}
-
 		if (previousPrompt === undefined) {
-			// First measurement is the baseline: it includes the system prompt, tool
-			// definitions and the whole history, none of which belong to these entries.
+			// First measurement establishes the baseline for this route.
 		} else if (prompt >= previousPrompt) {
 			const delta = prompt - previousPrompt;
 			attribute(pending, delta, weights, tokensByEntry);
 			for (const member of pending) measured.add(member.entryId);
 			newWorkTokens += delta;
 		} else {
-			// The projection was applied between the two requests: new phase.
+			// A projection change can also start a new phase.
 			phaseResets += 1;
 			newWorkTokens = 0;
 			phasePeakTokens = prompt;

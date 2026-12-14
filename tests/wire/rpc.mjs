@@ -29,7 +29,12 @@ async function scenario(api) {
 		actions,
 		observe(body) {
 			const text = JSON.stringify(body.input ?? body.messages);
-			return { marker: text.includes(MARKER), task: text.includes("PRESERVE"), late: !!body.bad };
+			return {
+				marker: text.includes(MARKER), task: text.includes("PRESERVE"), late: !!body.bad,
+				copies: text.split("PRESERVE").length - 1,
+				model: body.model, spent: text.includes("SPENT_DOCUMENT"),
+				size: text.match(/\[text (\d+) tok\] 你好世界/)?.[1],
+			};
 		},
 	});
 	const put = (file, data) => writeFileSync(join(agent, file), JSON.stringify(data));
@@ -40,7 +45,7 @@ async function scenario(api) {
 				api,
 				baseUrl: service.url,
 				apiKey: "test-local",
-				models: [{ id: "probe", contextWindow: 100000, maxTokens: 1024 }],
+				models: ["probe", "gpt-4o", "gpt-4.1", "gpt-4"].map(id => ({ id, contextWindow: 100000, maxTokens: 1024 })),
 			},
 		},
 	});
@@ -130,16 +135,22 @@ async function scenario(api) {
 		assert.equal(rows.length, 7, "unmanaged fork must pause");
 		send("/ctx-takeover cut");
 		await until((e) => e.method === "notify" && e.message.includes("authorized"));
-		send("PRESERVE latest instruction");
+		send("/ctx-continue");
 		await done();
 		service.check();
 		assert.equal(rows.length, 8, "explicit takeover did not send");
 		assert(rows.at(-1).marker && rows.at(-1).task);
+		assert.equal(rows.at(-1).copies, 1, "the original task must occur only once");
+		send("/ctx-continue");
+		await until(e => e.method === "notify" && e.message.includes("NO_PENDING"));
+		assert.equal(rows.length, 8);
 		writeFileSync(join(cwd, "inflate"), "late change");
 		send("PRESERVE late tools");
 		await done();
 		assert.equal(rows.length, 8, "late change escaped final admission");
 		rmSync(join(cwd, "inflate"));
+		send("/ctx-cancel");
+		await until(e => e.method === "notify" && e.message.includes("WITHDRAWN"));
 		const command = async (type, args = {}) => {
 			child.stdin.write(JSON.stringify({ type, ...args }) + "\n");
 			const response = await until((e) => e.type === "response" && e.command === type);
@@ -159,6 +170,28 @@ async function scenario(api) {
 		service.check();
 		assert.equal(rows.length, 10);
 		assert(rows.at(-1).marker && rows.at(-1).task);
+
+		// Keep the same Pi process and cwd. Only the actual selected model changes.
+		target(50000);
+		await command("new_session");
+		writeFileSync(join(cwd, "spent.txt"), "SPENT_DOCUMENT" + " old".repeat(1500));
+		writeFileSync(join(cwd, "keep.txt"), "你好世界！".repeat(500));
+		writeFileSync(join(cwd, "small.txt"), "ok");
+		actions.length = rows.length;
+		actions.push(...["spent", "keep", "small", "small", "small"].map(name => ["read", {path:name + ".txt"}]),
+			["ctx_reduce", {tags:"#3"}], undefined, undefined, undefined, undefined);
+		for (const [modelId, spent, size] of [
+			["gpt-4o", true, "1500"], ["gpt-4.1", false, "1500"], ["gpt-4", false, "3000"], ["gpt-4o", false, "1500"],
+		]) {
+			await command("set_model", { provider:"localtest", modelId });
+			send("Read the next file");
+			await done();
+			service.check();
+			const row = rows.at(-1);
+			assert.deepEqual([row.model, row.spent, row.size], [modelId, spent, size]);
+		}
+		assert.equal(rows.length, 20);
+		console.log(api, "model switch: same-family ride, cross-family recount and return passed");
 		child.stdin.end();
 		const [status] = await once(child, "close");
 		assert.equal(status, 0);

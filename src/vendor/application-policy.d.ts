@@ -11,6 +11,8 @@ export declare function pressureFor(tokens: number | undefined, target: number |
 export type ApplicationInput = {
     /** Session, navigation, effective route, loadout and policy. */
     scope: string;
+    /** This request already loses its entire prefix independently of these edits. */
+    prefixInvalidated?: boolean;
     path: readonly string[];
     /** Identity of the last successful primary Assistant, not the number of hook calls. */
     success?: string;
@@ -62,6 +64,8 @@ export declare function createRequestPlanner(): <M extends {
     role: string;
 }>(input: {
     scope: string;
+    /** Independent host evidence, e.g. transition to a different model on this path. */
+    prefixInvalidated?: boolean;
     entries: readonly {
         entryId: string;
     }[];

@@ -39,7 +39,10 @@ function source(n = 6) {
 						return {
 							role: m.role,
 							content: m.content[0].text,
-							tool_calls: m.content.filter((c) => c.type === "toolCall").map((c) => ({ id: c.id })),
+							tool_calls: m.content.filter((c) => c.type === "toolCall").map((c) => ({
+								id: c.id, type: "function",
+								function: { name: c.name, arguments: JSON.stringify(c.arguments) },
+							})),
 						};
 					if (m.role === "toolResult")
 						return { role: "tool", tool_call_id: m.toolCallId, content: m.content[0].text };

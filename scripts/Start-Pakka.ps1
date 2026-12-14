@@ -91,7 +91,10 @@ try {
        $state.thinkingLevel -ne 'xhigh' -or !$report.usage -or $report.encoding -ne 9001 -or
        $report.target.mode -ne 'tokens' -or $report.target.tokens -gt 0.8*$report.contextWindow) {throw 'Check model, context window, tokenizer and auto compaction settings.'}
     $expected='ctx_compress,ctx_expand,ctx_reduce,ctx_search'
-    if(($report.owners -join ',') -ne $expected -or $report.stray -or 'ctx-takeover' -notin $commands -or 'dynamite' -notin $commands) {throw 'Unexpected context tools or global prompt. Trial halted.'}
+    $registered='ctx_compress,ctx_dig,ctx_expand,ctx_reduce,ctx_search'
+    if(($report.owners -join ',') -ne $registered -or 'ctx_dig' -in $report.tools -or $report.stray -or
+       'ctx-dig' -notin $commands -or 'ctx-check' -notin $commands -or 'ctx-continue' -notin $commands -or
+       'ctx-cancel' -notin $commands -or 'ctx-takeover' -notin $commands -or 'dynamite' -notin $commands) {throw 'Unexpected context tools or global prompt. Trial halted.'}
     foreach ($name in @(($expected -split ',') + @('codemode','bg_run','lens_diagnostics'))) {
         if($name -notin $report.tools) {throw "Unavailable tool: $name"}
     }

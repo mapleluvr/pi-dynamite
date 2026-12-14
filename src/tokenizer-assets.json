@@ -1,0 +1,254 @@
+{
+	"qwen2_5": {
+		"repo": "Qwen/Qwen2.5-Coder-32B-Instruct",
+		"revision": "381fc969f78efac66bc87ff7ddeadb7e73c218a7",
+		"sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+		"size": 7031645,
+		"license": "apache-2.0",
+		"models": [
+			"bytedance-seed/ui-tars-1.5-7b",
+			"bytedance/ui-tars-1.5-7b",
+			"qwen/qwen-2.5-72b-instruct",
+			"qwen/qwen-2.5-coder-32b-instruct",
+			"qwen/qwen2.5-72b-instruct",
+			"qwen/qwen2.5-coder-32b-instruct",
+			"qwen/qwen2.5-vl-72b-instruct"
+		]
+	},
+	"qwen3": {
+		"repo": "Qwen/Qwen3-32B",
+		"revision": "9216db5781bf21249d130ec9da846c4624c16137",
+		"sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+		"size": 11422654,
+		"license": "apache-2.0",
+		"models": [
+			"qwen/qwen3-14b",
+			"qwen/qwen3-235b-a22b-2507",
+			"qwen/qwen3-235b-a22b-instruct-2507",
+			"qwen/qwen3-30b-a3b",
+			"qwen/qwen3-30b-a3b-instruct-2507",
+			"qwen/qwen3-32b",
+			"qwen/qwen3-coder",
+			"qwen/qwen3-coder-30b-a3b-instruct",
+			"qwen/qwen3-coder-480b-a35b-instruct",
+			"qwen/qwen3-coder-next",
+			"qwen/qwen3-next-80b-a3b-instruct",
+			"qwen/qwen3-vl-235b-a22b-instruct",
+			"qwen/qwen3-vl-30b-a3b-instruct",
+			"qwen/qwen3-vl-8b-instruct"
+		]
+	},
+	"qwen3_5": {
+		"repo": "Qwen/Qwen3.5-9B",
+		"revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+		"sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+		"size": 12807982,
+		"license": "apache-2.0",
+		"models": [
+			"qwen/qwen3.5-122b-a10b",
+			"qwen/qwen3.5-27b",
+			"qwen/qwen3.5-35b-a3b",
+			"qwen/qwen3.5-397b-a17b",
+			"qwen/qwen3.5-9b",
+			"qwen/qwen3.6-27b",
+			"qwen/qwen3.6-35b-a3b"
+		]
+	},
+	"qwen3_8": {
+		"repo": "Qwen/Qwen3.8-27B",
+		"revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+		"sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+		"size": 12809320,
+		"license": "apache-2.0",
+		"models": [
+			"qwen/qwen3.8-2.4t-a95b",
+			"qwen/qwen3.8-27b",
+			"qwen/qwen3.8-flash",
+			"qwen/qwen3.8-flash-next",
+			"radixark/daisyrose-27b"
+		]
+	},
+	"deepseek_r1_0528": {
+		"repo": "deepseek-ai/DeepSeek-R1-0528",
+		"revision": "4236a6af538feda4548eca9ab308586007567f52",
+		"sha256": "ecb6f9fc369894346f0511f4074ca75cee5cd5f3b06d02f1ba35fcd39f8e121d",
+		"size": 7847602,
+		"license": "mit",
+		"models": [
+			"deepseek-ai/deepseek-r1-0528",
+			"deepseek/deepseek-r1-0528",
+			"tngtech/deepseek-r1t2-chimera",
+			"tngtech/deepseek-tng-r1t2-chimera"
+		]
+	},
+	"deepseek_v3_0324": {
+		"repo": "deepseek-ai/DeepSeek-V3-0324",
+		"revision": "e9b33add76883f293d6bf61f6bd89b497e80e335",
+		"sha256": "621ac2e32d0dba658404412318818aaa8ce8cda492e59830109d8da6b517fb41",
+		"size": 7847652,
+		"license": "mit",
+		"models": [
+			"deepseek-ai/deepseek-v3",
+			"deepseek-ai/deepseek-v3-0324",
+			"deepseek/deepseek-chat",
+			"deepseek/deepseek-chat-v3-0324"
+		]
+	},
+	"deepseek_v3_1": {
+		"repo": "deepseek-ai/DeepSeek-V3.1",
+		"revision": "c0781d039fb7a1ba2abc4add0bdc293e92d2b8db",
+		"sha256": "32b34a41212e92f62e859cbbea121ae705a1fabbf157d9acf22d134ecd8dcf70",
+		"size": 7847578,
+		"license": "mit",
+		"models": [
+			"deepseek-ai/deepseek-v3.1",
+			"deepseek-ai/deepseek-v3.1-terminus",
+			"deepseek-ai/deepseek-v3.2-exp",
+			"deepseek/deepseek-chat-v3.1",
+			"deepseek/deepseek-v3.1-terminus",
+			"deepseek/deepseek-v3.2-exp"
+		]
+	},
+	"deepseek_v3_2": {
+		"repo": "deepseek-ai/DeepSeek-V3.2",
+		"revision": "a7e62ac04ecb2c0a54d736dc46601c5606cf10a6",
+		"sha256": "cd050be35cae877f8f0aa847f45aa87e23835a56ca32b29b28545597852784e5",
+		"size": 7847502,
+		"license": "mit",
+		"models": [
+			"deepseek-ai/deepseek-v3.2",
+			"deepseek/deepseek-v3.2"
+		]
+	},
+	"deepseek_v4": {
+		"repo": "deepseek-ai/DeepSeek-V4-Flash",
+		"revision": "60d8d70770c6776ff598c94bb586a859a38244f1",
+		"sha256": "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+		"size": 6367146,
+		"license": "mit",
+		"models": [
+			"deepseek-ai/deepseek-v4-flash",
+			"deepseek-ai/deepseek-v4-flash-0731",
+			"deepseek-ai/deepseek-v4-pro",
+			"deepseek-ai/deepseek-v4-pro-0813",
+			"deepseek/deepseek-v4-flash",
+			"deepseek/deepseek-v4-flash-0731",
+			"deepseek/deepseek-v4-pro",
+			"deepseek/deepseek-v4-pro-0813"
+		]
+	},
+	"deepseek_v4_1": {
+		"repo": "deepseek-ai/DeepSeek-V4.1-Flash",
+		"revision": "314113f8a7dadb388215396ba5fbee2c610a04d6",
+		"sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+		"size": 6367257,
+		"license": "mit",
+		"models": [
+			"deepseek-ai/deepseek-v4-flash-vision-exp",
+			"deepseek-ai/deepseek-v4.1-flash",
+			"deepseek-ai/deepseek-v4.1-flash-1017",
+			"deepseek/deepseek-v4-flash-vision-exp",
+			"deepseek/deepseek-v4.1-flash",
+			"deepseek/deepseek-v4.1-flash-1017"
+		]
+	},
+	"glm4_7": {
+		"repo": "zai-org/GLM-4.7",
+		"revision": "602d01efcdd332c5238ca4bcede555defbe83eb7",
+		"sha256": "9340665016419c825c4bdabbcc9acc43b7ca2c68ce142724afa829abb1be5efd",
+		"size": 19970699,
+		"license": "mit",
+		"models": [
+			"z-ai/glm-4.5",
+			"z-ai/glm-4.5-air",
+			"z-ai/glm-4.5v",
+			"z-ai/glm-4.6",
+			"z-ai/glm-4.6v",
+			"z-ai/glm-4.7",
+			"zai-org/glm-4.5",
+			"zai-org/glm-4.5-air",
+			"zai-org/glm-4.5v",
+			"zai-org/glm-4.6",
+			"zai-org/glm-4.6v",
+			"zai-org/glm-4.7"
+		]
+	},
+	"glm5": {
+		"repo": "zai-org/GLM-5",
+		"revision": "c183ef8c61faee82855eca1ed9bb3a9a7ce3b0b2",
+		"sha256": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+		"size": 20217442,
+		"license": "mit",
+		"models": [
+			"z-ai/glm-4.7-flash",
+			"z-ai/glm-5",
+			"z-ai/glm-5.1",
+			"z-ai/glm-5.2",
+			"z-ai/glm-5.3",
+			"z-ai/glm-5.3-flash",
+			"zai-org/glm-4.7-flash",
+			"zai-org/glm-5",
+			"zai-org/glm-5.1",
+			"zai-org/glm-5.2",
+			"zai-org/glm-5.3",
+			"zai-org/glm-5.3-flash"
+		]
+	},
+	"ling3": {
+		"repo": "inclusionAI/Ling-3.0-flash",
+		"revision": "fcc60a52b34c69c6271d0ac8a8cb0815020b6a43",
+		"sha256": "40fb9d7d7795b8bd305aeff39ce9963f3f450915b9553f2938e009be9a1fed60",
+		"size": 12205732,
+		"license": "mit",
+		"models": [
+			"inclusionai/ling-3.0-flash"
+		]
+	},
+	"minimax_m2_5": {
+		"repo": "MiniMaxAI/MiniMax-M2.5",
+		"revision": "36f171c15db66576b4b40a4011eb77fe9ac770c2",
+		"sha256": "757622126525aeeb131756849d93298070ff3f0319c455ec8c5bb0f6b1cebbe8",
+		"size": 9730160,
+		"license": "other",
+		"models": [
+			"minimax/minimax-m2.5",
+			"minimax/minimax-m2.7",
+			"minimaxai/minimax-m2.5",
+			"minimaxai/minimax-m2.7"
+		]
+	},
+	"minimax_m3": {
+		"repo": "MiniMaxAI/MiniMax-M3.1-Flash",
+		"revision": "ce7f4df87d2e05262f5775f373dac4772f134041",
+		"sha256": "bb1f1626cf01448f1e3b6036d0a061ffc66c91d9046aada14ea23a5441b5ad6e",
+		"size": 9731500,
+		"license": "other",
+		"models": [
+			"minimax/minimax-m3",
+			"minimax/minimax-m3.1-flash",
+			"minimaxai/minimax-m3",
+			"minimaxai/minimax-m3.1-flash"
+		]
+	},
+	"phi4": {
+		"repo": "microsoft/phi-4",
+		"revision": "2db69c1c3e91a05d2c64a3185acfbaf36f744e25",
+		"sha256": "9f38d05d9d25756bb2f181ab5a0cebcd59e638df10336fc7ed1010f7296d0298",
+		"size": 4253055,
+		"license": "mit",
+		"models": [
+			"microsoft/phi-4"
+		]
+	},
+	"step3_7": {
+		"repo": "stepfun-ai/Step-3.7-Flash",
+		"revision": "5f6244077ac62e04eec3f320501ff8c2b293373a",
+		"sha256": "b564c620eb77fa11d0926011c2202347d6cfc358d79724ee04ae7007e13636f0",
+		"size": 9976972,
+		"license": "apache-2.0",
+		"models": [
+			"stepfun-ai/step-3.7-flash",
+			"stepfun/step-3.7-flash"
+		]
+	}
+}

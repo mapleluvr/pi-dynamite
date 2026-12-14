@@ -14,7 +14,7 @@ import { existsSync } from "node:fs";
 import { adopt, replacement, type Replacement } from "./replacement.ts";
 import { SessionJournal, journalPath, inspectJournal, digest } from "./journal.ts";
 import { admitRequest, type Route } from "./admission.ts";
-import type { Admission, CutRecord } from "./store.ts";
+import type { Admission, CutRecord, PauseRecord } from "./store.ts";
 import { stableHints, type PrefixDecision } from "./vendor/step-feedback.js";
 import { PiReader } from "./reader.ts";
 import { pairView, pairProjection, type PairSubmission } from "./vendor/tool-pairs.js";
@@ -26,7 +26,7 @@ import {
 	planReduction,
 	type ReductionReceipt,
 } from "./vendor/step-feedback.js";
-import { feedbackFor, type FeedbackModel } from "./feedback.ts";
+import { feedbackFor, routeKey, type FeedbackModel } from "./feedback.ts";
 import { type DynamiteConfig, readConfig } from "./config.ts";
 import {
 	compressWindow,
@@ -185,12 +185,23 @@ const WINDOW_RETRY_COOLDOWN_MS = 10 * 60_000;
  */
 const COMPRESSION_TIMEOUT_MS = 5 * 60_000;
 
+// A change of tokenizer settings alone never establishes a cache break.
+// SQLite already records the actual route, scoped to the current branch.
+function modelTransition(last: Admission | undefined, active?: FeedbackModel) {
+	if (!last?.route || !active || last.route === routeKey(active)) return;
+	const prior = JSON.parse(last.route);
+	if (!Array.isArray(prior) || prior.length !== 3 || !prior.every(s => typeof s === "string" && s))
+		throw Error("Invalid stored route; inspect the Session journal");
+	return { switched: last.outcome === "sent" && prior[1] !== active.model };
+}
+
 export class DynamiteRuntime {
 	private journal?: SessionJournal;
 	private sessionKey?: string;
 	private delivery?: {
 		snapshot: Snapshot;
 		projected: ProjectionOutcome;
+		route?: string;
 		added: PrefixDecision[];
 		remove: string[];
 		staged: StoreRecord[];
@@ -223,6 +234,34 @@ export class DynamiteRuntime {
 		return this.journal;
 	}
 
+	// An admitted attempt supersedes a stop even if the user later navigates
+	// back above its anchor. A branch-local fold could resurrect a spent grant.
+	lastTransport(view: HostView): Admission | PauseRecord | undefined {
+		const session = view.session();
+		if (!this.journal && (!session.sessionFile ||
+			!existsSync(journalPath(this.agentDir, session.sessionId)))) return;
+		const records = this.storage(session)?.records ?? [];
+		for (let i = records.length - 1; i >= 0; i--) {
+			const row = records[i];
+			if (row.type === "pause" || row.type === "admission") return row;
+		}
+	}
+
+	isLatestPause(record: PauseRecord) {
+		return this.journal?.records.at(-1) === record;
+	}
+
+	recordPause(view: HostView, record: PauseRecord) {
+		const journal = this.storage(view.session());
+		if (!journal || this.prepared || view.leafId() !== record.atHostEntryId)
+			throw Error("Unconfirmed request or changed Session; inspect before continuing.");
+		journal.append([record]);
+	}
+
+	clearAuthorization() {
+		this.authorization = undefined;
+	}
+
 	/** The transport can still abort after this hook. Do not report a sent request until a response. */
 	lastEstimate?: number;
 	private authorization?: { key: string; nextUser: boolean };
@@ -245,6 +284,8 @@ export class DynamiteRuntime {
 		const delivery = this.delivery;
 		if (!delivery) throw Error("No aligned projection. Start a new session or inspect the sidecar.");
 		const { snapshot, projected } = delivery;
+		if (delivery.route && delivery.route !== routeKey(route))
+			throw Error("Model changed during projection. Retry on the selected route.");
 		const authorized = this.cutAuthorized(snapshot);
 		this.authorization = undefined;
 		const result = admitRequest({
@@ -260,7 +301,7 @@ export class DynamiteRuntime {
 		this.lastEstimate = result.tokens;
 		this.requestPrepared(view, result.cut, {
 			tokens: result.tokens,
-			route: JSON.stringify([route.provider, route.model, route.api]),
+			route: routeKey(route),
 		});
 		if (result.cut) {
 			this.planner = createRequestPlanner();
@@ -406,9 +447,13 @@ export class DynamiteRuntime {
 			};
 			after = this.projectOnce({ ...snapshot, state }, messages);
 		}
-		const profile = feedbackFor(config, view.feedbackModel);
+		const profile = feedbackFor(config, view.feedbackModel, this.agentDir);
+		const transition = modelTransition(snapshot.state.lastAdmission, view.feedbackModel);
+		const switched = transition?.switched === true;
+		const usage = view.usage();
 		const decision = this.planner({
-			scope: JSON.stringify([snapshot.path, view.feedbackModel, view.feedbackScope, config.tokenProfiles]),
+			scope: JSON.stringify([snapshot.path, view.feedbackModel, view.feedbackScope, config.tokenProfiles, profile.status]),
+			prefixInvalidated: switched,
 			entries: snapshot.visible,
 			evidence: requestEvidence(snapshot.visible, profile.trustUsage),
 			current: first.messages,
@@ -416,7 +461,8 @@ export class DynamiteRuntime {
 			weight: estimateMessageTokens,
 			materialText: weightedText,
 			countText: profile.countText,
-			usage: view.usage(),
+			// Pi may still report the previous model's prompt on the first new request.
+			usage: transition ? { contextWindow: usage?.contextWindow } : usage,
 			config,
 			blocks,
 			targets,
@@ -481,6 +527,7 @@ export class DynamiteRuntime {
 				view.feedbackModel,
 				view.feedbackScope,
 				config.tokenProfiles,
+				profile.status,
 				projected.appliedBlockIds,
 				[...projectionState(current).reducedBlocks],
 				[...current.state.appliedPairIds],
@@ -493,7 +540,7 @@ export class DynamiteRuntime {
 			]),
 			remind: config.reviewTools !== false && view.canReduce !== false,
 		});
-		const prior = new Map(current.state.prefix);
+		const prior = new Map(switched ? undefined : current.state.prefix);
 		let changed = false;
 		for (const { entryId } of current.visible) {
 			changed ||= hidden.has(entryId) && prior.has(entryId);
@@ -504,6 +551,7 @@ export class DynamiteRuntime {
 		this.delivery = {
 			snapshot: current,
 			projected,
+			route: view.feedbackModel && routeKey(view.feedbackModel),
 			added,
 			remove,
 			staged,
@@ -984,7 +1032,12 @@ export class DynamiteRuntime {
 		const lines: string[] = [];
 
 		lines.push(`session ${snapshot.identity.sessionId}`);
+		lines.push("Pi: use one context manager. Later extensions can change a checked request. Prefer Pakka for stronger host controls.");
 		lines.push(`store ${this.journal?.path ?? snapshot.path}`);
+		if (view.feedbackModel) {
+			const profile = feedbackFor(config, view.feedbackModel, this.agentDir);
+			lines.push(`tokenizer: ${profile.status} · trust usage: ${profile.trustUsage ? "yes" : "no"}`);
+		}
 		if (this.journal) {
 			const state = snapshot.state;
 			lines.push(
@@ -1031,7 +1084,7 @@ export class DynamiteRuntime {
 		const snapshot = this.snapshot(view, config);
 		const committed = committedBlocks(snapshot);
 		const survey = surveyFor(snapshot, committed);
-		const usage = view.usage();
+		const usage = modelTransition(snapshot.state.lastAdmission, view.feedbackModel) ? undefined : view.usage();
 		const runs = snapshot.state.runs;
 		const last = runs.at(-1);
 		const status: DynamiteStatus = {
@@ -1422,7 +1475,7 @@ export class DynamiteRuntime {
 			lastTrigger: {
 				cause,
 				...(policyReason ? { policyReason } : {}),
-				tokensBefore: view.usage()?.tokens ?? 0,
+				tokensBefore: modelTransition(snapshot.state.lastAdmission, view.feedbackModel) ? 0 : view.usage()?.tokens ?? 0,
 				appliedBlockIds: ready.map((block) => block.blockId),
 				...(appliedPairIds.length ? { appliedPairIds } : {}),
 			},
