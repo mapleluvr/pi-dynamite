@@ -30,9 +30,11 @@ const positive = (x: unknown): x is number => typeof x === "number" && Number.is
 
 export class AdmissionError extends Error {
 	readonly code: string;
-	constructor(code: string, message: string) {
+	readonly estimate?: { total: number; limit: number; boundary: "target" | "input limit" };
+	constructor(code: string, message: string, estimate?: AdmissionError["estimate"]) {
 		super(message);
 		this.code = code;
+		this.estimate = estimate;
 	}
 }
 
@@ -66,17 +68,17 @@ export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: str
 			)
 		: (matches?.length ?? 0) > 1
 			? new AdmissionError("PROFILE", "Ambiguous route: select a single token profile in dynamite/config.json")
-			: !positive(route.contextWindow) ||
-				  !positive(route.maxTokens) ||
-				  (!profile?.hardInputTokens && route.maxTokens >= route.contextWindow)
+			: !positive(route.contextWindow) || !positive(route.maxTokens)
 				? new AdmissionError("WINDOW", "Unknown capacity; verify model window and output allowance")
 				: undefined;
-	const { status, countText } = feedbackFor(config, route, agentDir);
+	const { status, countText, family, issue } = feedbackFor(config, route, agentDir);
 	return {
 		block,
 		profile,
 		status,
 		countText,
+		family,
+		issue,
 		billing: profile?.trustUsage === true,
 		output: supported && route.api !== chat && (profile?.trustReasoningOutput ?? profile?.trustUsage ?? !!native),
 		// Local planning reserve, not a claim about image prices or a hard cap.
@@ -92,6 +94,9 @@ export function describeRoute(config: DynamiteConfig, route: Route, agentDir: st
 	if (route.api !== chat && !p.output) conditions.push("signed reasoning needs trustReasoningOutput");
 	if (!p.images) conditions.push("inline images need imageReserveTokens");
 	if (!p.countText) conditions.push("conservative text byte ceiling");
+	// Pi can clamp a full-window output maximum after it has the actual context.
+	if (!p.profile?.hardInputTokens && route.maxTokens >= route.contextWindow)
+		conditions.push("final output limit must leave input space");
 	const state = conditions.length ? "CONDITIONAL" : "READY";
 	return [
 		`[${state}] ${label} · ${p.status}`,
@@ -368,6 +373,7 @@ export function admitRequest(input: {
 		throw new AdmissionError(
 			"ENCODER",
 			`Conservative byte estimate ${total} exceeds ${takeover ? "target " + target : "input limit " + limit}. Check /ctx-check and configure a verified encoding, select a larger window, or use /new then /ctx-dig. History Cut requires an encoder.`,
+			{ total, limit: takeover ? target : limit, boundary: takeover ? "target" : "input limit" },
 		);
 	if (takeover && !authorized)
 		throw new AdmissionError(

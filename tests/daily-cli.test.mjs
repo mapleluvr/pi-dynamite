@@ -5,13 +5,14 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { join, resolve } from "node:path";
+import { extname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { start, respond, chat as chatReply } from "./wire/provider.mjs";
 import { protocolFixture } from "./wire/protocol-fixture.mjs";
 import { inspectJournal, journalPath } from "../src/journal.ts";
+import { assetFor } from "../src/tokenizer-families.ts";
 
 const root = resolve(import.meta.dirname, "..");
 const pkg = process.env.DY_TEST_PACKAGE || root;
@@ -41,6 +42,8 @@ async function setup(t, api, actions, native = false, tour = []) {
 			const history = JSON.stringify(body.input ?? body.messages ?? body.contents);
 			return {
 				model: body.model,
+				maxOutput: body.max_tokens ?? body.max_completion_tokens,
+				resultSize: history.match(/\[text (\d+) tok\]/)?.[1],
 				layout: body.contents ? "contents" : body.input ? "input" : body.messages ? "messages" : undefined,
 				readResults: history.split("SOURCE_572").length - 1,
 				copies: history.split("TASK_572").length - 1,
@@ -259,6 +262,87 @@ async function setup(t, api, actions, native = false, tour = []) {
 	return { open, rows: service.rows, profile, cwd, sessions, entries, journal, launch };
 }
 
+test("Kimi: no unsafe byte fallback; a verified asset allows continuation with Pi's clamped output", async (t) => {
+	const f = await setup(t, chat, [read]);
+	const path = join(f.cwd, "agent", "models.json");
+	const { providers } = JSON.parse(readFileSync(path, "utf8"));
+	const window = 1048576;
+	providers["kimi-coding"] = {
+		...providers.localtest,
+		models: [{ id: "k3", contextWindow: window, maxTokens: window }],
+	};
+	writeFileSync(path, JSON.stringify({ providers }));
+	const pi = await f.open();
+	await pi.select("k3", "kimi-coding");
+	await pi.prompt("/ctx-check", "Usage Delta");
+	assert.match(pi.notices.at(-1), /kimi_k3: asset missing/);
+	writeFileSync(join(f.cwd, "source.txt"), "int x=314;你好!\\n".repeat(400));
+	await pi.prompt("TASK_572");
+	assert.equal(f.rows.length, 0);
+	assert(pi.notices.some(line => line.includes("[ENCODER/input]")), JSON.stringify(pi.notices));
+	if (process.env.DY_TEST_TOKENIZERS) {
+		installFixture(f, "kimi_k3");
+		await pi.prompt("/ctx-check", "Usage Delta");
+		assert.match(pi.notices.at(-1), /kimi_k3 \(provider alias\)/);
+		await pi.prompt("/ctx-continue");
+		assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
+		for (const row of f.rows) {
+			assert(row.maxOutput > 0 && row.maxOutput < window);
+			assert.equal(row.copies, 1);
+		}
+		assert.equal(f.rows[1].resultSize, "2801");
+	}
+	await pi.close();
+});
+
+// Optional integration fixtures: an isolated directory of pinned, hash-verified
+// assets prepared by install-tokenizer.mjs. No network access in these tests.
+function installFixture(f, family) {
+	const asset = assetFor(family);
+	const file = asset.sha256 + extname(asset.file ?? "tokenizer.json");
+	const dir = join(f.cwd, "agent", "dynamite", "tokenizers");
+	mkdirSync(dir, { recursive: true });
+	copyFileSync(join(process.env.DY_TEST_TOKENIZERS, file), join(dir, file));
+}
+
+if (process.env.DY_TEST_TOKENIZERS) {
+	for (const [provider, model, family, tokens] of [
+		["deepseek", "deepseek-v4-flash", "deepseek_v4_1", 3201],
+		["openrouter", "deepseek/deepseek-v4-flash", "deepseek_v4", 3214],
+		["google", "gemini-3.5-flash", "gemma4", 4000],
+		["moonshotai", "kimi-k3.1-pro", "kimi_k3", 2801],
+	]) test(provider + ": verified optional tokenizer appears in the actual tool result", async (t) => {
+		const f = await setup(t, provider === "google" ? "google-generative-ai" : chat, [read]);
+		const path = join(f.cwd, "agent", "models.json");
+		const { providers } = JSON.parse(readFileSync(path, "utf8"));
+		providers[provider] = {
+			...providers.localtest,
+			models: [{ id: model, contextWindow: 1048576, maxTokens: 32768 }],
+		};
+		writeFileSync(path, JSON.stringify({ providers }));
+		// This string is one added token in V4.1 and fourteen in V4.
+		const suffix = family.startsWith("deepseek") ? "<|place_holder_mm_span_0442|>" : "";
+		writeFileSync(join(f.cwd, "source.txt"), "int x=314;你好!\\n".repeat(400) + suffix);
+		installFixture(f, family);
+		const pi = await f.open();
+		await pi.select(model, provider);
+		await pi.prompt("/ctx-check", "Usage Delta");
+		assert(pi.notices.at(-1).includes(" · " + family + " ("));
+		await pi.prompt("TASK_572");
+		if (provider === "google") {
+			// A matching vocabulary does not grant trust to a non-native origin.
+			assert.equal(f.rows.length, 1);
+			assert(pi.notices.some(line => line.includes("[REASONING/continuation]")));
+			const tokenProfiles = [{ provider, model, api: "google-generative-ai", trustReasoningOutput: true }];
+			writeFileSync(join(f.cwd, "agent/dynamite/config.json"), JSON.stringify({ tokenProfiles }));
+			await pi.prompt("/ctx-continue");
+		}
+		assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
+		assert.equal(f.rows[1].resultSize, String(tokens));
+		await pi.close();
+	});
+}
+
 for (const api of [responses, chat]) {
 	test(api + ": ordinary Pi, no tokenProfiles, archaeology then read source and screenshot", async (t) => {
 		const f = await setup(t, api, [["ctx_dig", {}], read, image], true);
@@ -280,6 +364,7 @@ for (const api of [responses, chat]) {
 		);
 		const pi = await f.open();
 		await pi.prompt("/ctx-check", "Usage Delta");
+		assert.match(pi.notices.at(-1), /gpt-6\.3-astra.*o200k_base \(model ID\)/);
 		assert.match(pi.notices.at(-1), /inline image reserve: 8192/);
 		assert.equal(f.rows.length, 0);
 		await pi.prompt("/ctx-dig");

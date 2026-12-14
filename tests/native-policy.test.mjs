@@ -82,18 +82,40 @@ test("native Responses output covers only its signed item, independent of billin
 	assert.equal(run(t, proxy, { trustReasoningOutput: true }), measured);
 	assert.throws(() => run(t, route, undefined, 125, { ...rs, encrypted_content: "different" }), /signature/);
 });
+test("a full-window catalog output maximum needs room in the actual request", (t) => {
+	const f = fixture();
+	t.after(() => f.rt.shutdown());
+	const selected = { provider: "kimi-coding", model: "k3", api: "openai-completions",
+		contextWindow: 1048576, maxTokens: 1048576 };
+	f.host.feedbackModel = selected;
+	f.add("user", "test");
+	const send = (options) => {
+		f.project();
+		f.rt.admit(f.host, { model: "k3", messages: [{ role: "user", content: "test" }], ...options }, selected);
+		f.rt.requestFinished(true);
+	};
+	assert.match(admission.describeRoute(f.cfg, selected, f.agentDir), /CONDITIONAL.*kimi_k3.*output limit/);
+	send({ max_tokens: 1000000 });
+	send({ max_completion_tokens: 16384 });
+	for (const options of [{}, { max_tokens: 1048576 }, { max_completion_tokens: 1048577 }])
+		assert.throws(() => send(options), (e) => e.code === "WINDOW");
+});
+
 test("byte estimates alone cannot offer History Cut; remote state reports an actionable local stop", (t) => {
 	const f = fixture();
 	t.after(() => f.rt.shutdown());
-	f.host.feedbackModel = route;
+	const unmapped = { ...route, model: "unmapped-test-model" };
+	assert.equal(admission.routePolicy({}, unmapped).countText, undefined);
+	f.host.feedbackModel = unmapped;
 	f.add("user", "test");
 	const send = (payload) => {
 		f.project();
-		f.rt.admit(f.host, { model: route.model, ...payload }, route);
+		f.rt.admit(f.host, { model: unmapped.model, ...payload }, unmapped);
 	};
 	assert.throws(
 		() => send({ input: [{ role: "user", content: "a".repeat(250000) }] }),
-		(e) => e.code === "ENCODER" && !e.message.includes("ctx-takeover"),
+		(e) => e.code === "ENCODER" && e.estimate.boundary === "input limit" &&
+			e.estimate.total > e.estimate.limit && !e.message.includes("ctx-takeover"),
 	);
 	assert.throws(
 		() => send({ input: [], previous_response_id: "old" }),

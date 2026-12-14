@@ -1,20 +1,64 @@
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import type { DynamiteConfig, TokenProfile } from "./config.ts";
 import { dynamiteRoot } from "./store.ts";
-import { assetFor, familyForId, type TokenizerFamily } from "./tokenizer-families.ts";
+import { assetFor, familyForId, providerAlias, type TokenizerFamily } from "./tokenizer-families.ts";
 import type { FeedbackOptions } from "./vendor/step-feedback.js";
 
 export type FeedbackModel = Pick<TokenProfile, "provider" | "model" | "api">;
 type Counter = (text: string) => number;
-type Selection = FeedbackOptions & { status: string };
+type Selection = FeedbackOptions & {
+	status: string;
+	family?: TokenizerFamily;
+	issue?: "checksum mismatch" | "asset missing" | "encoder unavailable";
+};
 const load = createRequire(import.meta.url);
 const builtins = new Map<string, Counter>();
 // A parsed vocabulary may take much more memory than the asset on disk.
 // Retain just the last optional vocabulary, and verify anew on profile changes.
 let recent: { file: string; stamp: string; count: Counter } | undefined;
+
+// Match Moonshot's _encode_text_piece boundaries. Python counts Unicode
+// code points, and str.isspace() also accepts the four information separators.
+export function* kimiPieces(text: string) {
+	if (text.length <= 25_000) {
+		yield text;
+		return;
+	}
+	let start = 0, offset = 0, block = 0, run = 0, space = false;
+	for (const ch of text) {
+		const nextSpace = /[\p{White_Space}\u001c-\u001f]/u.test(ch);
+		if (space !== nextSpace) run = 0;
+		if (block === 400_000 || run === 25_000) {
+			yield text.slice(start, offset);
+			start = offset;
+			run = 0;
+			if (block === 400_000) block = 0;
+		}
+		offset += ch.length;
+		block++;
+		run++;
+		space = nextSpace;
+	}
+	yield text.slice(start);
+}
+
+function assetCounter(asset: NonNullable<ReturnType<typeof assetFor>>, data: string): Counter {
+	if (asset.pattern) {
+		// tiktoken reads the published base64/rank lines directly. Historical
+		// text, including literal control markers, never grants special tokens.
+		const tokenizer = new (load("tiktoken").Tiktoken)(data, {}, asset.pattern);
+		return text => {
+			let total = 0;
+			for (const part of kimiPieces(text)) total += tokenizer.encode_ordinary(part).length;
+			return total;
+		};
+	}
+	const tokenizer = new (load("@huggingface/tokenizers").Tokenizer)(JSON.parse(data), {});
+	return text => tokenizer.encode(text, { add_special_tokens: false }).ids.length;
+}
 
 function counter(family: TokenizerFamily, agentDir?: string): Counter {
 	const asset = assetFor(family);
@@ -30,15 +74,15 @@ function counter(family: TokenizerFamily, agentDir?: string): Counter {
 		return count;
 	}
 	if (!agentDir) throw Error("missing profile");
-	const file = join(dynamiteRoot(agentDir), "tokenizers", asset.sha256 + ".json");
+	const suffix = extname(asset.file ?? "tokenizer.json");
+	const file = join(dynamiteRoot(agentDir), "tokenizers", asset.sha256 + suffix);
 	const stat = statSync(file);
 	const stamp = [stat.ino, stat.size, stat.ctimeMs, stat.mtimeMs].join(":");
 	if (recent?.file === file && recent.stamp === stamp) return recent.count;
 	if (!stat.isFile() || stat.size !== asset.size) throw Error("checksum");
 	const bytes = readFileSync(file);
 	if (createHash("sha256").update(bytes).digest("hex") !== asset.sha256) throw Error("checksum");
-	const tokenizer = new (load("@huggingface/tokenizers").Tokenizer)(JSON.parse(bytes.toString("utf8")), {});
-	const count: Counter = text => tokenizer.encode(text, { add_special_tokens: false }).ids.length;
+	const count = assetCounter(asset, bytes.toString("utf8"));
 	recent = { file, stamp, count };
 	return count;
 }
@@ -53,15 +97,17 @@ export function feedbackFor(config: DynamiteConfig, active?: FeedbackModel, agen
 	if (profiles && profiles.length > 1) return { status: "ambiguous profiles" };
 	const profile = profiles?.[0];
 	const trustUsage = profile?.trustUsage === true ? matches : undefined;
-	const family = profile?.encoding ?? familyForId(active.model);
+	const alias = providerAlias(active.provider, active.model);
+	const family = profile?.encoding ?? alias ?? familyForId(active.model);
 	if (!family || family === "estimate")
 		return { trustUsage, status: family ? "estimate (explicit)" : "estimate (unmapped ID)" };
 	try {
 		const countText = counter(family, agentDir);
-		return { countText, trustUsage, status: family + (profile?.encoding ? " (explicit)" : " (model ID)") };
+		const source = profile?.encoding ? "explicit" : alias ? "provider alias" : "model ID";
+		return { countText, trustUsage, family, status: family + " (" + source + ")" };
 	} catch (error) {
 		const why = error instanceof Error && error.message === "checksum" ? "checksum mismatch" :
 			(error as NodeJS.ErrnoException)?.code === "ENOENT" ? "asset missing" : "encoder unavailable";
-		return { trustUsage, status: "estimate (" + family + ": " + why + ")" };
+		return { trustUsage, family, issue: why, status: "estimate (" + family + ": " + why + ")" };
 	}
 }

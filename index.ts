@@ -2,6 +2,8 @@ import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerWorkers } from "./src/workers.ts";
+import { contextSummary } from "./src/prompt.ts";
+import { feedbackFor } from "./src/feedback.ts";
 import { Type } from "typebox";
 import { reductionText } from "./src/vendor/step-feedback.js";
 import {
@@ -519,7 +521,7 @@ export function registerDynamite(
 	// Only the ordinary Pi entry can be reloaded in a child with the same profile.
 	const workers = workerEntry ? registerWorkers(pi, workerEntry, ctx => runtime.config(viewFrom(ctx)),
 		(ctx, message) => notify(ctx, message, "warning")) : undefined;
-	const recovery = registerContinuations(pi, runtime, viewFrom, notify, workers?.status);
+	const recovery = registerContinuations(pi, runtime, viewFrom, notify, workers?.status, workers?.isWorker);
 	pi.on("before_provider_request", (event, ctx) => {
 		try {
 			verifyRequest?.(ctx);
@@ -580,7 +582,9 @@ export function registerDynamite(
 		if (workers?.isWorker() || !session.getSessionFile() || existsSync(journalPath(agentDir, session.getSessionId()))) return;
 		if (!session.getEntries().some(e => e.type === "message" && e.message.role === "assistant")) return;
 		if (runtime.config(viewFrom(ctx)).enabled) {
-			notify(ctx, "If Magic Context or another manager handled this history, use /new then /ctx-dig [topic] in this directory. Keep the original Session for reference.");
+			notify(ctx, ctx.mode === "tui"
+				? "Switching context managers? Start with /new, then /ctx-dig [topic].\nYour old Session stays available for reference."
+				: "If Magic Context or another manager handled this history, use /new then /ctx-dig [topic] in this directory. Keep the original Session for reference.");
 		}
 	});
 	registerArchaeology(pi, (ctx) => {
@@ -624,10 +628,20 @@ export function registerDynamite(
 	});
 
 	pi.registerCommand("ctx-info", {
-		description: "Show context projection state and compression usage",
+		description: "Show context usage and queue. Add --full for the ledger or a Session ID for its stored report.",
 		handler: async (args, ctx) => {
 			const sessionId = args.trim();
-			if (sessionId) {
+			if (!sessionId && isTui(ctx)) {
+				const host = viewFrom(ctx);
+				const config = runtime.config(host);
+				const counter = config.enabled ? feedbackFor(config, host.feedbackModel, runtime.agentDir) : undefined;
+				const text = counter?.countText
+					? counter.family
+					: counter?.issue === "asset missing" ? "Estimate · /ctx-tokenizer" : counter?.status;
+				notify(ctx, contextSummary(runtime.status(host), config, ctx.ui.theme, text));
+				return;
+			}
+			if (sessionId && sessionId !== "--full") {
 				notify(
 					ctx,
 					`store view for ${sessionId}\n${runtime.storeReport(sessionId)}`,
