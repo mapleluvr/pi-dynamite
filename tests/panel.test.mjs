@@ -141,6 +141,23 @@ test("switching threshold mode keeps the active side's value", () => {
 	assert.deepEqual(kept.threshold, { mode: "percentage", percentage: 75 });
 });
 
+test("fixed working targets offer 200k, 250k and exact custom values", () => {
+	const fixed = applyPanelChange(DEFAULT_CONFIG, "thresholdMode", "tokens");
+	const row = panelRows(fixed).find(r => r.id === "thresholdTokens");
+	for (const value of ["200000", "250000"]) assert.ok(row.values.includes(value), value);
+	for (const [input, tokens] of [["250000", 250000], ["225k", 225000], [" 225K ", 225000], ["245760", 245760]]) {
+		const updated = applyPanelChange(fixed, row.id, input);
+		assert.deepEqual(normalizeConfig(updated).config.threshold, { mode: "tokens", tokens });
+	}
+	for (const value of ["0", "-1", "1.5", "2.5k", "20kk", "0x10", "1e5", "9007199254741k"])
+		assert.throws(() => applyPanelChange(fixed, row.id, value), value);
+	for (const tokens of [1.5, Number.MAX_SAFE_INTEGER + 1]) {
+		const invalid = normalizeConfig({ threshold: { mode: "tokens", tokens } });
+		assert.ok(invalid.warnings.length);
+		assert.deepEqual(invalid.config.threshold, DEFAULT_CONFIG.threshold);
+	}
+});
+
 test("the default tail protects five steps or 10k tokens and respects saved values", () => {
 	const { config } = normalizeConfig({});
 	const rows = Object.fromEntries(

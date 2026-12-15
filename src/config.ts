@@ -157,7 +157,7 @@ function readThreshold(value: unknown): OccupancyThreshold | undefined {
 			: { mode: "percentage", percentage };
 	}
 	if (raw.mode === "tokens") {
-		const tokens = asPositiveNumber(raw.tokens);
+		const tokens = asPositiveInt(raw.tokens);
 		return tokens === undefined ? undefined : { mode: "tokens", tokens };
 	}
 	return undefined;

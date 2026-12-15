@@ -39,7 +39,7 @@ import {
 } from "./compressor.ts";
 import { ancestorIds, type EntryLike, type MessageLike, sameMessage, tagVisibleText } from "./entries.ts";
 import { blockReadiness, coveredEntryIds, project, type LegacyDisplay, type ProjectionOutcome } from "./projection.ts";
-import { type ContextUsageLike, type QueueTarget, selectTriggerTargets } from "./queue.ts";
+import { type ContextUsageLike, type QueueTarget, plannerWindow, selectTriggerTargets, workingTargetLabel } from "./queue.ts";
 import {
 	buildSnapshot,
 	candidates as candidateBlocks,
@@ -523,7 +523,7 @@ export class DynamiteRuntime {
 			current: first.messages,
 			after: after.messages,
 			weight: reading.weight,
-			usage: { tokens: reading.tokens, contextWindow: reading.contextWindow },
+			usage: { tokens: reading.tokens, contextWindow: plannerWindow(config.threshold, reading.contextWindow) },
 			config,
 			blocks,
 			targets,
@@ -1113,6 +1113,7 @@ export class DynamiteRuntime {
 		lines.push(`session ${snapshot.identity.sessionId}`);
 		lines.push("Pi: use one context manager. Later extensions can change a checked request. Prefer Pakka for stronger host controls.");
 		lines.push(`store ${this.journal?.path ?? snapshot.path}`);
+		lines.push("working target: " + workingTargetLabel(config.threshold));
 		if (view.feedbackModel) {
 			const profile = feedbackFor(config, view.feedbackModel, this.agentDir);
 			lines.push(`tokenizer: ${profile.status}`);
