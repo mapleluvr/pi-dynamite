@@ -168,7 +168,7 @@ test("a small complete plugin group keeps its exact native identity and argument
   runtime.flush(view);
   const projected = runtime.onContext(entries.map(e=>e.message),view);
   assert.equal(projected.length,entries.length);
-  assert.deepEqual(projected[1].content.slice(1),entries[1].message.content.slice(1));
+  assert.deepEqual(projected[1].content,entries[1].message.content.slice(1));
 });
 
 test("no widening from legacy marks, unknown extra tail or a plugin-modified hook result", () => {
@@ -180,7 +180,7 @@ test("no widening from legacy marks, unknown extra tail or a plugin-modified hoo
   }],{header:makeHeader(view.session(),"0.1.0","2026-09-17T06:37:00.000Z")});
   const raw = entries.map(e=>e.message);
   const legacy = runtime.onContext(raw,view);
-  assert.equal(legacy[1].content[1].arguments.layers[0].source,"body".repeat(9000));
+  assert.deepEqual(legacy[1].content,entries[1].message.content.slice(1));
   const next = setup({entries});
   next.runtime.reduce([2,3,4].map(ordinal=>({kind:"message",ordinal})),"model",next.view);
   next.runtime.flush(next.view);
@@ -189,7 +189,7 @@ test("no widening from legacy marks, unknown extra tail or a plugin-modified hoo
     raw.map((m,i)=>i===3 ? {...m,isError:true} : m),
   ]) {
     const projected = next.runtime.onContext(incoming,next.view);
-    assert.equal(projected[1].content[1].arguments.layers[0].source,"body".repeat(9000));
+    assert.deepEqual(projected[1].content.filter(p=>p.type==="toolCall"),entries[1].message.content.slice(1));
     if (incoming.length===raw.length) assert.equal(projected===incoming,true,"a plugin turned a result into an error");
   }
 });
@@ -208,7 +208,7 @@ test("a plugin batched with ctx_reduce is recoverable by explicit marks, includi
     runtime.flush(view);
   };
   reduce(2,4);
-  assert.equal(project()[1].content[1].arguments.layers[0].source,"body".repeat(9000));
+  assert.deepEqual(project()[1].content,entries[1].message.content.slice(1));
   reduce(3);
   assert.match(project()[1].content[0].text,/completed tools #2.*ctx_reduce.*#3.*graph_form.*#4/);
 });
@@ -222,7 +222,7 @@ test("spent plugin calls collapse only after the last result; no argument mutati
   reduce(2,3);
   assert.equal(runtime.flush(view).ok,true);
   const partial = project();
-  assert.equal(partial[1].content[1].arguments.layers[0].source,"body".repeat(9000));
+  assert.deepEqual(partial[1].content,original[1].message.content.slice(1));
   assert.equal(partial[3].content[0].text,"[#4] [call #2/1] two");
   reduce(4);
   assert.equal(runtime.flush(view).ok,true);
@@ -232,7 +232,7 @@ test("spent plugin calls collapse only after the last result; no argument mutati
   assert.doesNotMatch(JSON.stringify(after),/body|explanation|toolCall|toolResult/);
   assert.deepEqual(entries,original);
   entries[1].message.content[1].arguments.layers[0].source="edited".repeat(8500);
-  assert.equal(project()[1].content[1].arguments.layers[0].source,"edited".repeat(8500));
+  assert.deepEqual(project()[1].content,entries[1].message.content.slice(1));
 });
 
 test("no completed-tools substitution across projection changes, duplicate identities or partial/error steps", () => {
@@ -253,16 +253,16 @@ test("no completed-tools substitution across projection changes, duplicate ident
     runtime.reduce([2,3,4].map(ordinal=>({kind:"message",ordinal})),"model",view);
     runtime.flush(view);
     const projected = runtime.onContext(entries.map(e=>e.message),view);
-    assert.equal(projected[1].content[1].arguments.layers[0].source,"body".repeat(9000),String(change));
+    assert.deepEqual(projected[1].content.filter(p=>p.type==="toolCall"),entries[1].message.content.slice(1),String(change));
   }
 });
 
-test("context shows local tool weight and reports the previous step only on a matching trusted route", async () => {
+test("context shows local tool weight without trusting unattested legacy usage", async () => {
   const entries = [conversation()[0]];
   const { runtime, view, agentDir, storePath } = setup({entries});
   const route = { provider: "test", model: "x", api: "local" };
   view.feedbackModel = route;
-  writeConfig(agentDir, {enabled:true, tokenProfiles:[{...route,trustUsage:true}]});
+  writeConfig(agentDir, {enabled:true});
   const project = () => texts(runtime.onContext(entries.map(e=>e.message),view));
   const append = (id, input, text) => {
     const assistant = message("a"+id,entries.at(-1).id,"assistant","");
@@ -282,7 +282,7 @@ test("context shows local tool weight and reports the previous step only on a ma
   const before = structuredClone(entries);
   const next = project();
   assert.equal(next[2],first[2]);
-  assert.match(next[4],/step #2 \+9100 tok; output 100; results #3 ~9000/);
+  assert.doesNotMatch(next[4],/step #2/);
   assert.deepEqual(entries,before);
   assert.deepEqual(project(),next);
   const tool = createReduceTool({runtime,view:()=>view});
@@ -341,6 +341,8 @@ test("ready work stays visible below target across volume, age and reopen; press
   const next = new DynamiteRuntime({ agentDir, version: "0.1.0" });
   assert.match(await project(next), /payload/);
   usage.tokens = 200050;
+  assert.match(await project(next), /payload/);
+  entries.push(message("real", entries.at(-1).id, "user", "work".repeat(200050)));
   assert.equal(await project(next), "[#1 omitted]");
   assert.equal(await project(next), "[#1 omitted]");
   assert.deepEqual(readRecords(storePath).filter(r => r.type === "cursor").map(r => r.lastTrigger.policyReason), ["pressure"]);
@@ -558,7 +560,7 @@ test("flush commits a finished block and later requests use it", () => {
 	assert.equal(cursors.length, 1);
 	assert.deepEqual(cursors[0].lastTrigger, {
 		cause: "flush",
-		tokensBefore: 0,
+		tokensBefore: 56,
 		appliedBlockIds: [1],
 	});
 	assert.equal(cursors[0].compressedThroughStep, 2);
@@ -711,48 +713,32 @@ function billedSetup(queueThresholdTokens) {
 	return { ...context, entries };
 }
 
-test("the queue length is billed usage, not a text estimate", () => {
+test("a billing spike cannot make a small queue reach its volume threshold", () => {
 	const { view, runtime, entries, storePath } = billedSetup(1500);
 	runtime.reduce([{ kind: "message", ordinal: 3 }], "user", view);
 
-	// e3's text is 15 characters: a len/4 estimate would say 4 tokens. The
-	// differential says ~1700 of the 3000 tokens that entered with the next call.
+	// The whole prompt grew by 3000. Only the local text and frame belong to e3.
 	const info = runtime.info(view);
-	assert.match(info, /queue 1 item\(s\) ≈[1-9]\d{3}\/1500 tok/);
+	assert.match(info, /queue 1 item\(s\) ≈13\/1500 tok/);
 	assert.match(info, /measured 2\/estimated 4 entr\(ies\)/);
-
-	// 1714 ≥ 1500, so the next request is a trigger request and applies the queue.
-	const projected = runtime.onContext(
-		entries.map((entry) => entry.message),
-		view,
-	);
-	assert.deepEqual(texts(projected).slice(0, 4), [
-		"[#1] first question",
-		"first answer\n\n[#2]",
-		"[#3 omitted]",
-		"second answer\n\n[#4]",
-	]);
-	const applied = readRecords(storePath).filter(
-		(record) => record.type === "reduce" && record.op === "apply",
-	);
-	assert.equal(applied.length, 1);
-	assert.equal(applied[0].trigger, "reduce-threshold");
-	assert.ok(applied[0].releasedTokens > 1500);
+	const projected = runtime.onContext(entries.map(entry => entry.message), view);
+	assert.equal(texts(projected)[2], "[#3] second question");
+	assert.equal(readRecords(storePath).filter(r => r.type === "reduce" && r.op === "apply").length, 0);
 });
 
-test("the billed queue length also keeps a trigger from firing", () => {
-	const { view, runtime, entries, storePath } = billedSetup(2500);
+test("a locally measured queue can trigger even without a provider baseline", () => {
+	const { view, runtime, entries, storePath } = billedSetup(12);
 	runtime.reduce([{ kind: "message", ordinal: 3 }], "user", view);
 	const projected = runtime.onContext(
 		entries.map((entry) => entry.message),
 		view,
 	);
-	assert.equal(texts(projected)[2], "[#3] second question");
+	assert.equal(texts(projected)[2], "[#3 omitted]");
 	assert.equal(
 		readRecords(storePath).filter(
 			(record) => record.type === "reduce" && record.op === "apply",
 		).length,
-		0,
+		1,
 	);
 });
 
@@ -1085,7 +1071,7 @@ test("fixed windows retry in place before using the fallback model", async () =>
 	const { agentDir, view, runtime, storePath } = setup({ entries });
 	withSmallWindow(agentDir, {
 		protectedTail: { steps: 2, tokens: 1 },
-		compressionMaxWindowTokens: 5,
+		compressionMaxWindowTokens: 22,
 		compressionAttemptsPerModel: 2,
 	});
 	const calls = [];
@@ -1147,7 +1133,7 @@ test("failed windows keep their exact targets across hook retries", async () => 
 	const { agentDir, view, runtime } = setup({ entries });
 	withSmallWindow(agentDir, {
 		protectedTail: { steps: 2, tokens: 1 },
-		compressionMaxWindowTokens: 5,
+		compressionMaxWindowTokens: 22,
 		compressionAttemptsPerModel: 1,
 	});
 	const calls = [];
@@ -1197,7 +1183,7 @@ test("failed windows keep their exact targets after runtime restart", async () =
 	const { agentDir, view, runtime, entries: sessionEntries } = setup({ entries });
 	withSmallWindow(agentDir, {
 		protectedTail: { steps: 2, tokens: 1 },
-		compressionMaxWindowTokens: 5,
+		compressionMaxWindowTokens: 22,
 		compressionAttemptsPerModel: 1,
 	});
 	const firstCalls = [];
@@ -1284,7 +1270,7 @@ test("a failed later window keeps previous context after an earlier window commi
 	const { agentDir, view, runtime } = setup({ entries });
 	withSmallWindow(agentDir, {
 		protectedTail: { steps: 2, tokens: 1 },
-		compressionMaxWindowTokens: 10,
+		compressionMaxWindowTokens: 26,
 		compressionAttemptsPerModel: 1,
 	});
 	const firstCalls = [];
@@ -1562,7 +1548,8 @@ test("an occupancy trigger commits a candidate on the triggering request", () =>
 		{ header },
 	);
 
-	// No explicit flush: the occupancy rule fires inside the request it triggers.
+	// Local projected material independently crosses the target.
+	entries[3].message.content[0].text = "second answer".repeat(22000);
 	const projected = runtime.onContext(
 		entries.map((entry) => entry.message),
 		view,
@@ -1570,7 +1557,7 @@ test("an occupancy trigger commits a candidate on the triggering request", () =>
 	assert.deepEqual(texts(projected), [
 		"[Compaction:1]\nturn one in short",
 		"[#3] second question",
-		"second answer\n\n[#4]",
+		"second answer".repeat(22000) + "\n\n[#4]",
 	]);
 	const cursors = readRecords(storePath).filter(
 		(record) => record.type === "cursor",

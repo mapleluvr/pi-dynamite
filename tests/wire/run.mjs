@@ -56,6 +56,10 @@ function observer(api, review, opts) {
 			review: /\[review /i.test(text),
 			source: text.includes("start-of-evidence-1!"),
 			omitted: text.includes("[#3 omitted]"),
+			linked: text.includes("[#3 omitted] [call #2]"),
+			inventedSpeech: (body.messages ?? body.input).some(
+				(x) => x.role === "assistant" && JSON.stringify(x.content ?? "").includes("[#2 omitted]"),
+			),
 			step: step?.slice(1).map(Number),
 			results: items.length,
 			deltas,
@@ -77,7 +81,7 @@ export async function run({
 	ttl = Infinity,
 }) {
 	const actions = Array.from({ length: steps }, (_, i) =>
-		reduce && i === 3 ? ["ctx_reduce", { tags: "#3" }] : ["read", { path: "material-" + (i + 1) + ".txt" }],
+		reduce && i === 3 ? ["ctx_reduce", { tags: "#2-3" }] : ["read", { path: "material-" + (i + 1) + ".txt" }],
 	);
 	// Pi sends cwd even with a custom system prompt. Reuse the PATH, isolate the contents.
 	const cwd = join(rootFixture, "sandbox"),
@@ -107,7 +111,7 @@ export async function run({
 		});
 		save("dynamite/config.json", {
 			tokenProfiles: [
-				{ provider: "localtest", model: "probe", api, encoding: "o200k_base", trustUsage: true },
+				{ provider: "localtest", model: "probe", api, encoding: "o200k_base" },
 			],
 			autoCompress: false,
 			reviewTools: review,

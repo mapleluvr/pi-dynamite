@@ -60,7 +60,7 @@ import { DYNAMITE_VERSION } from "./src/version.ts";
 	ReturnType<ExtensionContext["modelRegistry"]["find"]>
 >;
 
-export function viewFrom(ctx: ExtensionContext): HostView {
+export function viewFrom(ctx: ExtensionContext, pi?: ExtensionAPI): HostView {
 	const view = createPiHostView(ctx, (entry) => {
 		// SAFETY: this callback receives entries from Pi's SessionManager projection;
 		// EntryLike only erases fields, so the runtime object is a SessionEntry.
@@ -70,6 +70,14 @@ export function viewFrom(ctx: ExtensionContext): HostView {
 		const { provider, id: model, api } = ctx.model;
 		view.feedbackModel = { provider, model, api };
 		view.endpoint = ctx.model.baseUrl;
+		view.contextWindow = ctx.model.contextWindow;
+	}
+	if (pi) {
+		const active = pi.getActiveTools();
+		view.canReduce = active.includes("ctx_reduce");
+		const tools = pi.getAllTools().filter(tool => active.includes(tool.name))
+			.map(({ name, description, parameters }) => ({ name, description, parameters }));
+		view.feedbackScope = JSON.stringify([ctx.getSystemPrompt(), active, tools]);
 	}
 	return view;
 }
@@ -251,6 +259,7 @@ async function runPanelAction(
  * then reopens at the state it returned, so the user lands back where they were.
  */
 async function openPanelTui(
+	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
 	runtime: DynamiteRuntime,
 	routeOnly: boolean,
@@ -260,7 +269,7 @@ async function openPanelTui(
 		? { categoryId: "route", focusedPane: "fields", narrowScreen: "fields" }
 		: undefined;
 	while (true) {
-		const view = viewFrom(ctx);
+		const view = viewFrom(ctx, pi);
 		const config = runtime.config(view);
 		const route = activeRoute(ctx);
 		const categories = panelCategories(config);
@@ -358,6 +367,7 @@ async function openPanelDialog(
 }
 
 async function openPanel(
+	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
 	runtime: DynamiteRuntime,
 	routeOnly: boolean,
@@ -369,7 +379,7 @@ async function openPanel(
 	}
 	// The two-pane panel is a custom component and needs a terminal; other hosts
 	// keep the dialog path so configuration stays reachable everywhere.
-	if (isTui(ctx)) await openPanelTui(ctx, runtime, routeOnly);
+	if (isTui(ctx)) await openPanelTui(pi, ctx, runtime, routeOnly);
 	else await openPanelDialog(ctx, runtime, routeOnly);
 }
 
@@ -568,17 +578,15 @@ export function registerDynamite(
 	pi.on("context", (event, ctx) => {
 		failure = undefined;
 		managed = true;
-		const view = viewFrom(ctx);
 		try {
 			verifyRequest?.(ctx);
+			const view = viewFrom(ctx, pi);
 			managed = runtime.config(view).enabled;
 			if (managed) {
 				failure = recovery.beforeProjection(ctx);
 				if (failure) return;
 			}
-			const active = pi.getActiveTools();
-			view.canReduce = active.includes("ctx_reduce");
-			view.feedbackScope = JSON.stringify([ctx.getSystemPrompt(), active]);
+
 			const messages = runtime.onContext(
 				managed ? event.messages.filter((message) => !isRetryMessage(message)) : event.messages,
 				view,
@@ -659,7 +667,7 @@ export function registerDynamite(
 		handler: async (args, ctx) => {
 			const sessionId = args.trim();
 			if (!sessionId && isTui(ctx)) {
-				const host = viewFrom(ctx);
+				const host = viewFrom(ctx, pi);
 				const config = runtime.config(host);
 				const counter = config.enabled ? feedbackFor(config, host.feedbackModel, runtime.agentDir) : undefined;
 				const text = counter?.countText
@@ -675,13 +683,13 @@ export function registerDynamite(
 				);
 				return;
 			}
-			notify(ctx, runtime.info(viewFrom(ctx)));
+			notify(ctx, runtime.info(viewFrom(ctx, pi)));
 		},
 	});
 
 	pi.registerCommand("dynamite", {
 		description: "Configure context management. Use /dynamite route for current model metering.",
-		handler: async (args, ctx) => openPanel(ctx, runtime, args.trim() === "route"),
+		handler: async (args, ctx) => openPanel(pi, ctx, runtime, args.trim() === "route"),
 	});
 }
 

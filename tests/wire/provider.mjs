@@ -23,8 +23,9 @@ export function respond(res, n, call, t, encrypted) {
 	const usage = {
 		input_tokens: t.total,
 		input_tokens_details: { cached_tokens: t.hit },
-		output_tokens: 64,
-		total_tokens: t.total + 64,
+		output_tokens: t.output ?? 64,
+		...(t.reasoning === undefined ? {} : { output_tokens_details: { reasoning_tokens: t.reasoning } }),
+		total_tokens: t.total + (t.output ?? 64),
 	};
 	const emit = (type, fields) =>
 		res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...fields }) + "\n\n");
@@ -115,7 +116,8 @@ export async function start({
 			const body = JSON.parse(data.toString("utf8")),
 				n = rows.length + 1;
 			if (n > actions.length + 1 || (!reply && !body.stream)) throw Error("unexpected request");
-			const t = syntheticUsage ? { total: 1200, hit: 0 } : cache.request(req.url, body, "local", n);
+			const t = typeof syntheticUsage === "function" ? syntheticUsage(n)
+				: syntheticUsage ? { total: 1200, hit: 0 } : cache.request(req.url, body, "local", n);
 			rows.push({ n, ...t, ...observe(body) });
 			const action = selectAction ? await selectAction(body, n) : actions[n - 1];
 			if (action?.httpError) {

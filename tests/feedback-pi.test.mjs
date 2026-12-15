@@ -99,7 +99,7 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
       : plugin
       ? extensionCalls[n - 1]
       : pressure && n === 3
-        ? ["read", { path: "short.txt" }]
+        ? ["read", { path: "pressure.txt" }]
         : n <= 2
           ? ["read", { path: n === 1 ? "long.txt" : "short.txt" }]
           : n === 3
@@ -118,7 +118,7 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
         }
       : { content: "DONE" };
     const completion_tokens = plugin && n === 1 ? 9300 : 200;
-    const prompt_tokens = [1000, 10300, pressure ? 19000 : 10600, 10900][n - 1] ?? 11000;
+    const prompt_tokens = [1000, 10300, pressure ? 19000 : 10630, 11000][n - 1] ?? 11000;
     response.writeHead(200, { "content-type": "text/event-stream" });
     for (const [part, finish_reason] of [
       [{ role: "assistant" }, null],
@@ -159,7 +159,7 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
     await writeFile(
       join(profile, "dynamite", "config.json"),
       JSON.stringify({
-        tokenProfiles: [{ ...route, trustUsage: true, encoding: "o200k_base" }],
+        tokenProfiles: [{ ...route, encoding: "o200k_base" }],
         ...(pressure || target
           ? { threshold: { mode: "tokens", tokens: target ? 12500 : 15000 }, protectedTail: { steps: 2, tokens: 1 } }
           : {}),
@@ -181,6 +181,7 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
     );
     await writeFile(join(cwd, "long.txt"), "hi ".repeat(9000));
     await writeFile(join(cwd, "short.txt"), "second");
+    if (pressure) await writeFile(join(cwd, "pressure.txt"), " ok".repeat(8200));
     const extension = join(cwd, "graph.ts");
     if (plugin)
       await writeFile(

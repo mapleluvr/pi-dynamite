@@ -27,7 +27,7 @@ test("opaque Completions signatures are never parsed as signed Responses items",
 	const f = fixture();
 	t.after(() => f.rt.shutdown());
 	const route = f.host.feedbackModel;
-	writeConfig(f.agentDir,{...f.cfg, tokenProfiles:[{...route, trustUsage:true}]});
+	writeConfig(f.agentDir,f.cfg);
 	f.add("user","Task");
 	f.add("assistant","",{...route,usage:{output:100},content:[
 		{type:"thinking",thinking:"",thinkingSignature:"opaque"},

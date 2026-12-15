@@ -33,6 +33,7 @@ import {
 	type ProjectionState,
 	type VisibleEntry,
 } from "./projection.ts";
+import { estimateMessageTokens } from "./tokenizer.ts";
 import { queueTokenWeights } from "./vendor/step-feedback.js";
 import { type QueueItemState, surveyQueue } from "./queue.ts";
 import {
@@ -91,6 +92,8 @@ export type SnapshotInput = {
 	/** Canonical Pi projection messages; raw messages still determine stable ordinals. */
 	toContextMessages?: (entry: EntryLike) => MessageLike[];
 	protectedTail: ProtectedConfig;
+	/** Per-entry retention and queue weights exclude provider-wide usage deltas. */
+	weight?: (message: MessageLike, parent?: string | null) => number;
 };
 
 export function buildSnapshot(input: SnapshotInput): Snapshot {
@@ -169,10 +172,14 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
 			throw Error("History Cut source changed; check the Session branch before continuing");
 	}
 
-	// Real billing first (input + cacheRead + cacheWrite differencing), estimator
-	// only for the split inside a measured group and for unbilled entries.
+	// Billing remains diagnostic: an outlier must not evict the protected tail.
 	const accounting = accountTokens({ entries: accountingEntries });
-	const tokensByEntry = accounting.tokensByEntry;
+	const weight = input.weight ?? estimateMessageTokens;
+	const tokensByEntry = new Map<string, number>();
+	for (const { entryId, messages } of accountingEntries) {
+		const parent = byId.get(entryId)?.parentId;
+		tokensByEntry.set(entryId, messages.reduce((n, m) => n + weight(m, parent), 0));
+	}
 
 	const protectedIds = computeProtectedTail(
 		visible.map((entry) => ({

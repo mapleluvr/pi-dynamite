@@ -21,7 +21,7 @@ const responses = "openai-responses",
 const image = ["read", { path: "shot.png" }];
 const read = ["read", { path: "source.txt" }];
 
-async function setup(t, api, actions, native = false, tour = []) {
+async function setup(t, api, actions, native = false, tour = [], syntheticUsage = true) {
 	const cwd = mkdtempSync(join(tmpdir(), "dy-native-"));
 	const agent = join(cwd, "agent"),
 		sessions = join(cwd, "sessions"),
@@ -37,7 +37,7 @@ async function setup(t, api, actions, native = false, tour = []) {
 				}
 			: transport?.reply,
 		encrypted: api === responses,
-		syntheticUsage: true,
+		syntheticUsage,
 		observe(body) {
 			const history = JSON.stringify(body.input ?? body.messages ?? body.contents);
 			return {
@@ -292,7 +292,7 @@ test("Kimi: byte estimates allow ordinary work; installing the asset improves re
 	writeFileSync(path, JSON.stringify({ providers }));
 	const pi = await f.open();
 	await pi.select("k3", "kimi-coding");
-	await pi.prompt("/ctx-check", "Usage Delta");
+	await pi.prompt("/ctx-check", "Calibration");
 	assert.match(pi.notices.at(-1), /kimi_k3: asset missing/);
 	writeFileSync(join(f.cwd, "source.txt"), "int x=314;你好!\\n".repeat(400));
 	await pi.prompt("TASK_572");
@@ -300,7 +300,7 @@ test("Kimi: byte estimates allow ordinary work; installing the asset improves re
 	assert(!pi.notices.some(line => line.includes("[ENCODER/input]")));
 	if (process.env.DY_TEST_TOKENIZERS) {
 		installFixture(f, "kimi_k3");
-		await pi.prompt("/ctx-check", "Usage Delta");
+		await pi.prompt("/ctx-check", "Calibration");
 		assert.match(pi.notices.at(-1), /kimi_k3 \(provider alias\)/);
 		await pi.prompt("Read the same file again.");
 		assert.equal(f.rows.length, 4, JSON.stringify(pi.notices));
@@ -344,7 +344,7 @@ if (process.env.DY_TEST_TOKENIZERS) {
 		installFixture(f, family);
 		const pi = await f.open();
 		await pi.select(model, provider);
-		await pi.prompt("/ctx-check", "Usage Delta");
+		await pi.prompt("/ctx-check", "Calibration");
 		assert(pi.notices.at(-1).includes(" · " + family + " ("));
 		await pi.prompt("TASK_572");
 		assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
@@ -353,7 +353,55 @@ if (process.env.DY_TEST_TOKENIZERS) {
 	});
 }
 
+test("Responses: corroborate 1.9×, return to 1× and exclude a spike in the same Session", async t => {
+	// read({path:"source.txt"}): 6 tokens of arguments + 15 framing + 8 reasoning.
+	// The first provider response independently rounds each counter at 1.9×.
+	const samples = [
+		{ total: 41800, hit: 19000, output: 55, reasoning: 15 },
+		{ total: 22100, hit: 10000 },
+		{ total: 288004, hit: 10000 },
+	];
+	const f = await setup(t, responses, [read, undefined, undefined], false, [], n => samples[n - 1]);
+	f.profile({ trustUsage: true });
+	const pi = await f.open();
+	await pi.prompt("TASK_572" + " test".repeat(20000));
+	await pi.prompt("more");
+	await pi.prompt("/ctx-info --full", "adaptive occupancy");
+	assert.match(pi.notices.at(-1), /reported 288004 · excluded/);
+	assert.match(pi.notices.at(-1), /raw provider usage: largest reported input 288004/);
+	await pi.close();
+	const receipts = f.journal().filter(r => r.type === "admission" && r.outcome === "sent");
+	assert.deepEqual(receipts.map(r => r.reportedInput), samples.map(s => s.total));
+	const [scaled, normal, spike] = receipts.map(r => r.meter.calibration);
+	assert.deepEqual([scaled.state, scaled.input, scaled.output.reasoning], ["calibrated", 22000, 8]);
+	assert.deepEqual([normal.state, normal.input, normal.gain], ["aligned", 22100, 1]);
+	assert.equal(spike.state, "watch");
+	assert.equal(spike.input, normal.input + spike.local - normal.local);
+	assert.equal(f.rows.length, 3);
+	assert.ok(f.rows[1].result && f.rows[1].signed);
+	assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 1);
+});
+
 for (const api of [responses, chat]) {
+	test(api + ": calibration follows saved replies across restarts with legacy trust disabled", async t => {
+		const f = await setup(t, api, [undefined, undefined, undefined]);
+		f.profile({trustUsage:false});
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		await pi.prompt("again");
+		await pi.prompt("/ctx-info --full", "adaptive occupancy");
+		const reading = pi.notices.at(-1).match(/adaptive occupancy: [^\n]+/)?.[0];
+		assert.match(reading, /aligned/);
+		await pi.close();
+		const again = await f.open();
+		await again.prompt("/ctx-info --full", "adaptive occupancy");
+		assert.ok(again.notices.at(-1).includes(reading), again.notices.at(-1));
+		await again.prompt("continue");
+		await again.close();
+		const receipts = f.journal().filter(r => r.type==="admission" && r.outcome==="sent");
+		assert.deepEqual(receipts.map(r => r.meter?.calibration.good), [1,2,3]);
+		assert.equal(f.rows.length,3);
+	});
 	test(api + ": ordinary Pi, no tokenProfiles, archaeology then read source and screenshot", async (t) => {
 		const f = await setup(t, api, [["ctx_dig", {}], read, image], true);
 		const timestamp = new Date().toISOString();
@@ -373,7 +421,7 @@ for (const api of [responses, chat]) {
 				.join("\n") + "\n",
 		);
 		const pi = await f.open();
-		await pi.prompt("/ctx-check", "Usage Delta");
+		await pi.prompt("/ctx-check", "Calibration");
 		assert.match(pi.notices.at(-1), /gpt-6\.3-astra.*o200k_base \(model ID\)/);
 		assert.match(pi.notices.at(-1), /inline image reserve: 8192/);
 		assert.equal(f.rows.length, 0);
@@ -604,7 +652,7 @@ for (const kind of ["custom", "custom_message"]) {
 		writeFileSync(join(f.sessions, "active.jsonl"), JSON.stringify(footer) + "\n", { flag: "a" });
 		f.profile({ trustReasoningOutput: true });
 		const again = await f.open();
-		await again.prompt("/ctx-check", "Usage Delta");
+		await again.prompt("/ctx-check", "Calibration");
 		if (kind === "custom") {
 			assert.match(again.notices.at(-1), /PENDING\/continuation/);
 			await again.prompt("/ctx-continue");
@@ -720,7 +768,7 @@ test("pi-retry cannot spend or invalidate an existing local pause", async (t) =>
 	assert.match(pi.notices.join("\n"), /still paused.*ctx-continue/);
 	await pi.close();
 	const again = await f.open();
-	await again.prompt("/ctx-check", "Usage Delta");
+	await again.prompt("/ctx-check", "Calibration");
 	assert.match(again.notices.at(-1), /PENDING\/continuation/);
 	await again.prompt("/ctx-continue");
 	await again.prompt("/ctx-continue", "NO_PENDING");

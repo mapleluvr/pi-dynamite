@@ -1,5 +1,5 @@
 /**
- * Internal accounting for windows and triggers (docs/ctx-runtime-model.md §6).
+ * Raw provider accounting for diagnostics (docs/ctx-runtime-model.md §6).
  * A billed group can include changed projections and protocol overhead. Its
  * per-entry shares use local weights. Model-facing hints are computed separately.
  */
@@ -43,7 +43,7 @@ export type TokenAccounting = {
 	newWorkTokens: number;
 	/** Largest prompt in the current phase (occupancy high-water mark). */
 	phasePeakTokens: number;
-	/** Prompt of the newest measured step — what is really in context now. */
+	/** Last reported prompt before occupancy calibration. */
 	lastPromptTokens?: number;
 };
 

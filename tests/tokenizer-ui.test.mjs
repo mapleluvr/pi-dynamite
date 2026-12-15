@@ -257,7 +257,7 @@ test("Detailed preflight separates actions and accounting", (t) => {
 	const { config, route, dir } = fixture(t);
 	const text = routeDetails(route, routePolicy(config, route, dir));
 	assert.match(text, /ctx-tokenizer/);
-	assert.match(text, /Usage Delta/);
+	assert.match(text, /Calibration.*Adaptive/);
 	assert.ok(
 		text.split("\n").every((line) => line.length <= 65),
 		text,

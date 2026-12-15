@@ -102,7 +102,7 @@ test("Kimi chunks continuous runs and 400k blocks by code point, preserving all 
 	assert.deepEqual([...kimiPieces("a".repeat(25_000) + " 你好")], ["a".repeat(25_000) + " 你好"]);
 });
 
-test("ordinary text counts agree with the Python tiktoken reference; usage stays opt-in", () => {
+test("ordinary text counts agree with the Python tiktoken reference", () => {
 	for (const [model, want] of [["gpt-4o", [3, 9, 7]], ["gpt-4", [3, 14, 7]], ["gpt-oss-120b", [3, 9, 7]], ["text-davinci-003", [4, 19, 7]]]) {
 		const selected = feedbackFor({}, { ...route, model });
 		assert.equal(selected.trustUsage, undefined);
@@ -112,12 +112,11 @@ test("ordinary text counts agree with the Python tiktoken reference; usage stays
 test("overrides bind to the exact route; an absent or corrupt offline asset never supplies a count", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "dy-family-"));
 	t.after(() => rmSync(dir, {recursive:true, force:true}));
-	const match = { ...route, encoding: "cl100k_base", trustUsage: true };
+	const match = { ...route, encoding: "cl100k_base" };
 	const result = feedbackFor({ tokenProfiles: [match] }, route, dir);
 	assert.equal(result.countText("你好世界！"), 6);
-	assert.equal(result.trustUsage(route), true);
+	assert.equal(result.trustUsage, undefined);
 	const other = { ...route, provider: "other" };
-	assert.equal(result.trustUsage(other), false);
 	assert.equal(feedbackFor({tokenProfiles:[match]}, other, dir).countText("你好世界！"), 3);
 	assert.equal(feedbackFor({tokenProfiles:[match,match]}, route, dir).countText, undefined);
 	assert.equal(feedbackFor({tokenProfiles:[{...route,encoding:"estimate"}]}, route, dir).countText, undefined);

@@ -20,6 +20,8 @@ type MessagePart = {
 	id?: string;
 	name?: string;
 	arguments?: ToolCallArgumentsLike;
+	data?: string;
+	thinking?: string;
 	thoughtSignature?: string;
 	thinkingSignature?: string;
 	textSignature?: string;
@@ -535,6 +537,7 @@ export function reduceToolCallArguments(
 export function blankVisibleText(
 	message: MessageLike,
 	marker: string,
+	legacyCallMarker = false,
 ): MessageLike {
 	switch (message.role) {
 		case "bashExecution":
@@ -564,10 +567,10 @@ export function blankVisibleText(
 					delete reduced.thoughtSignature;
 					return reduced;
 				});
-			return {
-				...message,
-				content: [{ type: "text", text: marker }, ...toolCalls],
-			};
+			// A native call is already a valid Assistant turn. A text placeholder
+			// alongside it teaches the model to say the placeholder itself.
+			if (toolCalls.length && !legacyCallMarker) return { ...message, content: toolCalls };
+			return { ...message, content: [{ type: "text", text: marker }, ...toolCalls] };
 		}
 		default:
 			return { ...message, content: [{ type: "text", text: marker }] };

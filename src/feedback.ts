@@ -9,7 +9,7 @@ import type { FeedbackOptions } from "./vendor/step-feedback.js";
 
 export type FeedbackModel = Pick<TokenProfile, "provider" | "model" | "api">;
 type Counter = (text: string) => number;
-type Selection = FeedbackOptions & {
+type Selection = Pick<FeedbackOptions, "countText"> & {
 	status: string;
 	family?: TokenizerFamily;
 	issue?: "checksum mismatch" | "asset missing" | "encoder unavailable";
@@ -96,18 +96,17 @@ export function feedbackFor(config: DynamiteConfig, active?: FeedbackModel, agen
 	const profiles = config.tokenProfiles?.filter(matches);
 	if (profiles && profiles.length > 1) return { status: "ambiguous profiles" };
 	const profile = profiles?.[0];
-	const trustUsage = profile?.trustUsage === true ? matches : undefined;
 	const alias = providerAlias(active.provider, active.model);
 	const family = profile?.encoding ?? alias ?? familyForId(active.model);
 	if (!family || family === "estimate")
-		return { trustUsage, status: family ? "estimate (explicit)" : "estimate (unmapped ID)" };
+		return { status: family ? "estimate (explicit)" : "estimate (unmapped ID)" };
 	try {
 		const countText = counter(family, agentDir);
 		const source = profile?.encoding ? "explicit" : alias ? "provider alias" : "model ID";
-		return { countText, trustUsage, family, status: family + " (" + source + ")" };
+		return { countText, family, status: family + " (" + source + ")" };
 	} catch (error) {
 		const why = error instanceof Error && error.message === "checksum" ? "checksum mismatch" :
 			(error as NodeJS.ErrnoException)?.code === "ENOENT" ? "asset missing" : "encoder unavailable";
-		return { trustUsage, family, issue: why, status: "estimate (" + family + ": " + why + ")" };
+		return { family, issue: why, status: "estimate (" + family + ": " + why + ")" };
 	}
 }

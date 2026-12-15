@@ -107,6 +107,78 @@ test("complete reordered same-name groups carry original positions; no invented 
 		assert.doesNotMatch(JSON.stringify(p), /\[call #/);
 	}
 });
+test("an applied call mark leaves only the native calls, even for marker-shaped commentary", () => {
+	for (const parts of [
+		[],
+		[text("Progress", "commentary")],
+		[text("[#44 omitted]", "commentary"), text("more commentary")],
+	]) {
+		const a = {
+			...assistant(...parts, { type: "thinking", thinking: "hidden" },
+				{ ...call("a"), thoughtSignature: "stale" }, call("b")),
+			stopReason: "toolUse",
+		};
+		const source = [a, result("b"), result("a")];
+		const before = structuredClone(source);
+		const marks = new Set(["e0", "e1"]);
+		const out = show(source, marks);
+		assert.deepEqual(out[0].content, [call("a"), call("b")]);
+		assert.equal(out[1].content[0].text, "[#45 omitted] [call #44/2]");
+		assert.equal(out[2].content[0].text, "[#46] [call #44/1] done");
+		assert.deepEqual(show(out, marks), out);
+		assert.deepEqual(show(source)[0], a);
+		assert.deepEqual(source, before);
+	}
+});
+
+test("a missing result creates neither a synthetic speech nor a guessed reference", () => {
+	const a = { ...assistant(call("a"), call("b")), stopReason: "toolUse" };
+	assert.deepEqual(show([a, result("a")], new Set(["e0"]))[0], a);
+	assert.equal(show([a, result("a")], new Set(["e0"]))[1].content[0].text, "[#45] done");
+	const [plain] = show([assistant(text("old final"))], new Set(["e0"]));
+	assert.deepEqual(plain.content, [text("[#44 omitted]")]);
+});
+
+test("upgrade freezes already admitted call markers only; the next model rebuilds them", (t) => {
+	const f = fixture();
+	t.after(() => f.rt.shutdown());
+	for (const id of ["a", "b"]) {
+		f.add("assistant", "", { content: [call(id)], stopReason: "toolUse" });
+		f.add("toolResult", "done", { toolCallId: id, toolName: "read", isError: false });
+	}
+	f.add("user", "more");
+	f.add("assistant", "done");
+	const route = routeKey(f.host.feedbackModel);
+	const j = new SessionJournal({ agentDir: f.agentDir, ...f.host.session() }, "1");
+	j.append([
+		{ type: "reduce", id: "old", atHostEntryId: "e6", timestamp: "t", op: "apply",
+			targets: [{ kind: "message", entryId: "e1" }] },
+		{ type: "admission", id: "admit", atHostEntryId: "e6", timestamp: "t",
+			request: "old", legacyTagsThrough: null, route, outcome: "sent" },
+	]);
+	j.close();
+	// Even a manual flush before the first upgraded request uses the new shape.
+	f.rt.reduce([{ kind: "message", ordinal: 3 }], "model", f.host);
+	assert(f.rt.flush(f.host).ok);
+	const old = f.project();
+	assert.deepEqual(old[0].content, [text("[#1 omitted]"), call("a")]);
+	assert.deepEqual(old[2].content, [call("b")]);
+	assert.equal(old[1].content[0].text, "[#2] [call #1] done");
+	f.rt.requestPrepared(f.host, undefined, { route });
+	f.rt.requestFinished(true);
+	f.reset();
+	f.add("user", "continue");
+	assert.deepEqual(f.project().slice(0, 6), old);
+	f.host.feedbackModel.model = "next";
+	const rebuilt = f.project();
+	assert.deepEqual(rebuilt[0].content, [call("a")]);
+	assert.deepEqual(rebuilt[2].content, [call("b")]);
+	f.rt.requestPrepared(f.host, undefined, { route: routeKey(f.host.feedbackModel) });
+	f.rt.requestFinished(true);
+	f.reset();
+	assert.deepEqual(f.project(), rebuilt);
+});
+
 test("bindings survive hint settings, images, errors and reopen; args already supplies the call address", (t) => {
 	const f = fixture();
 	t.after(() => f.rt.shutdown());

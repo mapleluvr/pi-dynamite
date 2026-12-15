@@ -14,9 +14,9 @@ pi-dynamite is a Pi Coding Agent extension. Its runtime contract is defined in [
 - Stable `#N` message ordinals, queued reduction, completed-block replacement, and hidden host-summary boundaries.
 - Request-only sizing and a combined backlog / pressure review on ordinary tool receipts, including a pre-application opportunity to assess the user’s target.
 - Accumulate under target. Apply on pressure, compatible prefix rewrites (including a confirmed model switch) or `/ctx-flush`; fall back to volume and bounded waiting when occupancy is unavailable.
-- [Local tokenizer families](ctx-runtime-model.md#tokenizer-families-and-model-switches) by reviewed model ID or explicit route, independent of billing trust and model-switch cache policy. Pi extensions can still edit the checked payload later. Use one manager; prefer Pakka for stronger host controls.
+- [Local tokenizer families](ctx-runtime-model.md#tokenizer-families-and-model-switches) by reviewed model ID or explicit route, independent of usage calibration and model-switch cache policy. Pi extensions can still edit the checked payload later. Use one manager; prefer Pakka for stronger host controls.
 - Optional asynchronous, step-aligned P1 summarization through Pi's exported `compact()` pipeline.
-- Billed usage accounting with a heuristic estimate for entries that do not have provider usage.
+- [Adaptive context occupancy](ctx-runtime-model.md#6-usage-accounting) from projected material and validated usage. Separate local entry sizes for protection and queue estimates; raw counters remain available for diagnostics.
 - Local route checks and explicit task recovery via `/ctx-check`, `/ctx-continue` and `/ctx-cancel`. A continuation starts a Pi turn using existing evidence; withdrawal appends a visible message without model generation.
 - `/ctx-info`, `/ctx-reduce`, `/ctx-flush`, `/ctx-takeover cut`, `/dynamite`, and the model-side `ctx_reduce`, `ctx_search`, `ctx_expand` and `ctx_compress` tools.
 - [Local Pi workers](ctx-runtime-model.md#local-pi-workers): optional pi-subagents integration, shared profile preferences, independent child state and permission-aware active management.
