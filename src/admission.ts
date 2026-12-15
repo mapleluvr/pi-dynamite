@@ -1,6 +1,6 @@
-/** Last HTTP payload guard. A declared window is a conservative stop, never
- * evidence for silently discarding history. Only a route-bound local hard cap
- * (or a user-authorized takeover) permits a cut in this adapter. */
+/** Final projection checks. Only an explicit route cap or a one-shot
+ * authorization can remove history. Provider limits are observed separately. */
+import type { MessageLike } from "./entries.ts";
 import type { DynamiteConfig } from "./config.ts";
 import { feedbackFor, type FeedbackModel } from "./feedback.ts";
 import type { ProjectionOutcome } from "./projection.ts";
@@ -68,8 +68,8 @@ export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: str
 			)
 		: (matches?.length ?? 0) > 1
 			? new AdmissionError("PROFILE", "Ambiguous route: select a single token profile in dynamite/config.json")
-			: !positive(route.contextWindow) || !positive(route.maxTokens)
-				? new AdmissionError("WINDOW", "Unknown capacity; verify model window and output allowance")
+			: !positive(route.contextWindow)
+				? new AdmissionError("WINDOW", "Unknown planning window; check the model configuration")
 				: undefined;
 	const { status, countText, family, issue } = feedbackFor(config, route, agentDir);
 	return {
@@ -93,26 +93,33 @@ export function describeRoute(config: DynamiteConfig, route: Route, agentDir: st
 	const conditions: string[] = [];
 	if (route.api !== chat && !p.output) conditions.push("signed reasoning needs trustReasoningOutput");
 	if (!p.images) conditions.push("inline images need imageReserveTokens");
-	if (!p.countText) conditions.push("conservative text byte ceiling");
-	// Pi can clamp a full-window output maximum after it has the actual context.
-	if (!p.profile?.hardInputTokens && route.maxTokens >= route.contextWindow)
-		conditions.push("final output limit must leave input space");
+	if (!p.countText) conditions.push("text byte estimate");
+	const ceiling = p.profile?.hardInputTokens ?? "provider reported";
 	const state = conditions.length ? "CONDITIONAL" : "READY";
 	return [
 		`[${state}] ${label} · ${p.status}`,
 		`signed output: ${route.api === chat ? "n/a" : p.output ? "bound to signature" : "off"} · inline image reserve: ${p.images ?? "unset"}`,
 		`Usage Delta / input evidence: ${p.billing ? "trusted" : "off"} · automatic cut: ${p.countText && p.profile?.hardInputTokens ? "explicit ceiling" : "off"}`,
+		"input limit: " + ceiling,
 		...conditions,
 	].join(" · ");
 }
 
-// Never tokenize ciphertext or base64 as prose. An original output is a
-// conservative allowance for its signed reasoning; it may include visible
-// text and arguments already counted on the wire. Track that uncertainty.
-function allowances(projected: ProjectionOutcome, route: Route, trust?: boolean, images?: number) {
+// Responses splits one reply into separate wire items. Each signature
+// authenticates its own item; the usage belongs to the issuing reply.
+type Reply = {
+	output: number;
+	reasoning?: number;
+	content: MessageLike["content"];
+	original: MessageLike["content"];
+};
+type Binding = { reply: Reply; index: number };
+
+function allowances(snapshot: Snapshot, projected: ProjectionOutcome, route: Route, trust?: boolean, images?: number) {
 	const reasoning = new Map<string, number>();
+	const bindings = new Map<string, Binding | null>();
 	if (trust)
-		for (const msg of projected.messages) {
+		for (const [position, msg] of projected.messages.entries()) {
 			if (
 				msg.role !== "assistant" ||
 				msg.provider !== route.provider ||
@@ -123,7 +130,17 @@ function allowances(projected: ProjectionOutcome, route: Route, trust?: boolean,
 				!positive(msg.usage.output)
 			)
 				continue;
-			for (const part of msg.content) {
+			const { output, reasoning: detail } = msg.usage;
+			const owners = projected.owners[position];
+			const original = owners?.length === 1 ? snapshot.byId.get(owners[0])?.message : undefined;
+			const reply = {
+				original: original?.role === "assistant" ? original.content : undefined,
+				output,
+				// Pi 1.10 also writes zero when the provider omitted the breakdown.
+				reasoning: positive(detail) && detail <= output ? detail : undefined,
+				content: msg.content,
+			};
+			for (const [index, part] of msg.content.entries()) {
 				if (route.api === google || route.api === anthropic) {
 					const sig = part.thinkingSignature ?? part.thoughtSignature ?? part.textSignature;
 					if (!sig) continue;
@@ -145,11 +162,43 @@ function allowances(projected: ProjectionOutcome, route: Route, trust?: boolean,
 				} catch {
 					continue;
 				} // An opaque signature cannot authorize an encrypted wire item.
-				if (native?.type === "reasoning" && native.encrypted_content)
-					reasoning.set(digest(native), msg.usage.output);
+				if (native?.type === "reasoning" && native.encrypted_content) {
+					const key = digest(native);
+					bindings.set(key, bindings.has(key) ? null : { reply, index });
+				}
 			}
 		}
-	return { reasoning, images };
+	return { reasoning, bindings, images };
+}
+
+// No breakdown: credit only matching visible bodies actually present in this
+// reply. Leave protocol framing and any projection additions in the wire count.
+function remainder(binding: Binding, at: number, list: Item[], tokens: (text: string) => number) {
+	const { reply, index } = binding;
+	if (reply.reasoning !== undefined) return reply.reasoning;
+	const { content, original } = reply;
+	if (!Array.isArray(content) || !Array.isArray(original)) return reply.output;
+	let visible = 0;
+	for (const [i, p] of content.entries()) {
+		const w = list[at - index + i];
+		const source = original[i];
+		if (!w || !source || source.type !== p.type) continue;
+		if (p.type === "text" && p.text && source.text && w.type === "message" && w.role === "assistant" &&
+			Array.isArray(w.content) && w.content.length === 1 && w.content[0]?.text === p.text) {
+			visible += Math.min(tokens(p.text), tokens(source.text));
+		}
+		if (p.type !== "toolCall" || source.id !== p.id || p.name !== w.name || p.id?.split("|")[0] !== w.call_id) continue;
+		if (w.type === "function_call" && typeof w.arguments === "string" &&
+			w.arguments === JSON.stringify(p.arguments) && source.arguments)
+			visible += Math.min(tokens(w.arguments), tokens(JSON.stringify(source.arguments)));
+		if (w.type === "custom_tool_call" && typeof w.input === "string") {
+			const input = w.input;
+			const key = Object.keys(p.arguments ?? {}).find(k => p.arguments?.[k] === input);
+			const raw = key && source.arguments?.[key];
+			if (typeof raw === "string") visible += Math.min(tokens(input), tokens(raw));
+		}
+	}
+	return Math.max(0, reply.output - visible);
 }
 
 function frames(payload: unknown, api: string, count: Counter, budget?: ReturnType<typeof allowances>) {
@@ -278,6 +327,8 @@ function frames(payload: unknown, api: string, count: Counter, budget?: ReturnTy
 		}
 		return out;
 	}
+	const seen = new Set<string>();
+	const charged = new Set<Reply>();
 	if (payload.system !== undefined) fixed += weigh({ system: blocks(payload.system) }) + uncertain;
 	const parts = list.map((wire, index): Part => {
 		if (wire.type === "item_reference")
@@ -287,7 +338,15 @@ function frames(payload: unknown, api: string, count: Counter, budget?: ReturnTy
 		// Some Responses routes emit an empty encrypted field alongside
 		// ordinary summary text. Only an actual opaque item needs an allowance.
 		if (wire.encrypted_content != null && wire.encrypted_content !== "") {
-			opaque(digest(wire));
+			const key = digest(wire);
+			const binding = budget?.bindings.get(key);
+			if (!binding || seen.has(key))
+				throw new AdmissionError("REASONING", "Unmatched or repeated reasoning signature, or missing trusted output. Check /dynamite route.");
+			seen.add(key);
+			if (!charged.has(binding.reply)) {
+				charged.add(binding.reply);
+				uncertain += remainder(binding, index, list, tokens);
+			}
 			return { wire, index, weight: uncertain - before };
 		}
 		const key = api === google ? "parts" : wire.content !== undefined ? "content" : "output";
@@ -330,9 +389,10 @@ export function admitRequest(input: {
 	projected: ProjectionOutcome;
 	snapshot: Snapshot;
 	authorized: boolean;
+	cutTarget?: number;
 	ready?: boolean;
 	timestamp: string;
-}): { payload: unknown; tokens: number; cut?: CutRecord } {
+}): { payload: unknown; tokens: number; outputLimit?: number; cut?: CutRecord } {
 	const { snapshot, projected, config, route, authorized } = input;
 	const {
 		block,
@@ -343,7 +403,7 @@ export function admitRequest(input: {
 	} = routePolicy(config, route, snapshot.identity.agentDir);
 	if (block) throw block;
 	const count: Counter = encoder ?? ((text) => Buffer.byteLength(text));
-	const budget = allowances(projected, route, output, images);
+	const budget = allowances(snapshot, projected, route, output, images);
 	const { payload, field, parts, total, uncertain, weigh } = frames(input.payload, route.api, count, budget);
 	const explicit =
 		route.api === google && object(payload.config)
@@ -351,24 +411,19 @@ export function admitRequest(input: {
 			: (payload.max_completion_tokens ?? payload.max_output_tokens ?? payload.max_tokens);
 	if ((explicit !== undefined && !positive(explicit)) || payload.model !== route.model)
 		throw Error("Selected route or output budget changed; recheck model");
-	// Sign-in routes omit max_output_tokens. An explicit input ceiling already
-	// includes the operator's output reserve; model.maxTokens is a maximum.
-	const reserve = explicit ?? (profile?.hardInputTokens ? 0 : route.maxTokens);
-	const limit = Math.min(profile?.hardInputTokens ?? Infinity, route.contextWindow - reserve);
+	// Pi and the provider negotiate output. Only an operator policy can
+	// turn a local measurement into an input ceiling.
+	const limit = profile?.hardInputTokens ?? Infinity;
 	const target = Math.min(
 		limit,
+		authorized ? input.cutTarget ?? Infinity : Infinity,
 		config.threshold.mode === "tokens"
 			? config.threshold.tokens
 			: Math.floor((route.contextWindow * config.threshold.percentage) / 100),
 	);
-	if (limit <= 0)
-		throw new AdmissionError(
-			"WINDOW",
-			"No input capacity after output reservation. Check the output limit or switch via /model.",
-		);
-	const unmanaged =
-		!snapshot.state.managed && snapshot.visible.some((e) => e.messages.some((m) => m.role === "assistant"));
-	const takeover = unmanaged && total > target;
+	const unmanaged = !snapshot.state.managed && snapshot.visible.some(e =>
+		e.messages.some(m => m.role === "assistant" && m.stopReason !== "error" && m.stopReason !== "aborted"));
+	const takeover = (unmanaged || authorized) && total > target;
 	if (!encoder && (takeover || total > limit) && !input.ready)
 		throw new AdmissionError(
 			"ENCODER",
@@ -378,10 +433,10 @@ export function admitRequest(input: {
 	if (takeover && !authorized)
 		throw new AdmissionError(
 			"TAKEOVER",
-			`Existing history ~${total}, target ${target}, input ceiling ${limit}. For history from another manager, use /new then /ctx-dig [topic]. Otherwise inspect the branch; use /ctx-takeover cut or raise the target before /ctx-continue.`,
+			`Existing history ~${total}, target ${target}. For history from another manager, use /new then /ctx-dig [topic]. Otherwise inspect the branch; use /ctx-takeover cut or raise the target before /ctx-continue.`,
 		);
 	mapped(() => checkPairs(parts, route, projected));
-	if (!takeover && total <= limit) return { payload, tokens: total };
+	if (!takeover && total <= limit) return { payload, tokens: total, outputLimit: explicit };
 	// At this point native conversion has finished. Applying a different plan
 	// needs a fresh conversion, including the host's call IDs and signatures.
 	// Never cut additional history or mark the ready plan as applied instead.
@@ -393,7 +448,7 @@ export function admitRequest(input: {
 	if (!authorized && (!profile?.hardInputTokens || total - uncertain <= profile.hardInputTokens))
 		throw new AdmissionError(
 			"CAPACITY",
-			`Input ~${total} exceeds safe estimate ${limit}. Verify the tokenizer and window or authorize /ctx-takeover cut.`,
+			`Input ~${total} exceeds configured hardInputTokens ${limit}. Check /dynamite route or authorize /ctx-takeover cut.`,
 		);
 	const { units, old, fallback, levels } = mapped(() => groups(parts, projected, snapshot, route, MARKER));
 	const marker =
@@ -501,5 +556,5 @@ export function admitRequest(input: {
 		ids: sources.map((e) => e.entryId),
 		fingerprint: digest(sources.map((e) => [e.entryId, e.messages])),
 	};
-	return { payload: outgoing, tokens: final.total, cut };
+	return { payload: outgoing, tokens: final.total, outputLimit: explicit, cut };
 }

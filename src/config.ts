@@ -26,7 +26,7 @@ export type TokenProfile = {
 	trustUsage?: boolean;
 	/** Bind signed Responses reasoning to its own assistant output only. */
 	trustReasoningOutput?: boolean;
-	/** Explicit host input cap after output reservation, measured in the configured wire metric. */
+	/** Operator-defined input cap measured in the configured wire metric, independent of max output. */
 	hardInputTokens?: number;
 	/** Conservative local allowance per inline image. Never evidence for an automatic cut. */
 	imageReserveTokens?: number;

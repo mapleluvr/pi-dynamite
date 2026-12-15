@@ -33,7 +33,7 @@ import {
 	type PanelRow,
 	statusCategory,
 } from "./src/panel.ts";
-import { createPiHostView } from "./src/pi-adapter.ts";
+import { createPiHostView, isRetryMessage } from "./src/pi-adapter.ts";
 import { registerArchaeology } from "./src/archaeology-pi.ts";
 import { journalPath } from "./src/journal.ts";
 import { activeRoute, registerContinuations } from "./src/continuation.ts";
@@ -69,6 +69,7 @@ export function viewFrom(ctx: ExtensionContext): HostView {
 	if (ctx.model) {
 		const { provider, id: model, api } = ctx.model;
 		view.feedbackModel = { provider, model, api };
+		view.endpoint = ctx.model.baseUrl;
 	}
 	return view;
 }
@@ -542,7 +543,7 @@ export function registerDynamite(
 		runtime.shutdown();
 	});
 
-	let failure: string | undefined;
+	let failure: Error | undefined;
 	let managed = false;
 	// Only the ordinary Pi entry can be reloaded in a child with the same profile.
 	const workers = workerEntry ? registerWorkers(pi, workerEntry, ctx => runtime.config(viewFrom(ctx)),
@@ -552,20 +553,16 @@ export function registerDynamite(
 		try {
 			verifyRequest?.(ctx);
 			if (!managed) return;
-			if (failure) throw Error(failure);
+			if (failure) throw failure;
 			const route = activeRoute(ctx);
 			if (!route) throw Error("Select a model with a known input allowance");
-			const payload = runtime.admit(viewFrom(ctx), event.payload, route);
+			const payload = recovery.admit(ctx, event.payload, route);
 			workers?.admitted(payload);
 			return payload;
 		} catch (error) {
 			recovery.blocked(ctx, error);
 			workers?.blocked();
 		}
-	});
-	pi.on("message_end", (event) => {
-		if (event.message.role === "assistant")
-			runtime.requestFinished(!["aborted", "error"].includes(event.message.stopReason));
 	});
 	pi.on("context", (event, ctx) => {
 		failure = undefined;
@@ -574,12 +571,15 @@ export function registerDynamite(
 		try {
 			verifyRequest?.(ctx);
 			managed = runtime.config(view).enabled;
-			if (managed) recovery.beforeProjection(ctx);
+			if (managed) {
+				failure = recovery.beforeProjection(ctx);
+				if (failure) return;
+			}
 			const active = pi.getActiveTools();
 			view.canReduce = active.includes("ctx_reduce");
 			view.feedbackScope = JSON.stringify([ctx.getSystemPrompt(), active]);
 			const messages = runtime.onContext(
-				event.messages,
+				managed ? event.messages.filter((message) => !isRetryMessage(message)) : event.messages,
 				view,
 				(config) => {
 					if (!config.autoCompress) return undefined;
@@ -597,8 +597,8 @@ export function registerDynamite(
 			// its structural message type only narrows the fields it inspects.
 			return { messages: messages as typeof event.messages };
 		} catch (error) {
-			failure = describe(error);
-			notify(ctx, `dynamite context projection failed: ${describe(error)}`, "error");
+			failure = Error(describe(error));
+			notify(ctx, `dynamite context projection failed: ${failure.message}`, "error");
 			return undefined;
 		}
 	});

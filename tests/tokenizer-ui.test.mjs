@@ -69,6 +69,17 @@ function fixture(t) {
 	return { init, ctx, command, events, notices, widgets, choices, downloads, config, route, dir };
 }
 
+test("distinguish a provider refusal from an unsent request and recover a legacy pause", () => {
+	const p = routePolicy({}, fixtureRoute());
+	const refusal = pauseNotice("PROVIDER_LIMIT", "input", p);
+	assert.doesNotMatch(refusal,/before sending/);
+	assert.match(refusal,/Provider.*\/model/);
+	assert.match(pauseNotice("CAPACITY","continuation",p,undefined,["codemode"]), /Saved results: codemode.*\nResume with the current model/);
+	function fixtureRoute() {
+		return {provider:"p",model:"gpt-4o",api:"openai-responses",contextWindow:272000,maxTokens:128000};
+	}
+});
+
 test("Passive hint only once per asset, leaves before work, skips non-interactive hosts", async (t) => {
 	const f = fixture(t),
 		ui = f.init();

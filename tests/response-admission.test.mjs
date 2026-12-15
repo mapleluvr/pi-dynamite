@@ -100,5 +100,6 @@ test("opaque surcharges pause for confirmation, never force a cut; reject an unb
 	config(3000);
 	assert.throws(() => send(), /ctx-takeover/);
 	config(16000, undefined);
-	assert.throws(() => send({ ...build(), max_output_tokens: 15000 }), /safe estimate/);
+	const largeOutput = { ...build(), max_output_tokens: 15000 };
+	assert.deepEqual(send(largeOutput), largeOutput);
 });

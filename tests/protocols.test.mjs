@@ -455,10 +455,9 @@ test("new APIs include system and nested tool definitions, output cap, no remote
 				}),
 			(e) => e.code === "HISTORY",
 		);
-		if (api === google)
-			assert.throws(
-				() => send({ ...b, config: { ...b.config, maxOutputTokens: 32768 } }),
-				(e) => e.code === "WINDOW",
-			);
+		if (api === google) {
+			const full = { ...b, config: { ...b.config, maxOutputTokens: 32768 } };
+			assert.deepEqual(send(full), full);
+		}
 	}
 });

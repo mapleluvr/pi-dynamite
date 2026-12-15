@@ -82,7 +82,7 @@ test("native Responses output covers only its signed item, independent of billin
 	assert.equal(run(t, proxy, { trustReasoningOutput: true }), measured);
 	assert.throws(() => run(t, route, undefined, 125, { ...rs, encrypted_content: "different" }), /signature/);
 });
-test("a full-window catalog output maximum needs room in the actual request", (t) => {
+test("a full-window catalog maximum and a missing output field impose no local ceiling", (t) => {
 	const f = fixture();
 	t.after(() => f.rt.shutdown());
 	const selected = { provider: "kimi-coding", model: "k3", api: "openai-completions",
@@ -94,11 +94,12 @@ test("a full-window catalog output maximum needs room in the actual request", (t
 		f.rt.admit(f.host, { model: "k3", messages: [{ role: "user", content: "test" }], ...options }, selected);
 		f.rt.requestFinished(true);
 	};
-	assert.match(admission.describeRoute(f.cfg, selected, f.agentDir), /CONDITIONAL.*kimi_k3.*output limit/);
+	assert.match(admission.describeRoute(f.cfg, selected, f.agentDir), /CONDITIONAL.*kimi_k3.*input limit: provider/);
 	send({ max_tokens: 1000000 });
 	send({ max_completion_tokens: 16384 });
 	for (const options of [{}, { max_tokens: 1048576 }, { max_completion_tokens: 1048577 }])
-		assert.throws(() => send(options), (e) => e.code === "WINDOW");
+		send(options);
+	assert.throws(() => send({ max_tokens: -1 }), /output budget/);
 });
 
 test("byte estimates alone cannot offer History Cut; remote state reports an actionable local stop", (t) => {
@@ -111,12 +112,12 @@ test("byte estimates alone cannot offer History Cut; remote state reports an act
 	const send = (payload) => {
 		f.project();
 		f.rt.admit(f.host, { model: unmapped.model, ...payload }, unmapped);
+		f.rt.requestFinished(true);
 	};
-	assert.throws(
-		() => send({ input: [{ role: "user", content: "a".repeat(250000) }] }),
-		(e) => e.code === "ENCODER" && e.estimate.boundary === "input limit" &&
-			e.estimate.total > e.estimate.limit && !e.message.includes("ctx-takeover"),
-	);
+	const large = { input: [{ role: "user", content: "a".repeat(250000) }] };
+	send(large);
+	f.rt.authorizeCut(f.host);
+	assert.throws(() => send(large), (e) => e.code === "ENCODER" && e.estimate.boundary === "target");
 	assert.throws(
 		() => send({ input: [], previous_response_id: "old" }),
 		(e) => e.code === "HISTORY",
@@ -125,10 +126,7 @@ test("byte estimates alone cannot offer History Cut; remote state reports an act
 		() => send({ input: [{ type: "item_reference", id: "reference" }] }),
 		(e) => e.code === "HISTORY",
 	);
-	assert.throws(
-		() => send({ input: [], max_output_tokens: 300000 }),
-		(e) => e.code === "WINDOW",
-	);
+	send({ input: [], max_output_tokens: 300000 });
 });
 test("profile config round-trips separate output consent; check reports unavailable routes and duplicate profiles", () => {
 	const p = { provider: "other", model: "id", api: route.api, trustReasoningOutput: true };

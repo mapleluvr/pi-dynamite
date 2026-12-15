@@ -155,7 +155,11 @@ export type Admission = Anchored & {
 	request: string;
 	tokens?: number;
 	route?: string;
-	outcome: "prepared" | "sent" | "unknown";
+	endpointHash?: string;
+	outputLimit?: number;
+	reportedInput?: number;
+	reportedWindow?: number;
+	outcome: "prepared" | "sent" | "rejected" | "unknown";
 };
 /** SQLite only. A stop receipt carries a fingerprint, never a copy of the prompt. */
 export type PauseRecord = Anchored & {
@@ -163,6 +167,8 @@ export type PauseRecord = Anchored & {
 	phase: "input" | "continuation" | "withdrawn";
 	route?: string;
 	code: string;
+	/** Local target for a separately authorized cut after a provider refusal. */
+	cutTarget?: number;
 	fingerprint: string;
 };
 export type StoreRecord =

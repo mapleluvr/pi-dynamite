@@ -1,6 +1,6 @@
 # pi-dynamite
 
-A Pi Coding Agent extension that projects an append-only session into a smaller request context. It combines Agent-selected edits, a stable displayed prefix and a final capacity check. Asynchronous summarization is optional. The original session transcript is not rewritten.
+A Pi Coding Agent extension that projects an append-only session into a smaller request context. It combines Agent-selected edits, a stable displayed prefix and provider feedback on request size. Asynchronous summarization is optional. The original session transcript is not rewritten.
 
 **Use one context manager.** Disable Magic Context and any competing automatic compaction or projection. Load Dynamite after other request editors. Pi gives extensions sequential hooks: another extension can still enlarge or rewrite a request after Dynamite checks it. Pi cannot guarantee the final payload or a hard safety boundary here. Prefer the Pakka host when you need stronger control of the request path.
 
@@ -59,6 +59,16 @@ Install both as normal Pi packages in the same profile. Run `/ctx-check` in the 
 Use Pi's `/model` normally. A model change lets ready edits take effect and refreshes sizing. Your existing call results stay in the Session even when the new API needs different call IDs, image layout or reasoning history. Switching API does not grant access to a different Session.
 
 If a switch reports `MAPPING`, try the original route first. For example, a target without call IDs can make two parallel reads indistinguishable when results came back in reverse order. Inspect `/ctx-check`; use `/ctx-continue` only with a confirmed pending task. For history managed by another plugin, prefer a new Session and `/ctx-dig [topic]`.
+
+**Using pi-retry?** After interrupting a response, check for completed tools or other effects. If it is safe to retry, switch models and use empty Enter or `/retry` as usual. After restarting Pi, reopen the original Session and type a short follow-up such as “continue the previous task” instead of pasting the task again. If Dynamite reports a pending request, use `/ctx-continue` after correcting the cause.
+
+## Input capacity and recovery
+
+Your working threshold determines **when to apply edits**. Pi chooses the requested maximum output. For example, a 272k window and 128k maximum output allow Dynamite to send a 150k estimated input unchanged and let the provider decide. Only set `hardInputTokens` if you want an explicit local ceiling. See `/ctx-info --full` for the last estimate, reported input, largest accepted input and most recent capacity refusal on this branch and endpoint.
+
+- **Upgrading from a `CAPACITY` pause:** reopen the original Session and run `/ctx-continue` once. You can leave the model's maximum output and working threshold in place.
+- **Provider refusal:** on a recognized OpenAI Responses or Chat Completions joint-limit error, Dynamite can retry the same input once with less output. If `PROVIDER_LIMIT` remains, switch to a larger model via `/model` or review `/ctx-takeover cut`, then use `/ctx-continue`. See [recovery conditions](docs/ctx-runtime-model.md#provider-capacity-feedback).
+- **Unknown outcome:** check the original response and any completed actions before deciding whether to retry.
 
 ## When a task stops before sending
 

@@ -13,7 +13,9 @@
 import { existsSync } from "node:fs";
 import { adopt, replacement, type Replacement } from "./replacement.ts";
 import { SessionJournal, journalPath, inspectJournal, digest } from "./journal.ts";
-import { admitRequest, type Route } from "./admission.ts";
+import { AdmissionError, admitRequest, type Route } from "./admission.ts";
+import { capacityReport, type OutputFit } from "./provider-capacity.ts";
+import { object } from "./transcript.ts";
 import type { Admission, CutRecord, PauseRecord } from "./store.ts";
 import { stableHints, type PrefixDecision } from "./vendor/step-feedback.js";
 import { PiReader } from "./reader.ts";
@@ -91,6 +93,7 @@ export type HostBase = {
 /** Host facts that only exist while a hook or command is running. */
 export type HostView = {
 	feedbackModel?: FeedbackModel;
+	endpoint?: string;
 	canReduce?: boolean;
 	feedbackScope?: string;
 	session: () => SessionIdentityInput;
@@ -265,10 +268,10 @@ export class DynamiteRuntime {
 
 	/** The transport can still abort after this hook. Do not report a sent request until a response. */
 	lastEstimate?: number;
-	private authorization?: { key: string; nextUser: boolean };
-	authorizeCut(view: HostView, nextUser = false) {
+	private authorization?: { key: string; nextUser: boolean; target?: number };
+	authorizeCut(view: HostView, nextUser = false, target?: number) {
 		const s = this.snapshot(view, this.config(view));
-		this.authorization = { key: JSON.stringify([s.identity, s.leafId]), nextUser };
+		this.authorization = { key: JSON.stringify([s.identity, s.leafId]), nextUser, target };
 	}
 
 	private cutAuthorized(snapshot: Snapshot) {
@@ -281,13 +284,14 @@ export class DynamiteRuntime {
 		);
 	}
 
-	admit(view: HostView, payload: unknown, route: Route) {
+	admit(view: HostView, payload: unknown, route: Route, fit?: OutputFit) {
 		const delivery = this.delivery;
-		if (!delivery) throw Error("No aligned projection. Start a new session or inspect the sidecar.");
+		if (!delivery) throw Error("Request history differs from the Session. Check extensions that change context before retrying.");
 		const { snapshot, projected } = delivery;
 		if (delivery.route && delivery.route !== routeKey(route))
 			throw Error("Model changed during projection. Retry on the selected route.");
 		const authorized = this.cutAuthorized(snapshot);
+		const cutTarget = authorized ? this.authorization?.target : undefined;
 		this.authorization = undefined;
 		const result = admitRequest({
 			payload,
@@ -296,12 +300,20 @@ export class DynamiteRuntime {
 			projected,
 			snapshot,
 			authorized,
+			cutTarget,
 			ready: delivery.ready,
 			timestamp: this.now(),
 		});
+		if (fit) {
+			if (!object(result.payload) || digest([route, result.payload]) !== fit.fingerprint)
+				throw new AdmissionError("RETRY_CHANGED", "Request changed since the provider refusal. Inspect it before continuing.");
+			result.payload = { ...result.payload, [fit.field]: fit.value };
+		}
 		this.lastEstimate = result.tokens;
 		this.requestPrepared(view, result.cut, {
 			tokens: result.tokens,
+			endpointHash: digest(route.baseUrl ?? ""),
+			outputLimit: fit?.value ?? result.outputLimit,
 			route: routeKey(route),
 		});
 		if (result.cut) {
@@ -315,7 +327,7 @@ export class DynamiteRuntime {
 		return result.payload;
 	}
 
-	requestPrepared(view: HostView, cut?: CutRecord, metric?: Pick<Admission, "tokens" | "route">) {
+	requestPrepared(view: HostView, cut?: CutRecord, metric?: Pick<Admission, "tokens" | "route" | "outputLimit" | "endpointHash">) {
 		if (!this.delivery) throw Error("Missing aligned request; reopen the Session and retry");
 		const { snapshot, added, remove, version, source, staged, start } = this.delivery;
 		if (
@@ -351,13 +363,17 @@ export class DynamiteRuntime {
 		if (!cut) start?.();
 	}
 
-	requestFinished(ok: boolean) {
+	requestFinished(ok: boolean, reportedInput?: number, refusal?: { window?: number }) {
 		const record = this.prepared;
 		this.prepared = undefined;
-		if (record)
-			this.journal?.append([
-				{ ...record, id: newRecordId(), timestamp: this.now(), outcome: ok ? "sent" : "unknown" },
-			]);
+		if (!record) return;
+		const receipt: Admission = {
+			...record, id: newRecordId(), timestamp: this.now(),
+			outcome: ok ? "sent" : refusal ? "rejected" : "unknown",
+			reportedInput, reportedWindow: refusal?.window,
+		};
+		this.journal?.append([receipt]);
+		return receipt;
 	}
 
 	compression(input: Replacement | { id: string }, view: HostView) {
@@ -1060,6 +1076,9 @@ export class DynamiteRuntime {
 		}
 		if (this.journal) {
 			const state = snapshot.state;
+			if (view.feedbackModel) lines.push(...capacityReport(
+				this.journal.records, ancestorIds(snapshot.byId, snapshot.leafId), routeKey(view.feedbackModel), view.endpoint,
+			));
 			lines.push(
 				`projection: ${state.managed ? "managed" : "awaiting first confirmed response"} · ${state.prefix.size} stable results · ${state.cut?.ids.length ?? 0} entries cut (ctx_search / ctx_expand)`,
 			);
