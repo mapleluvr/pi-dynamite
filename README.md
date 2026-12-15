@@ -134,3 +134,5 @@ npm run test:wire
 ```
 
 Optional integration: `npm run test:workers -- <path-to-installed-pi-subagents-package>` runs isolated local Pi processes against a scripted loopback provider. The harness targets pi-subagents 0.90.0.
+
+For an opt-in multi-day reconciliation trial with a real model, see the [print shop fixture](tests/live/README.md). Generating and checking the fixture are offline operations. Running the prompts in Pi uses your selected provider.

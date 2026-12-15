@@ -46,6 +46,8 @@ async function setup(t, api, actions, native = false, tour = []) {
 				resultSize: history.match(/\[text (\d+) tok\]/)?.[1],
 				layout: body.contents ? "contents" : body.input ? "input" : body.messages ? "messages" : undefined,
 				readResults: history.split("SOURCE_572").length - 1,
+				callAddresses: (history.match(/\[#\d+\] \[call #\d+\]/g) ?? []).length,
+				bareAddress: /"\[#\d+\] *"/.test(history),
 				copies: history.split("TASK_572").length - 1,
 				reasoning: history.includes("opaque-"),
 				image: history.includes("data:image/") || history.includes("iVBORw0KGgoAAA"),
@@ -469,6 +471,8 @@ test("one running Pi switches across five APIs, keeps call results and drops for
 		);
 		assert.equal(last.copies, 1);
 		assert.equal(last.readResults, Math.max(1, i));
+		assert.equal(last.callAddresses, i + 1, step);
+		assert.equal(last.bareAddress, false, step);
 		assert.equal(last.image, i >= 1);
 	}
 	await pi.close();

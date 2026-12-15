@@ -4,7 +4,7 @@
  * Everything the model sees is decided here (docs/ctx-runtime-model.md §3):
  * finished `[Compaction:N]` blocks replace the raw MessageBlocks they were
  * generated from, reduced compaction blocks disappear, reduced raw messages are
- * blanked in place, and every remaining raw message carries its `[#N]` ordinal.
+ * blanked in place, and retained entries expose their ordinals by message shape.
  *
  * The stored trajectory is never touched; the host rebuilds it unchanged on the
  * next materialization.
@@ -13,13 +13,14 @@
  */
 
 import {
+	assistantTail,
 	blankVisibleText,
 	markedText,
 	type MessageLike,
 	sameMessage,
 	tagVisibleText,
 } from "./entries.ts";
-import { spentCallRanges, type SpentCallRange } from "./vendor/step-feedback.js";
+import { spentCallRanges, toolGroups, type SpentCallRange } from "./vendor/step-feedback.js";
 import type { ReduceTargetRecord } from "./store.ts";
 import { intersectsProtected } from "./protected-tail.ts";
 
@@ -77,7 +78,7 @@ export type ProjectionOutcome = {
 	owners: string[][];
 	messages: MessageLike[];
 	/** Request-local offsets after substitution. Used only for single-message tool hints. */
-	toolSlots: Map<string, { index: number; ordinal: number; source: MessageLike }>;
+	toolSlots: Map<string, { index: number; ordinal: number; source: MessageLike; call?: string }>;
 	/** Blocks actually substituted into this request. */
 	appliedBlockIds: number[];
 	/** Blocks held back, with the reason. */
@@ -280,6 +281,8 @@ export function project(input: {
 	visible: VisibleEntry[];
 	/** Messages used only to align context-hook entries that are not model-visible. */
 	alignmentEntries?: VisibleEntry[];
+	/** Retain the pre-upgrade display through the last old on-path admission. */
+	legacyTags?: ReadonlySet<string>;
 	/** Group replacement permitted only for this exact, completely aligned request. */
 	edited?: SpentCallRange[];
 	state: ProjectionState;
@@ -347,6 +350,18 @@ export function project(input: {
 
 	// An extra tail can contain another result. Recheck proofs against the
 	// actual hook messages, including changes introduced by other plugins.
+	const links = new Map<string, string>();
+	if (totalExpected === messages.length) {
+		for (const { start, calls, order } of toolGroups(visible)) {
+			const initiator = visible[start];
+			if (blockByEntry.has(initiator.entryId) || cut.has(initiator.entryId)) continue;
+			for (const [offset, position] of order.entries()) {
+				const result = visible[start + 1 + offset];
+				if (input.legacyTags?.has(result.entryId)) continue;
+				links.set(result.entryId, "#" + initiator.ordinal + (calls.length > 1 ? "/" + (position + 1) : ""));
+			}
+		}
+	}
 	const spent = new Map<string, SpentCallRange>();
 	if (input.edited?.length && totalExpected === messages.length) {
 		const entries = new Map(alignmentEntries.map((e) => [e.entryId, e]));
@@ -438,9 +453,11 @@ export function project(input: {
 			continue;
 		}
 
+		const call = links.get(entryId);
+		const link = call ? ` [call ${call}]` : "";
 		if (state.reducedEntries.has(entryId)) {
 			omittedEntries.push(entryId);
-			const omittedMarker = `[#${ordinal} omitted]`;
+			const omittedMarker = `[#${ordinal} omitted]${link}`;
 			if (markedText(message) === omittedMarker) {
 				out.push(message);
 				continue;
@@ -449,9 +466,15 @@ export function project(input: {
 			continue;
 		}
 
+		if (message.role === "assistant" && !input.legacyTags?.has(entryId)) {
+			const displayed = assistantTail(message, ordinal);
+			if (displayed !== message) tagged++;
+			out.push(displayed);
+			continue;
+		}
 		if (message.role === "toolResult")
-			toolSlots.set(entryId, { index: out.length, ordinal, source: message });
-		const marker = `[#${ordinal}] `;
+			toolSlots.set(entryId, { index: out.length, ordinal, source: message, ...(call ? { call } : {}) });
+		const marker = `[#${ordinal}]${link} `;
 		if (markedText(message).startsWith(marker)) {
 			out.push(message);
 			tagged += 1;

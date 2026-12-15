@@ -147,7 +147,7 @@ test("Pi context projection excludes system messages restored by the host", () =
 
 	assert.deepEqual(
 		projected.map((message) => message.content?.[0]?.text),
-		["[#1] canonical edited text", "[#3] latest answer"],
+		["[#1] canonical edited text", "latest answer\n\n[#3]"],
 	);
 	assert.deepEqual(notifications, []);
 });
@@ -207,7 +207,7 @@ test("Pi context leaves bash executions excluded from provider context untagged"
 		},
 		{
 			...assistantEntry.message,
-			content: [{ type: "text", text: "[#2] visible answer" }],
+			content: [{ type: "text", text: "visible answer\n\n[#2]" }],
 		},
 	]);
 

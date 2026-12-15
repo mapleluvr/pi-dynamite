@@ -107,7 +107,14 @@ The terminal and RPC receive notifications. Print and JSON mode receive the diag
 
 ## 2. Request projection
 
-A visible raw message is tagged with its stable `[#N]` ordinal. A completed and committed `Compaction:N` block can replace the raw entries that produced it. Queued reductions are applied only when a trigger commits them:
+Each raw entry has a stable ordinal, allocated from the whole Session tree. Dynamite displays the address where it is useful to the next request. It leaves streaming output, the saved transcript and the originals returned by `ctx_expand` intact.
+
+- User messages and tool results keep the `[#N]` prefix. A result can identify its calling Assistant: `[#47] [call #46]` or `[#48] [call #46/2]`. The position is the one-based call index in the Assistant, even if results return out of order. A matching `[args #46/2 …]` already carries that address. Numeric hints can be disabled independently. The link requires a complete, unambiguous group matched by original ID and name.
+- A tool-calling Assistant keeps its native parts. Dynamite never inserts a text part just for its address. In Responses and Codex Responses, only a known `final_answer` can receive a tail. Commentary, unknown phases, reasoning, calls and signatures are preserved. Mixed commentary and final text still share one entry.
+- Ordinary Assistant prose can end with an optional self-tag: a blank line followed by `[#N]` alone in the final paragraph. Projection adds it when absent, keeps it when correct and corrects just that slot when the number is wrong. Inline references and Markdown links keep their original meaning. The model need not predict numbers. Recognizable payloads such as JSON, fenced code and patches skip decoration; format detection is conservative and cannot identify every machine-readable string. Use search or a known entry number to read unlabelled material.
+- Already delivered pre-upgrade entries keep the legacy display on ordinary append and same-model reopen. The admission receipt carries the old branch anchor forward until a confirmed model switch allows a prefix rebuild. The result header shares the durable hint ledger, including the choice to omit a link.
+
+A completed and committed `Compaction:N` block can replace the raw entries that produced it. Queued reductions are applied only when a trigger commits them:
 
 1. A committed block replaces its covered raw messages.
 2. A reduced compaction block is removed as a whole.
@@ -246,11 +253,11 @@ The working assumption is that an LLM cannot always judge the token size of indi
 The first request with these two reads shows sizes. A later short receipt may carry a suggestion once both reads have left the protected tail:
 
 ```text
-[#12] [text ~9000 tok] ...
-[#13] [text ~2000 tok] ...
-[#15] [step #11 +11200 tok; output 200; results #12,#13 ~11000] ...
+[#12] [call #11/1] [text ~9000 tok] ...
+[#13] [call #11/2] [text ~2000 tok] ...
+[#15] [call #14] [step #11 +11200 tok; output 200; results #12,#13 ~11000] ...
 ...
-[#37] [review #12,#13: gentle; ~11000 reviewable; est. save ~10992; ctx_reduce spent results; keep needed evidence] ok
+[#37] [call #36] [review #12,#13: gentle; ~11000 reviewable; est. save ~10992; ctx_reduce spent results; keep needed evidence] ok
 ```
 
 The tags belong to the original entries. If only #12 is spent, queue just `ctx_reduce({"tags":"#12"})` alongside other work. Keep #13 as long as the edit depends on it. `reason` is optional. The compact receipt distinguishes newly queued targets (including protected ones waiting), already queued/applied targets, unparsed fragments and rejections. Repeating an already queued or applied target adds no record. The queue still observes the existing trigger and protection rules.

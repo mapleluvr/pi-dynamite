@@ -35,7 +35,7 @@ import {
 	type Summarizer,
 	type SummaryContext,
 } from "./compressor.ts";
-import { type EntryLike, type MessageLike, sameMessage, tagVisibleText } from "./entries.ts";
+import { ancestorIds, type EntryLike, type MessageLike, sameMessage, tagVisibleText } from "./entries.ts";
 import { blockReadiness, coveredEntryIds, project, type ProjectionOutcome } from "./projection.ts";
 import { type ContextUsageLike, type QueueTarget, selectTriggerTargets } from "./queue.ts";
 import {
@@ -201,6 +201,7 @@ export class DynamiteRuntime {
 	private delivery?: {
 		snapshot: Snapshot;
 		projected: ProjectionOutcome;
+		legacyTagsThrough: string | null;
 		route?: string;
 		added: PrefixDecision[];
 		remove: string[];
@@ -332,6 +333,7 @@ export class DynamiteRuntime {
 			timestamp = this.now();
 		const record: Admission = {
 			...metric,
+			legacyTagsThrough: this.delivery.legacyTagsThrough,
 			type: "admission",
 			id: newRecordId(),
 			request: newRecordId(),
@@ -421,7 +423,15 @@ export class DynamiteRuntime {
 		}
 
 		const snapshot = this.snapshot(view, config);
-		const first = this.projectOnce(snapshot, messages);
+		const last = snapshot.state.lastAdmission;
+		const transition = modelTransition(last, view.feedbackModel);
+		const switched = transition?.switched === true;
+		// Legacy receipts predate self-tag slots. Keep the same anchor across
+		// subsequent appends; a confirmed model switch can rebuild the prefix.
+		const legacyTagsThrough = !last || switched ? null
+			: last.legacyTagsThrough === undefined ? last.atHostEntryId : last.legacyTagsThrough;
+		const legacyTags = legacyTagsThrough ? ancestorIds(snapshot.byId, legacyTagsThrough) : undefined;
+		const first = this.projectOnce(snapshot, messages, legacyTags);
 		if (!first.aligned) {
 			this.planner = createRequestPlanner();
 			this.feedback = createStepFeedback();
@@ -445,11 +455,9 @@ export class DynamiteRuntime {
 				appliedPairIds: new Set([...snapshot.state.appliedPairIds, ...pairIds]),
 				committedBlockIds: adopt(snapshot.state, blocks),
 			};
-			after = this.projectOnce({ ...snapshot, state }, messages);
+			after = this.projectOnce({ ...snapshot, state }, messages, legacyTags);
 		}
 		const profile = feedbackFor(config, view.feedbackModel, this.agentDir);
-		const transition = modelTransition(snapshot.state.lastAdmission, view.feedbackModel);
-		const switched = transition?.switched === true;
 		const usage = view.usage();
 		const decision = this.planner({
 			scope: JSON.stringify([snapshot.path, view.feedbackModel, view.feedbackScope, config.tokenProfiles, profile.status]),
@@ -490,7 +498,7 @@ export class DynamiteRuntime {
 			if (committed.changed) {
 				// Re-project so the triggering request already carries the substitution.
 				current = this.snapshot(view, config, staged);
-				const second = this.projectOnce(current, messages);
+				const second = this.projectOnce(current, messages, legacyTags);
 				if (!second.aligned) {
 					this.feedback = createStepFeedback();
 					return messages;
@@ -514,7 +522,7 @@ export class DynamiteRuntime {
 		const applied = projected.appliedBlockIds.map((id) => current.state.blocks.get(id)!);
 		const hidden = coveredEntryIds(applied);
 		for (const id of projected.omittedEntries) hidden.add(id);
-		const proposed = this.feedback({
+		const proposed = new Map(this.feedback({
 			...profile,
 			protectedIds: current.protectedIds,
 			resume: true,
@@ -539,7 +547,16 @@ export class DynamiteRuntime {
 				...current.state.pending.flatMap((t) => (t.kind === "message" ? [t.entryId] : [])),
 			]),
 			remind: config.reviewTools !== false && view.canReduce !== false,
-		});
+		}));
+		// Freeze the entire result header, including a missing link. A later
+		// call can reuse an ID and change what can be inferred from history.
+		for (const [entryId, { call }] of projected.toolSlots) {
+			if (!call) continue;
+			const hint = proposed.get(entryId);
+			const address = call.includes("/") ? call : call + "/1";
+			if (hint?.includes(`[args ${address} `)) continue;
+			proposed.set(entryId, hint ? `[call ${call}] ${hint}` : `[call ${call}]`);
+		}
 		const prior = new Map(switched ? undefined : current.state.prefix);
 		let changed = false;
 		for (const { entryId } of current.visible) {
@@ -551,6 +568,7 @@ export class DynamiteRuntime {
 		this.delivery = {
 			snapshot: current,
 			projected,
+			legacyTagsThrough,
 			route: view.feedbackModel && routeKey(view.feedbackModel),
 			added,
 			remove,
@@ -561,9 +579,11 @@ export class DynamiteRuntime {
 			start: this.journal ? start : undefined,
 		};
 		// Apply hints to the aligned request slots without a second full projection.
-		for (const [entryId, hint] of hints) {
-			const slot = projected.toolSlots.get(entryId);
-			if (slot) projected.messages[slot.index] = tagVisibleText(slot.source, `[#${slot.ordinal}] ${hint} `);
+		for (const [entryId, slot] of projected.toolSlots) {
+			const hint = hints.get(entryId);
+			if (!hint && !slot.call) continue;
+			const header = hint ? `[#${slot.ordinal}] ${hint} ` : `[#${slot.ordinal}] `;
+			projected.messages[slot.index] = tagVisibleText(slot.source, header);
 		}
 		return projected.messages;
 	}
@@ -1297,8 +1317,10 @@ export class DynamiteRuntime {
 	private projectOnce(
 		snapshot: Snapshot,
 		messages: MessageLike[],
+		legacyTags?: ReadonlySet<string>,
 	): ProjectionOutcome {
 		return project({
+			legacyTags,
 			messages,
 			visible: snapshot.visible,
 			alignmentEntries: snapshot.alignmentEntries,

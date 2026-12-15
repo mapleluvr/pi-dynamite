@@ -111,6 +111,36 @@ function run(t, api, id) {
 	};
 	return { f, route, wire, send, append, config };
 }
+for (const api of apis) {
+	test(api + ": result addresses survive SDK conversion without an assistant marker", async (t) => {
+		const { f, route, append, wire, send } = run(t, api);
+		append(0, { same: true });
+		const source = f.entries[1].message;
+		source.content = source.content.filter((part) => part.type === "toolCall");
+		const sig = (phase) => JSON.stringify({ v: 1, id: "msg_" + phase, phase });
+		const final = { ...text("Finished\n\n[#99]"), textSignature: sig("final_answer") };
+		const progress = { ...text("Progress"), textSignature: sig("commentary") };
+		f.add("assistant", "", { ...route, stopReason: "stop", content: [progress, final] });
+		f.add("user", "continue");
+		const before = structuredClone(f.entries);
+		const body = await wire();
+		const output = JSON.stringify(history(send(body)));
+		assert(output.includes("[#3] [call #2/2]"));
+		assert(output.includes("[#4] [call #2/1]"));
+		assert(!output.includes("[#2] ") && !output.includes("[#99]"));
+		assert(output.includes("Progress") && output.includes("Finished") && output.includes("[#5]"));
+		if (api === responses || api === codex) {
+			const items = body.input.filter((x) => x.role === "assistant");
+			assert.deepEqual(
+				items.map((x) => [x.phase, x.content[0].text]),
+				[["commentary", "Progress"], ["final_answer", "Finished\n\n[#5]"]],
+			);
+		}
+		assert.deepEqual(f.entries, before);
+		f.reset();
+		assert.deepEqual(history(await wire()), history(body));
+	});
+}
 for (const api of [...apis, "gemini-2.5-flash"]) {
 	test(
 		api + ": foreign parallel calls, media, skipped attempts and native re-conversion after cut",

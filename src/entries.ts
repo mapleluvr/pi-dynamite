@@ -253,6 +253,80 @@ export function markedText(message: MessageLike): string {
 	}
 }
 
+/** A phase belongs to the original Pi message, even when switching providers. */
+function finalText(message: MessageLike, part: MessagePart): boolean {
+	const responses = message.api === "openai-responses" || message.api === "openai-codex-responses";
+	const signature = part.textSignature;
+	if (typeof signature === "string" && signature.startsWith("{")) {
+		try {
+			const parsed = JSON.parse(signature);
+			if (parsed.v === 1 && typeof parsed.id === "string") return parsed.phase === "final_answer";
+		} catch {
+			// Opaque signatures on other APIs do not identify a Responses phase.
+		}
+	}
+	return !responses;
+}
+
+function isJson(text: string): boolean {
+	try {
+		JSON.parse(text);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Protect recognizable data payloads and code fences, including unfinished examples. */
+function acceptsTail(body: string): boolean {
+	const s = body.trim();
+	if (!s || /^\[#\d+\]$/.test(s) || /^(?:#!|<\?xml\b|<!doctype\b)/i.test(s)) return false;
+	if (/^<[\w:.-]+(?:\s[^>]*)?\/?>[\s\S]*>$/.test(s)) return false;
+	if (/^(?:diff --git |\*\*\* Begin Patch|---[^\n]*\n\+\+\+ )/.test(s)) return false;
+	if (/^(?:[\[{"\d-]|(?:true|false|null)$)/.test(s) && isJson(s)) return false;
+	if (s.includes("\n")) {
+		const lines = s.split(/\r?\n/).filter(line => line.trim());
+		if (/^[\[{]/.test(s) && lines.every(isJson)) return false;
+		// Document headers, simple mapping/assignment files, and delimited rows.
+		if (/^---\r?\n/.test(s) || /^\[[\w.-]+\]\r?\n/.test(s)) return false;
+		if (lines.every(line => /^\s*[\w.-]+\s*(?::\s|=)/.test(line))) return false;
+		for (const delimiter of [",", "\t"]) {
+			const fields = lines[0].split(delimiter).length;
+			if (fields > 1 && lines.every(line => line.split(delimiter).length === fields)) return false;
+		}
+	}
+	if (!s.includes("~~~") && !s.includes("```")) return true;
+	let fence = "";
+	for (const line of body.split(/\r?\n/)) {
+		const run = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+		if (!run) continue;
+		if (!fence) fence = run[1];
+		else if (run[1].startsWith(fence) && !run[2].trim()) fence = "";
+	}
+	return !fence && !/^(?:`{3,}|~{3,})/.test(s);
+}
+
+/** Only the reserved last paragraph can claim this entry's own number. */
+export function assistantTail(message: MessageLike, ordinal: number): MessageLike {
+	const parts = partsOf(message);
+	const last = parts.at(-1);
+	if (!last || last.type !== "text" || !last.text || parts.some(p => p.type === "toolCall")) return message;
+	if (!finalText(message, last)) return message;
+	const slot = /(\r?\n\r?\n)\[#\d+\]([ \t]*(?:\r?\n)*)$/.exec(last.text);
+	const body = slot ? last.text.slice(0, slot.index) : last.text;
+	if (!acceptsTail(body)) return message;
+	// A data payload or an open fence can span several text parts.
+	const earlier = parts.slice(0, -1).filter(p => p.type === "text" && finalText(message, p));
+	if (earlier.length && !acceptsTail(earlier.map(p => p.text).join("") + body)) return message;
+	const marker = "[#" + ordinal + "]";
+	const newline = body.includes("\r\n") ? "\r\n" : "\n";
+	const gap = body.endsWith(newline + newline) ? "" : body.endsWith(newline) ? newline : newline + newline;
+	const text = slot ? body + slot[1] + marker + slot[2] : body + gap + marker;
+	if (text === last.text) return message;
+	if (typeof message.content === "string") return { ...message, content: text };
+	return { ...message, content: [...parts.slice(0, -1), { ...last, text }] };
+}
+
 /** Prefixes the visible text with `marker`, in the field that role renders from. */
 export function tagVisibleText(
 	message: MessageLike,
