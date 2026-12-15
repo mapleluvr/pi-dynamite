@@ -3,8 +3,8 @@
  *
  * Queued targets only count while they are still in the raw region: visible in the
  * request, not covered by an applied compaction block, and not inside the
- * protected tail. The numbers come from the billed-differential accounting
- * (src/accounting.ts), so the threshold is measured, not estimated.
+ * protected tail. The survey uses local material sizes per raw entry.
+ * Provider prompt deltas stay separate from reclaimable material.
  */
 
 import type { ReduceTargetRecord, TriggerCause } from "./store.ts";
@@ -190,17 +190,3 @@ export function selectTriggerTargets(
 	}
 	return targets;
 }
-
-/**
- * Host-parity estimate: characters / 4 over the text the provider actually
- * receives, so bash output and summaries are counted too (dynamite uses this
- * for the protected tail, the compression window and the queue survey).
- */
-/**
- * Splits the pending queue into countable (raw region) and inert items.
- *
- * Per-entry tokens come from `tokensByEntry`: billed-differential numbers where
- * the provider has billed for an entry, estimates only where it has not (see
- * src/accounting.ts). The queue length is a real measurement of what is still in
- * the raw region, not a local guess.
- */

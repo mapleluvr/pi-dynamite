@@ -25,7 +25,6 @@ function setup() {
 					model: "test",
 					api: route.api,
 					encoding: "o200k_base",
-					trustUsage: true,
 					hardInputTokens: hard,
 					imageReserveTokens: images,
 				},

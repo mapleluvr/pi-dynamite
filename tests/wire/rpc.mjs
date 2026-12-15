@@ -33,7 +33,7 @@ async function scenario(api) {
 				marker: text.includes(MARKER), task: text.includes("PRESERVE"), late: !!body.bad,
 				copies: text.split("PRESERVE").length - 1,
 				model: body.model, spent: text.includes("SPENT_DOCUMENT"),
-				size: text.match(/\[text (\d+) tok\] 你好世界/)?.[1],
+				size: text.match(/\[text (\d+) tok\](?: \[step [^\]]+\])? 你好世界/)?.[1],
 			};
 		},
 	});
@@ -65,7 +65,7 @@ async function scenario(api) {
 					provider: "localtest",
 					model: "probe",
 					api,
-					trustUsage: true,
+
 					encoding: "o200k_base",
 					hardInputTokens: 58000,
 				},

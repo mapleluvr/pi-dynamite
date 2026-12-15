@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { routeCategory, changeRouteSetting, editRouteSetting } from "../src/route-settings.ts";
 import { routePolicy } from "../src/admission.ts";
-import { feedbackFor } from "../src/feedback.ts";
+
 import { DEFAULT_CONFIG, configPath, readConfig, writeConfig } from "../src/config.ts";
 
 const route = {
@@ -24,12 +24,11 @@ const select = (config, field, choice, active = route) => {
 	return changeRouteSetting(config, active, field, choice);
 };
 
-test("exact route controls preserve other routes, tokenizer, hard cap and billing", () => {
+test("exact route controls preserve other routes, tokenizer, hard cap and adaptive calibration", () => {
 	const target = {
 		provider: route.provider,
 		model: route.model,
 		api: route.api,
-		trustUsage: false,
 		encoding: "o200k_base",
 		hardInputTokens: 224000,
 	};
@@ -37,7 +36,7 @@ test("exact route controls preserve other routes, tokenizer, hard cap and billin
 	const initial = { ...DEFAULT_CONFIG, tokenProfiles: [target, other] };
 	const approved = select(initial, "trustReasoningOutput", "Use output reserve");
 	assert.equal(routePolicy(approved, route).output, true);
-	assert.equal(feedbackFor(approved, route).trustUsage, undefined);
+	assert.equal(controls(approved).find(r => r.id === "routeCalibration").currentValue, "Adaptive");
 	assert.equal(routePolicy(initial, route).output, true);
 	const both = select(approved, "imageReserveTokens", "4096");
 	assert.equal(routePolicy(both, route).images, 4096);
@@ -83,7 +82,7 @@ test("new routes reserve by default; explicit pauses are local and reset indepen
 	assert.equal(routePolicy(both, route).output, false);
 	assert.equal(routePolicy(both, route).images, undefined);
 	const second = routePolicy(both, { ...route, provider: "another" });
-	assert(second.output && !second.billing && second.images === 8192);
+	assert(second.output && second.images === 8192);
 	const signed = select(both, "imageReserveTokens", "Default");
 	assert.equal(routePolicy(signed, route).images, 8192);
 	assert.equal(routePolicy(signed, route).output, false);

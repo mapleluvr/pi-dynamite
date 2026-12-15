@@ -41,7 +41,7 @@ if (!(Test-Path -LiteralPath $cfg)) {
         enabled=$true; autoCompress=$false; compressionFallbackToSessionModel=$false
         threshold=@{mode='tokens';tokens=200000}; protectedTail=@{steps=6;tokens=16000}
         queueThresholdTokens=24000; showTokenHints=$true; reviewTools=$true
-        tokenProfiles=@(@{provider='openai';model='gpt-6.3-astra';api='openai-responses';trustUsage=$true;encoding='o200k_base';hardInputTokens=267904;imageReserveTokens=8192})
+        tokenProfiles=@(@{provider='openai';model='gpt-6.3-astra';api='openai-responses';encoding='o200k_base';hardInputTokens=267904;imageReserveTokens=8192})
     }
     [IO.File]::WriteAllText($cfg,($initial | ConvertTo-Json -Depth 6))
 }
@@ -88,7 +88,7 @@ try {
     if(!$report.trusted -or !$report.skill -or !$report.hardInputTokens -or !$report.imageReserveTokens -or
        $state.autoCompactionEnabled -ne $false -or $report.auto -or !$report.enabled -or $report.warnings.Count -or
        $report.provider -ne 'openai' -or $report.model -ne 'gpt-6.3-astra' -or $report.api -ne 'openai-responses' -or
-       $state.thinkingLevel -ne 'xhigh' -or !$report.usage -or $report.encoding -ne 9001 -or
+       $state.thinkingLevel -ne 'xhigh' -or $report.encoding -ne 9001 -or
        $report.target.mode -ne 'tokens' -or $report.target.tokens -gt 0.8*$report.contextWindow) {throw 'Check model, context window, tokenizer and auto compaction settings.'}
     $expected='ctx_compress,ctx_expand,ctx_reduce,ctx_search'
     $registered='ctx_compress,ctx_dig,ctx_expand,ctx_reduce,ctx_search'

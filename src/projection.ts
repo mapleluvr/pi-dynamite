@@ -272,17 +272,22 @@ export function selectAppliedBlocks(
 	return { applied, pending };
 }
 
+export type LegacyDisplay = {
+	/** Pre-slot tags through the last old on-path admission. */
+	legacyTags?: ReadonlySet<string>;
+	/** Previously admitted call reductions that carried an Assistant text marker. */
+	legacyCallMarkers?: ReadonlySet<string>;
+};
+
 /**
  * Projects the request. When alignment fails the incoming messages are returned
  * unchanged and `aligned` is false: a mis-aligned request must not be rewritten.
  */
-export function project(input: {
+export function project(input: LegacyDisplay & {
 	messages: MessageLike[];
 	visible: VisibleEntry[];
 	/** Messages used only to align context-hook entries that are not model-visible. */
 	alignmentEntries?: VisibleEntry[];
-	/** Retain the pre-upgrade display through the last old on-path admission. */
-	legacyTags?: ReadonlySet<string>;
 	/** Group replacement permitted only for this exact, completely aligned request. */
 	edited?: SpentCallRange[];
 	state: ProjectionState;
@@ -458,11 +463,9 @@ export function project(input: {
 		if (state.reducedEntries.has(entryId)) {
 			omittedEntries.push(entryId);
 			const omittedMarker = `[#${ordinal} omitted]${link}`;
-			if (markedText(message) === omittedMarker) {
-				out.push(message);
-				continue;
-			}
-			out.push(blankVisibleText(message, omittedMarker));
+			// Real commentary can equal the marker. Always reduce from the source;
+			// text equality alone says nothing about other parts or signatures.
+			out.push(blankVisibleText(message, omittedMarker, input.legacyCallMarkers?.has(entryId)));
 			continue;
 		}
 

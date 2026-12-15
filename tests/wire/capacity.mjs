@@ -46,7 +46,6 @@ async function run(api) {
 					model: "probe",
 					api,
 					encoding: "o200k_base",
-					trustUsage: true,
 					hardInputTokens: limit,
 				},
 			],

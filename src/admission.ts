@@ -38,8 +38,7 @@ export class AdmissionError extends Error {
 	}
 }
 
-// Local planning allowance per inline image. Usage Delta and input caps
-// require separate, exact-route choices.
+// Admission allowance per inline image, independent of working occupancy.
 export const DEFAULT_IMAGE_RESERVE = 8192;
 export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: string) {
 	const matches = config.tokenProfiles?.filter(
@@ -69,7 +68,6 @@ export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: str
 		countText,
 		family,
 		issue,
-		billing: profile?.trustUsage === true,
 		// Chat has no signed reserve control. Only an explicit pause is false.
 		output: supported && route.api !== chat ? profile?.trustReasoningOutput !== false : undefined,
 		images: supported && image !== "pause" ? (image ?? DEFAULT_IMAGE_RESERVE) : undefined,
@@ -89,7 +87,7 @@ export function describeRoute(config: DynamiteConfig, route: Route, agentDir: st
 	return [
 		`[${state}] ${label} · ${p.status}`,
 		`signed output: ${p.output === undefined ? "n/a" : p.output ? "bound to signature" : "off"} · inline image reserve: ${p.images ?? "paused"}`,
-		`Usage Delta / input evidence: ${p.billing ? "trusted" : "off"} · automatic cut: ${p.countText && p.profile?.hardInputTokens ? "explicit ceiling" : "off"}`,
+		`Calibration: adaptive · automatic cut: ${p.countText && p.profile?.hardInputTokens ? "explicit ceiling" : "off"}`,
 		"input limit: " + ceiling,
 		...conditions,
 	].join(" · ");

@@ -547,10 +547,7 @@ test("blanking drops every part except the ones that keep the request valid", ()
 		reducedEntries: new Set(["e1"]),
 	});
 	const content = outcome.messages[0].content;
-	assert.equal(content.length, 2);
-	assert.deepEqual(content[0], { type: "text", text: "[#1 omitted]" });
-	assert.equal(content[1].type, "toolCall");
-	assert.equal(content[1].id, "call-1");
+	assert.deepEqual(content, [assistant.content[3]]);
 });
 
 test("blanking a tool result keeps its pairing id but drops images", () => {

@@ -185,9 +185,9 @@ test("blankVisibleText keeps executable tool-call arguments untouched", () => {
 	};
 	const original = structuredClone(message);
 	const reduced = blankVisibleText(message, "[#1 omitted]");
-	const toolCall = reduced.content[1];
-
-	assert.equal(reduced.content[0].text, "[#1 omitted]");
+	assert.equal(reduced.content.length, 1);
+	const [toolCall] = reduced.content;
+	assert.equal(toolCall.type, "toolCall");
 	assert.equal(toolCall.id, "call-1");
 	assert.equal(toolCall.name, "edit");
 	// Arguments are executable input, not recallable payload: a truncated edit

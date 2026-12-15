@@ -56,7 +56,9 @@ Install both as normal Pi packages in the same profile. Run `/ctx-check` in the 
 
 ## Continuing on another model
 
-Use Pi's `/model` normally, including when switching providers for the same model. Supported routes work without a per-provider setup step. Dynamite reserves matching signed replies using their reported output usage and allows 8,192 tokens per inline image for planning. Chat Completions needs no signed reserve. Usage Delta stays off unless enabled separately. Your explicit choices, including **Pause**, apply only to the matching provider, model and API.
+Use Pi's `/model` normally, including when switching providers for the same model. Supported routes work without a per-provider setup step. Dynamite calibrates context occupancy automatically as you work. Changing providers starts a fresh comparison, even for the same model. No setup, probes or extra requests are needed.
+
+For the final request check, Dynamite reserves matching signed replies using their reported output usage and allows 8,192 tokens per inline image by default. Chat Completions needs no signed reserve. Your explicit choices, including **Pause**, apply only to the matching provider, model and API.
 
 A model change lets ready edits take effect and refreshes sizing. Your existing call results stay in the Session even when the new API needs different call IDs, image layout or reasoning history. Switching API does not grant access to a different Session.
 
@@ -68,7 +70,9 @@ If a switch reports `MAPPING`, try the original route first. For example, a targ
 
 Dynamite protects the last **5 steps** and the most recent **10,000 tokens** by default. The Agent can queue edits earlier. They take effect only after the material leaves both ranges. Adjust either value under `/dynamite` → **Protected tail**. Saved settings carry over on upgrade.
 
-Your working threshold (65% by default) determines **when to apply edits**. Pi chooses the requested maximum output. For example, a 272k window and 128k maximum output allow Dynamite to send a 150k estimated input unchanged and let the provider decide. Only set `hardInputTokens` if you want an explicit local ceiling. See `/ctx-info --full` for the last estimate, reported input, largest accepted input and most recent capacity refusal on this branch and endpoint.
+**Reading occupancy.** `/ctx-info` estimates your current projection, including new work since the last reply. `/ctx-info --full` separates that estimate, Pi's diagnostic figure and the provider's original numbers. A sudden unexplained jump puts the meter on watch. Work continues using local changes; consistent replies restore calibration. The old `trustUsage` key is ignored and disappears on the next settings save. See [how calibration works](docs/ctx-runtime-model.md#6-usage-accounting).
+
+Your working threshold (65% by default) determines **when to apply edits**. Pi chooses the requested maximum output. For example, a 272k window and 128k maximum output allow Dynamite to send a 150k estimated input unchanged and let the provider decide. Only set `hardInputTokens` if you want an explicit local ceiling. See `/ctx-info --full` for the last estimate, reported input, highest raw input reported on a successful request and most recent capacity refusal on this branch and endpoint.
 
 - **Upgrading from a `CAPACITY` pause:** reopen the original Session and run `/ctx-continue` once. You can leave the model's maximum output and working threshold in place.
 - **Provider refusal:** on a recognized OpenAI Responses or Chat Completions joint-limit error, Dynamite can retry the same input once with less output. If `PROVIDER_LIMIT` remains, switch to a larger model via `/model` or review `/ctx-takeover cut`, then use `/ctx-continue`. See [recovery conditions](docs/ctx-runtime-model.md#provider-capacity-feedback).
@@ -87,7 +91,7 @@ A saved Session can be reopened with the same profile. If an older version showe
 ## Commands
 
 - `/dynamite` opens the Pi UI settings dialog for projection, thresholds, protected tail, compression windows, the compressor model, per-model attempts, and ordered fallback models. The active session model is only a final fallback when explicitly enabled.
-- `/dynamite route` opens the current provider/model/API settings. Saving a reserve leaves Usage Delta and History Cut policy unchanged. Switching back reuses your choice; use separate provider names for unrelated endpoints.
+- `/dynamite route` opens the current provider/model/API settings. Calibration is automatic. Saving a reserve leaves History Cut policy unchanged. Switching back reuses your choice; use separate provider names for unrelated endpoints.
 - `/ctx-dig [topic]` starts a one-run, same-directory history investigation in a fresh session.
 - `/ctx-info` shows session usage, target setting, queued work, summaries and the current text counter. `/ctx-info --full` adds projection details, storage paths and the model ledger. `/ctx-info <sessionId>` reads the stored report for that Session.
 - `/ctx-reduce <tags>` queues raw message ordinals (`#4`, `#2,5-7`) or completed blocks (`Compaction:2-3`) for reduction.
@@ -101,7 +105,7 @@ The model-side `ctx_reduce` tool shares the `/ctx-reduce` queue. Queueing does n
 
 The model can use `ctx_search` and `ctx_expand` to read original material from this session path, even after a reduction, and `ctx_compress` to replace contiguous ranges, rewrite or merge active summaries, or edit completed tool pairs. For example, keep result #25 and omit large string arguments with `{"id":"trim-7","edits":[{"resultTag":25,"mode":"replace","changes":[{"key":"/result","keep":true}]}]}`. See [reading and editing](docs/ctx-runtime-model.md#reading-evidence-and-editing-tool-pairs). These tools need exclusive names: do not load another context manager that registers them in the same Pi process.
 
-Large text results and serialized call arguments carry separate sizes, including calls to other plugins. A trusted billing profile adds immediate assistant output and the previous step's input growth on the next batch. To release a completed group's arguments, mark the assistant and **all** results only when none is needed. [How whole interactions are projected](docs/ctx-runtime-model.md#2-request-projection). Review reminders and numbers can be disabled independently. See [feedback, optional tokenizers and route configuration](docs/ctx-runtime-model.md#request-only-feedback-for-the-model).
+Large text results and serialized call arguments carry separate sizes, including calls to other plugins. Comparable, validated usage can add immediate assistant output and the previous step’s input growth on the next batch. To release a completed group's arguments, mark the assistant and **all** results only when none is needed. [How whole interactions are projected](docs/ctx-runtime-model.md#2-request-projection). Review reminders and numbers can be disabled independently. See [feedback, optional tokenizers and route configuration](docs/ctx-runtime-model.md#request-only-feedback-for-the-model).
 
 ## Tokenizers and switching models
 
@@ -109,7 +113,7 @@ For local counts on the current model, type **`/ctx-tokenizer`** in Pi. When a v
 
 Press Esc to dismiss the offer or keep estimates for now. **Hide this offer for this vocabulary** silences that file across models in the current Pi profile. `/ctx-tokenizer` stays available. If a task paused for a missing encoder, use `/ctx-continue` after installation. Installation itself never resubmits the task.
 
-Run `/ctx-check` for the active model's counting policy. Recognized OpenAI text encodings work with a normal installation including optional dependencies. GPT-5.x and GPT-6.x IDs with recognized variants, including Sol and Astra, select `o200k_base` automatically. This leaves billing trust and automatic History Cut opt-in. Other supported families share one verified vocabulary per family. For script or offline installation, run one of these commands from the installed package root (append a local vocabulary file path to skip the download):
+Run `/ctx-check` for the active model's counting policy. Recognized OpenAI text encodings work with a normal installation including optional dependencies. GPT-5.x and GPT-6.x IDs with recognized variants, including Sol and Astra, select `o200k_base` automatically. Calibration uses normal requests. Automatic History Cut still requires an explicit local input ceiling. Other supported families share one verified vocabulary per family. For script or offline installation, run one of these commands from the installed package root (append a local vocabulary file path to skip the download):
 
 ```text
 node scripts/install-tokenizer.mjs deepseek_v4_1

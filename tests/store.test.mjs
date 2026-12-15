@@ -130,6 +130,22 @@ test("a run record keeps its failure detail and context range on disk", () => {
 	assert.equal(run.error, "Summarization failed: 400 MissingSessionID");
 });
 
+test("a pre-upgrade prepared request freezes only its own staged reductions on this branch", () => {
+	const mark = (entryId) => ({ kind: "message", entryId });
+	const prepared = { type: "admission", atHostEntryId: "e5", outcome: "prepared" };
+	const applied = { type: "reduce", atHostEntryId: "e5", op: "apply", targets: [mark("e1")] };
+	const rows = [
+		prepared, applied,
+		{ ...prepared, atHostEntryId: "other", legacyAppliedCount: 0 },
+		{ ...applied, op: "queue", targets: [mark("e2")] },
+		{ ...applied, targets: [mark("e2")] },
+	];
+	const s = foldRecords(rows, new Set(["e5"]));
+	assert.equal(s.applied.length, 2);
+	assert.equal(s.legacyAppliedCount, 1);
+	assert.equal(foldRecords([{ ...prepared, legacyAppliedCount: 0 }, applied], null).legacyAppliedCount, 0);
+});
+
 test("fold applies queue, unqueue and apply operations in order", () => {
 	const records = [
 		{

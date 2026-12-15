@@ -40,7 +40,7 @@ export function routeDetails(route: Route, p: Policy, theme?: Palette) {
 			p.images ? p.images.toLocaleString("en-US") + " tokens per image (reserve)" : "Paused · /dynamite route",
 		],
 		["Reasoning", reasoning],
-		["Usage Delta", p.billing ? "On" : "Off"],
+		["Calibration", "Adaptive · /ctx-info --full"],
 		[
 			"History Cut",
 			!p.countText

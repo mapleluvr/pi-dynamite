@@ -24,7 +24,6 @@ export default function pakka(pi: ExtensionAPI) {
 			!route[0].hardInputTokens ||
 			!route[0].imageReserveTokens ||
 			route[0].encoding !== "o200k_base" ||
-			!route[0].trustUsage ||
 			!feedbackFor(config, route[0]).countText
 		)
 			throw Error(
@@ -66,7 +65,6 @@ export default function pakka(pi: ExtensionAPI) {
 			auto: config.autoCompress,
 			target: config.threshold,
 			encoding: profile.countText?.("hi ".repeat(9000)),
-			usage: profile.trustUsage?.({ provider, model, api }),
 		};
 		if (process.env.PI_DYNAMITE_AUDIT === "1") ctx.ui.notify("DY_CHECK " + JSON.stringify(report), "info");
 		else ctx.ui.setStatus("pi-dynamite", "D · Pakka · self-managed");

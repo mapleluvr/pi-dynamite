@@ -4,7 +4,7 @@
  * Lives in `<Pi agent directory>/dynamite/config.json` next to the per-session
  * stores. Defaults mirror docs/ctx-runtime-model.md: occupancy threshold 65%
  * (clamped at 80%), protected tail 5 steps || 10000 tokens (the unit is the
- * agentic step), queue threshold 30000 tokens measured from billed usage.
+ * agentic step), queue threshold 30000 tokens of local material.
  */
 
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -23,8 +23,7 @@ export type TokenProfile = {
 	provider: string;
 	model: string;
 	api: string;
-	trustUsage?: boolean;
-	/** Reserve matching signed replies by default, independently of Usage Delta. */
+	/** Reserve matching signed replies independently of occupancy calibration. */
 	trustReasoningOutput?: boolean;
 	/** Operator-defined input cap measured in the configured wire metric, independent of max output. */
 	hardInputTokens?: number;
@@ -216,17 +215,16 @@ export function normalizeConfig(raw: unknown): {
 					invalid(field + " (provider, model and api required)");
 					continue;
 				}
-				const { provider, model, api, trustUsage, trustReasoningOutput, encoding, hardInputTokens, imageReserveTokens } = p;
+				const { provider, model, api, trustReasoningOutput, encoding, hardInputTokens, imageReserveTokens } = p;
 				const route = { provider, model, api };
-				if ((trustUsage !== undefined && typeof trustUsage !== "boolean") ||
-					(trustReasoningOutput !== undefined && typeof trustReasoningOutput !== "boolean") ||
+				if ((trustReasoningOutput !== undefined && typeof trustReasoningOutput !== "boolean") ||
 					(imageReserveTokens !== undefined && imageReserveTokens !== "pause" && asPositiveInt(imageReserveTokens) === undefined) ||
 					(hardInputTokens !== undefined && (asPositiveInt(hardInputTokens) === undefined || !isFamily(encoding))) ||
 					(encoding !== undefined && encoding !== "estimate" && !isFamily(encoding))) {
 					invalid(field, route);
 					continue;
 				}
-				config.tokenProfiles.push({ ...route, trustUsage, trustReasoningOutput, encoding, hardInputTokens, imageReserveTokens });
+				config.tokenProfiles.push({ ...route, trustReasoningOutput, encoding, hardInputTokens, imageReserveTokens });
 			}
 		}
 	}
@@ -454,7 +452,9 @@ export function writeConfig(agentDir: string, config: DynamiteConfig): string {
 	if (config.profileErrors?.length) throw Error(config.profileErrors[0].message);
 	const path = configPath(agentDir);
 	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+	// An older caller may still pass its unnormalized profile to this writer.
+	const json = JSON.stringify(config, (key, value) => key === "trustUsage" ? undefined : value, 2);
+	writeFileSync(path, json + "\n", "utf8");
 	configCache.delete(path);
 	return path;
 }

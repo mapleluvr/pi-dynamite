@@ -28,6 +28,7 @@ for (const api of ["openai-completions", "openai-responses"]) {
 	const apply = await execute("applied", { reduce: true, target: 1000 });
 	const cut = apply.rows.findIndex((r) => r.n > 2 && !r.source);
 	assert(cut >= 4);
+	assert(apply.rows.slice(cut).every((r) => r.linked && !r.inventedSpeech));
 	assert.equal(apply.rows.filter((r) => r.changed !== "append" && r.n > 1).length, 1);
 	assert(apply.rows[cut].hit < queue.rows[cut].hit);
 	assert(apply.rows[cut + 1].hit > apply.rows[cut].hit);

@@ -136,7 +136,7 @@ test("profile config round-trips separate output consent; check reports unavaila
 	const config = normalizeConfig({ tokenProfiles: [p] }).config;
 	assert.equal(config.tokenProfiles[0].trustReasoningOutput, true);
 	assert(normalizeConfig({ tokenProfiles: [{ ...p, trustReasoningOutput: "true" }] }).warnings.length);
-	assert.equal(admission.routePolicy(config, { ...route, ...p }).billing, false);
+	assert.ok(!("billing" in admission.routePolicy(config, { ...route, ...p })));
 	assert.equal(admission.routePolicy(config, { ...route, ...p }).output, true);
 	assert.equal(admission.routePolicy({}, { ...route, api: "unsupported-api" }).block.code, "PROTOCOL");
 	assert.equal(admission.routePolicy({ tokenProfiles: [p, p] }, { ...route, ...p }).block.code, "PROFILE");

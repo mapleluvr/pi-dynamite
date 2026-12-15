@@ -374,7 +374,7 @@ function plural(count: number, noun: string): string {
  */
 export function statusRows(status: DynamiteStatus): PanelRow[] {
 	const occupancy = status.occupancy
-		? `${group(status.occupancy.tokens)} / ${group(status.occupancy.contextWindow)} (${Math.round(status.occupancy.percent)}%)`
+		? `${status.occupancy.state ? "~" : ""}${group(status.occupancy.tokens)} / ${group(status.occupancy.contextWindow)} (${Math.round(status.occupancy.percent)}%)`
 		: "(no usage yet)";
 	const blocks =
 		status.blocks.count === 0
@@ -394,7 +394,7 @@ export function statusRows(status: DynamiteStatus): PanelRow[] {
 		{
 			id: "occupancy",
 			label: "Occupancy",
-			description: "Last measured request occupancy against the context window",
+			description: "Adaptive estimate against the context window",
 			currentValue: occupancy,
 			kind: "readonly",
 		},

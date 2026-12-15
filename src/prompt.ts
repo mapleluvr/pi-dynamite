@@ -29,7 +29,8 @@ export function contextSummary(
 			: settings.tokens.toLocaleString("en-US") + " tokens";
 	const values = Object.fromEntries(statusRows(status).map((row) => [row.id, row.currentValue]));
 	const rows: [string, string][] = [
-		["Last usage", values.occupancy],
+		["Occupancy", values.occupancy],
+		...(status.occupancy?.state ? [["Calibration", status.occupancy.state] as [string, string]] : []),
 		["Target", target],
 		["Reduce", values.queue],
 		["Summaries", values.blocks],

@@ -69,8 +69,8 @@ export function confirmedRefusal(attempt: Attempt, message: MessageLike & { erro
 	return { input, window, fit };
 }
 
-// Diagnostics only: an accepted input establishes one feasible size. Provider
-// errors can describe either a joint budget or just the input. Keep both facts.
+// Diagnostics only. Raw counters on successful requests can include
+// readings excluded by the occupancy meter. Keep refusals separate.
 export function capacityReport(
 	records: readonly StoreRecord[], branch: ReadonlySet<string>, route: string, endpoint?: string,
 ) {
@@ -89,7 +89,7 @@ export function capacityReport(
 	const lines = [
 		`last request (${last.outcome}): estimated input ~${last.tokens} · reported input ${last.reportedInput ?? "n/a"} · output limit ${last.outputLimit ?? "unspecified"}`,
 	];
-	if (largest) lines.push(`provider usage: largest accepted input ${largest} on this branch`);
+	if (largest) lines.push(`raw provider usage: largest reported input ${largest} on successful requests on this branch`);
 	if (refusal) lines.push(
 		`last refusal: reported input ${refusal.reportedInput ?? "n/a"} · reported window ${refusal.reportedWindow ?? "n/a"} · requested output ${refusal.outputLimit ?? "unspecified"}`,
 	);

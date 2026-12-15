@@ -112,6 +112,27 @@ function run(t, api, id) {
 	return { f, route, wire, send, append, config };
 }
 for (const api of apis) {
+	test(api + ": reduced parallel calls reach the SDK without invented assistant prose", async (t) => {
+		const { f, append, wire, send } = run(t, api);
+		append(0, { same: true });
+		append(1, { same: true });
+		f.add("user", "more");
+		f.add("assistant", "done");
+		const before = structuredClone(f.entries);
+		f.rt.reduce([2, 3].map(ordinal => ({ kind: "message", ordinal })), "model", f.host);
+		assert(f.rt.flush(f.host).ok);
+		const sent = history(send(await wire()));
+		const s = JSON.stringify(sent);
+		assert(!s.includes("[#2 omitted]") && !s.includes("step-0"));
+		assert(s.includes("[#3 omitted] [call #2/2]") && s.includes("[#4] [call #2/1]"));
+		assert(s.includes("path0-0") && s.includes("path0-1") && s.includes("step-1"));
+		assert(!s.includes("EVIDENCE_0_1") && s.includes("EVIDENCE_0_0"));
+		assert.deepEqual(f.entries, before);
+		f.reset();
+		assert.deepEqual(history(send(await wire())), sent);
+		assert.match(f.rt.reader(f.host).expand({ tag: 2, tokenLimit: 512 }).text, /step-0/);
+	});
+
 	test(api + ": result addresses survive SDK conversion without an assistant marker", async (t) => {
 		const { f, route, append, wire, send } = run(t, api);
 		append(0, { same: true });
@@ -420,7 +441,7 @@ test("replacing old user text at the wire boundary prevents a cut", async (t) =>
 		(e) => e.code === "MAPPING",
 	);
 });
-test("supported APIs reserve locally on both native and custom endpoints without enabling Usage Delta", () => {
+test("supported APIs reserve locally on both native and custom endpoints independently of calibration", () => {
 	for (const [api, baseUrl] of [
 		[claude, "https://api.anthropic.com"],
 		[codex, "https://chatgpt.com/backend-api"],
@@ -431,7 +452,7 @@ test("supported APIs reserve locally on both native and custom endpoints without
 			const p = routePolicy({}, route);
 			assert.equal(p.images, 8192);
 			assert.equal(p.output, true);
-			assert.equal(p.billing, false);
+			assert.ok(!("billing" in p));
 		}
 	}
 });

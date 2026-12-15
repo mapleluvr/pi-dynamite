@@ -41,7 +41,7 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 				id: "imageReserveTokens",
 				label: "Image reserve",
 				kind: "choice",
-				description: "Local planning tokens per inline image.",
+				description: "Admission allowance per inline image.",
 				currentValue: (p.images ? String(p.images) : "Pause") + (image === undefined ? " (default)" : ""),
 				values: [...new Set([
 					String(DEFAULT_IMAGE_RESERVE), "4096", "16384",
@@ -54,7 +54,7 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 		readonly("routeProvider", "Provider", route.provider),
 		readonly("routeModel", "Model", route.model),
 		readonly("routeApi", "API", route.api),
-		readonly("routeDelta", "Usage Delta", p.billing ? "On" : "Off"),
+		readonly("routeCalibration", "Calibration", "Adaptive"),
 	);
 	return { id: "route", label: "Model metering", rows };
 }
@@ -78,7 +78,6 @@ export function changeRouteSetting(
 		next.imageReserveTokens = value === reset ? undefined : value === pauseImages ? "pause" : Number(value);
 	else throw Error("Unknown route setting.");
 	if (
-		next.trustUsage === undefined &&
 		next.trustReasoningOutput === undefined &&
 		next.imageReserveTokens === undefined &&
 		next.encoding === undefined &&
@@ -104,7 +103,7 @@ export async function editRouteSetting(
 		clean(`${route.provider} / ${route.model}`),
 		clean(route.api) + " · this route only",
 		row.id === "trustReasoningOutput"
-			? "Default: reserve matching signed replies.\nPause if output counts are unreliable.\nUsage Delta stays unchanged."
+			? "Default: reserve matching signed replies.\nPause if output counts are unreliable."
 			: `Default: ${DEFAULT_IMAGE_RESERVE} tokens per inline image.\nThis is a local estimate.`,
 	].join("\n");
 	const selected = await ctx.ui.select(title, ["Keep: " + row.currentValue, ...row.values]);

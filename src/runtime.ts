@@ -21,7 +21,7 @@ import { stableHints, type PrefixDecision } from "./vendor/step-feedback.js";
 import { PiReader } from "./reader.ts";
 import { pairView, pairProjection, type PairSubmission } from "./vendor/tool-pairs.js";
 import { createRequestPlanner } from "./vendor/application-policy.js";
-import { estimateMessageTokens, weightedText } from "./tokenizer.ts";
+import { occupancy, retentionWeight, sizingFor, type MeterReceipt } from "./occupancy.ts";
 import {
 	createStepFeedback,
 	requestEvidence,
@@ -38,7 +38,7 @@ import {
 	type SummaryContext,
 } from "./compressor.ts";
 import { ancestorIds, type EntryLike, type MessageLike, sameMessage, tagVisibleText } from "./entries.ts";
-import { blockReadiness, coveredEntryIds, project, type ProjectionOutcome } from "./projection.ts";
+import { blockReadiness, coveredEntryIds, project, type LegacyDisplay, type ProjectionOutcome } from "./projection.ts";
 import { type ContextUsageLike, type QueueTarget, selectTriggerTargets } from "./queue.ts";
 import {
 	buildSnapshot,
@@ -93,6 +93,7 @@ export type HostBase = {
 /** Host facts that only exist while a hook or command is running. */
 export type HostView = {
 	feedbackModel?: FeedbackModel;
+	contextWindow?: number;
 	endpoint?: string;
 	canReduce?: boolean;
 	feedbackScope?: string;
@@ -152,8 +153,8 @@ export type FlushResult = { ok: boolean; message: string };
  * state.
  */
 export type DynamiteStatus = {
-	/** Last measured request occupancy; absent before the first measurement. */
-	occupancy?: { tokens: number; percent: number; contextWindow: number };
+	/** Current effective projection against the selected model window. */
+	occupancy?: { tokens: number; percent: number; contextWindow: number; state: string; radius?: number };
 	/** Committed blocks and the step the cursor has compressed through. */
 	blocks: { count: number; throughStep: number };
 	/** Reduce targets still waiting for a trigger. */
@@ -200,12 +201,17 @@ function modelTransition(last: Admission | undefined, active?: FeedbackModel) {
 
 export class DynamiteRuntime {
 	private journal?: SessionJournal;
+	private sizing?: ReturnType<typeof sizingFor>;
+	private completeMeter?: (reply: MessageLike) => MeterReceipt | undefined;
 	private sessionKey?: string;
 	private delivery?: {
 		snapshot: Snapshot;
 		projected: ProjectionOutcome;
+		prepareMeter: ReturnType<ReturnType<typeof occupancy>["prepare"]>;
 		legacyTagsThrough: string | null;
+		legacyAppliedCount: number;
 		route?: string;
+		endpointHash?: string;
 		added: PrefixDecision[];
 		remove: string[];
 		staged: StoreRecord[];
@@ -288,8 +294,10 @@ export class DynamiteRuntime {
 		const delivery = this.delivery;
 		if (!delivery) throw Error("Request history differs from the Session. Check extensions that change context before retrying.");
 		const { snapshot, projected } = delivery;
-		if (delivery.route && delivery.route !== routeKey(route))
-			throw Error("Model changed during projection. Retry on the selected route.");
+		const endpointHash = digest(route.baseUrl ?? "");
+		if ((delivery.route && delivery.route !== routeKey(route)) ||
+			(delivery.endpointHash && delivery.endpointHash !== endpointHash))
+			throw Error("Model or endpoint changed during projection. Retry on the selected route.");
 		const authorized = this.cutAuthorized(snapshot);
 		const cutTarget = authorized ? this.authorization?.target : undefined;
 		this.authorization = undefined;
@@ -310,12 +318,14 @@ export class DynamiteRuntime {
 			result.payload = { ...result.payload, [fit.field]: fit.value };
 		}
 		this.lastEstimate = result.tokens;
+		const complete = result.cut || delivery.route !== routeKey(route) ? undefined : delivery.prepareMeter(result.payload);
 		this.requestPrepared(view, result.cut, {
 			tokens: result.tokens,
-			endpointHash: digest(route.baseUrl ?? ""),
+			endpointHash,
 			outputLimit: fit?.value ?? result.outputLimit,
 			route: routeKey(route),
 		});
+		this.completeMeter = complete;
 		if (result.cut) {
 			this.planner = createRequestPlanner();
 			this.feedback = createStepFeedback();
@@ -346,6 +356,7 @@ export class DynamiteRuntime {
 		const record: Admission = {
 			...metric,
 			legacyTagsThrough: this.delivery.legacyTagsThrough,
+			legacyAppliedCount: this.delivery.legacyAppliedCount,
 			type: "admission",
 			id: newRecordId(),
 			request: newRecordId(),
@@ -358,19 +369,23 @@ export class DynamiteRuntime {
 		if (added.length || remove.length)
 			batch.push({ type: "prefix", id: newRecordId(), timestamp, atHostEntryId, remove, additions: added });
 		this.write(snapshot, batch);
+		this.completeMeter = undefined;
 		this.prepared = record;
 		this.delivery = undefined;
 		if (!cut) start?.();
 	}
 
-	requestFinished(ok: boolean, reportedInput?: number, refusal?: { window?: number }) {
+	requestFinished(ok: boolean, reportedInput?: number, refusal?: { window?: number }, reply?: MessageLike) {
 		const record = this.prepared;
+		const complete = this.completeMeter;
+		this.completeMeter = undefined;
 		this.prepared = undefined;
 		if (!record) return;
 		const receipt: Admission = {
 			...record, id: newRecordId(), timestamp: this.now(),
 			outcome: ok ? "sent" : refusal ? "rejected" : "unknown",
 			reportedInput, reportedWindow: refusal?.window,
+			meter: ok && reply ? complete?.(reply) : undefined,
 		};
 		this.journal?.append([receipt]);
 		return receipt;
@@ -422,11 +437,38 @@ export class DynamiteRuntime {
 		this.shutDown = true;
 		this.delivery = undefined;
 		this.prepared = undefined;
+		this.completeMeter = undefined;
+		this.sizing = undefined;
 		this.reads.close();
 		this.journal?.close();
 	}
 
 	// ------------------------------------------------------------------ context
+
+	private legacyDisplay(snapshot: Snapshot, switched: boolean) {
+		const last = snapshot.state.lastAdmission;
+		// Legacy receipts predate self-tag slots. Keep the same anchor across
+		// subsequent appends; a confirmed model switch can rebuild the prefix.
+		const legacyTagsThrough = !last || switched ? null
+			: last.legacyTagsThrough === undefined ? last.atHostEntryId : last.legacyTagsThrough;
+		const legacyAppliedCount = switched ? 0 : snapshot.state.legacyAppliedCount;
+		const legacy = {
+			legacyTags: legacyTagsThrough ? ancestorIds(snapshot.byId, legacyTagsThrough) : undefined,
+			legacyCallMarkers: legacyAppliedCount
+				? new Set(snapshot.state.applied.slice(0, legacyAppliedCount)
+					.flatMap(t => t.kind === "message" ? [t.entryId] : []))
+				: undefined,
+		};
+		return { legacy, legacyTagsThrough, legacyAppliedCount };
+	}
+
+	private measure(snapshot: Snapshot, view: HostView, config: DynamiteConfig, first?: ProjectionOutcome) {
+		const switched = !!modelTransition(snapshot.state.lastAdmission, view.feedbackModel)?.switched;
+		const projection = first ?? this.projectOnce(snapshot,
+			snapshot.alignmentEntries.flatMap(e => e.messages), this.legacyDisplay(snapshot, switched).legacy);
+		this.sizing = sizingFor(config, view, this.agentDir, this.sizing);
+		return occupancy(view, snapshot, this.sizing, projection, this.journal?.records ?? [], switched);
+	}
 
 	/** Context hook: returns the messages the provider should receive. */
 	onContext(messages: MessageLike[], view: HostView, startCompression?: CompressionStarter): MessageLike[] {
@@ -442,12 +484,8 @@ export class DynamiteRuntime {
 		const last = snapshot.state.lastAdmission;
 		const transition = modelTransition(last, view.feedbackModel);
 		const switched = transition?.switched === true;
-		// Legacy receipts predate self-tag slots. Keep the same anchor across
-		// subsequent appends; a confirmed model switch can rebuild the prefix.
-		const legacyTagsThrough = !last || switched ? null
-			: last.legacyTagsThrough === undefined ? last.atHostEntryId : last.legacyTagsThrough;
-		const legacyTags = legacyTagsThrough ? ancestorIds(snapshot.byId, legacyTagsThrough) : undefined;
-		const first = this.projectOnce(snapshot, messages, legacyTags);
+		const { legacy, legacyTagsThrough, legacyAppliedCount } = this.legacyDisplay(snapshot, switched);
+		const first = this.projectOnce(snapshot, messages, legacy);
 		if (!first.aligned) {
 			this.planner = createRequestPlanner();
 			this.feedback = createStepFeedback();
@@ -471,22 +509,21 @@ export class DynamiteRuntime {
 				appliedPairIds: new Set([...snapshot.state.appliedPairIds, ...pairIds]),
 				committedBlockIds: adopt(snapshot.state, blocks),
 			};
-			after = this.projectOnce({ ...snapshot, state }, messages, legacyTags);
+			after = this.projectOnce({ ...snapshot, state }, messages, legacy);
 		}
-		const profile = feedbackFor(config, view.feedbackModel, this.agentDir);
-		const usage = view.usage();
+		const reading = this.measure(snapshot, view, config, first);
+		const { profile, scope } = reading.sizing;
+		if (after !== first) reading.bind(after);
+		const evidence = requestEvidence(reading.entries, reading.verified);
 		const decision = this.planner({
-			scope: JSON.stringify([snapshot.path, view.feedbackModel, view.feedbackScope, config.tokenProfiles, profile.status]),
+			scope: digest([snapshot.path, scope, view.feedbackScope]),
 			prefixInvalidated: switched,
 			entries: snapshot.visible,
-			evidence: requestEvidence(snapshot.visible, profile.trustUsage),
+			evidence,
 			current: first.messages,
 			after: after.messages,
-			weight: estimateMessageTokens,
-			materialText: weightedText,
-			countText: profile.countText,
-			// Pi may still report the previous model's prompt on the first new request.
-			usage: transition ? { contextWindow: usage?.contextWindow } : usage,
+			weight: reading.weight,
+			usage: { tokens: reading.tokens, contextWindow: reading.contextWindow },
 			config,
 			blocks,
 			targets,
@@ -510,16 +547,18 @@ export class DynamiteRuntime {
 				survey,
 				converting ? undefined : decision.reason,
 				this.journal ? staged : undefined,
+				reading.tokens,
 			);
 			if (committed.changed) {
 				// Re-project so the triggering request already carries the substitution.
 				current = this.snapshot(view, config, staged);
-				const second = this.projectOnce(current, messages, legacyTags);
+				const second = this.projectOnce(current, messages, legacy);
 				if (!second.aligned) {
 					this.feedback = createStepFeedback();
 					return messages;
 				}
 				projected = second;
+				reading.bind(projected);
 			}
 		}
 
@@ -540,15 +579,16 @@ export class DynamiteRuntime {
 		for (const id of projected.omittedEntries) hidden.add(id);
 		const proposed = new Map(this.feedback({
 			...profile,
+			trustUsage: reading.verified,
 			protectedIds: current.protectedIds,
 			resume: true,
 			pressure: converting ? undefined : decision.pressure,
-			residentTokens: decision.residentTokens,
+			residentTokens: decision.apply ? reading.projectedTokens(projected) : reading.tokens,
 			targetReview: converting ? undefined : decision.targetReview,
 			showTokenHints: config.showTokenHints,
 			scope: JSON.stringify([
 				current.identity.sessionId,
-				view.feedbackModel,
+				scope,
 				view.feedbackScope,
 				config.tokenProfiles,
 				profile.status,
@@ -556,7 +596,7 @@ export class DynamiteRuntime {
 				[...projectionState(current).reducedBlocks],
 				[...current.state.appliedPairIds],
 			]),
-			entries: current.visible,
+			entries: reading.entries,
 			hidden,
 			pending: new Set([
 				...pairProjection(current).occupied,
@@ -581,11 +621,21 @@ export class DynamiteRuntime {
 		}
 		const { hints, added } = stableHints(current.visible, proposed, hidden, prior);
 		const remove = [...current.state.prefix.keys()].filter((id) => !prior.has(id));
+		// Apply hints to the aligned request slots without a second full projection.
+		for (const [entryId, slot] of projected.toolSlots) {
+			const hint = hints.get(entryId);
+			if (!hint && !slot.call) continue;
+			const header = hint ? `[#${slot.ordinal}] ${hint} ` : `[#${slot.ordinal}] `;
+			projected.messages[slot.index] = tagVisibleText(slot.source, header);
+		}
 		this.delivery = {
 			snapshot: current,
 			projected,
+			prepareMeter: reading.prepare(projected.messages),
 			legacyTagsThrough,
+			legacyAppliedCount,
 			route: view.feedbackModel && routeKey(view.feedbackModel),
+			endpointHash: view.endpoint === undefined ? undefined : digest(view.endpoint),
 			added,
 			remove,
 			staged,
@@ -594,13 +644,6 @@ export class DynamiteRuntime {
 			version: this.journal?.version,
 			start: this.journal ? start : undefined,
 		};
-		// Apply hints to the aligned request slots without a second full projection.
-		for (const [entryId, slot] of projected.toolSlots) {
-			const hint = hints.get(entryId);
-			if (!hint && !slot.call) continue;
-			const header = hint ? `[#${slot.ordinal}] ${hint} ` : `[#${slot.ordinal}] `;
-			projected.messages[slot.index] = tagVisibleText(slot.source, header);
-		}
 		return projected.messages;
 	}
 
@@ -1072,7 +1115,16 @@ export class DynamiteRuntime {
 		lines.push(`store ${this.journal?.path ?? snapshot.path}`);
 		if (view.feedbackModel) {
 			const profile = feedbackFor(config, view.feedbackModel, this.agentDir);
-			lines.push(`tokenizer: ${profile.status} · trust usage: ${profile.trustUsage ? "yes" : "no"}`);
+			lines.push(`tokenizer: ${profile.status}`);
+			const m = this.measure(snapshot, view, config);
+			const band = m.radius === undefined ? "" : " · recent error band ±" + m.radius;
+			lines.push(`adaptive occupancy: ~${m.tokens} · ${m.state}${band}`);
+			if (m.reported !== undefined) {
+				const scale = m.gain === 1 ? "" : " · gain " + Number(m.gain.toFixed(4)) + "×";
+				const result = m.accepted === undefined ? "excluded" : "accepted " + m.accepted + scale;
+				lines.push(`last input sample: reported ${m.reported} · ${result}`);
+			}
+			lines.push(`local projection: ${m.material} · system/tools ~${m.fixed} · Pi estimate (diagnostic only) ${view.usage()?.tokens ?? "n/a"}`);
 		}
 		if (this.journal) {
 			const state = snapshot.state;
@@ -1097,7 +1149,7 @@ export class DynamiteRuntime {
 			`protected tail: last ${config.protectedTail.steps} steps || ${config.protectedTail.tokens} tokens · ${snapshot.protectedIds.size} entr(ies)`,
 		);
 		lines.push(
-			`accounting: prompt ${snapshot.accounting.lastPromptTokens ?? 0} tok · new work ${snapshot.accounting.newWorkTokens} tok · phase resets ${snapshot.accounting.phaseResets} · measured ${snapshot.accounting.measuredEntries}/estimated ${snapshot.accounting.estimatedEntries} entr(ies)`,
+			`raw accounting (diagnostic): prompt ${snapshot.accounting.lastPromptTokens ?? 0} tok · new work ${snapshot.accounting.newWorkTokens} tok · phase resets ${snapshot.accounting.phaseResets} · measured ${snapshot.accounting.measuredEntries}/estimated ${snapshot.accounting.estimatedEntries} entr(ies)`,
 		);
 		const lastTrigger = snapshot.state.cursor?.lastTrigger;
 		if (lastTrigger) {
@@ -1123,7 +1175,7 @@ export class DynamiteRuntime {
 		const snapshot = this.snapshot(view, config);
 		const committed = committedBlocks(snapshot);
 		const survey = surveyFor(snapshot, committed);
-		const usage = modelTransition(snapshot.state.lastAdmission, view.feedbackModel) ? undefined : view.usage();
+		const usage = this.measure(snapshot, view, config);
 		const runs = snapshot.state.runs;
 		const last = runs.at(-1);
 		const status: DynamiteStatus = {
@@ -1134,16 +1186,10 @@ export class DynamiteRuntime {
 			queue: { count: snapshot.state.pending.length, tokens: survey.queuedTokens },
 			compression: this.inFlight.has(snapshot.path) ? "in flight" : "idle",
 		};
-		// Occupancy is only meaningful once the host has reported a real window.
-		if (
-			usage?.tokens !== undefined &&
-			usage.percent !== undefined &&
-			usage.contextWindow !== undefined
-		)
+		if (usage.contextWindow && usage.tokens)
 			status.occupancy = {
-				tokens: usage.tokens,
-				percent: usage.percent,
-				contextWindow: usage.contextWindow,
+				tokens: usage.tokens, percent: usage.tokens * 100 / usage.contextWindow,
+				contextWindow: usage.contextWindow, state: usage.state, radius: usage.radius,
 			};
 		if (last)
 			status.lastRun = {
@@ -1223,7 +1269,9 @@ export class DynamiteRuntime {
 	private snapshot(view: HostView, config: DynamiteConfig, staged?: StoreRecord[]): Snapshot {
 		const session = view.session();
 		const journal = this.storage(session);
+		this.sizing = sizingFor(config, view, this.agentDir, this.sizing);
 		return buildSnapshot({
+			weight: retentionWeight(this.sizing, journal?.records ?? []),
 			records: staged?.length ? journal?.records.concat(staged) : journal?.records,
 			agentDir: this.base.agentDir,
 			session,
@@ -1336,10 +1384,10 @@ export class DynamiteRuntime {
 	private projectOnce(
 		snapshot: Snapshot,
 		messages: MessageLike[],
-		legacyTags?: ReadonlySet<string>,
+		legacy: LegacyDisplay,
 	): ProjectionOutcome {
 		return project({
-			legacyTags,
+			...legacy,
 			messages,
 			visible: snapshot.visible,
 			alignmentEntries: snapshot.alignmentEntries,
@@ -1480,6 +1528,7 @@ export class DynamiteRuntime {
 		survey: ReturnType<typeof surveyFor>,
 		policyReason?: NonNullable<CursorRecord["lastTrigger"]>["policyReason"],
 		stage?: StoreRecord[],
+		tokensBefore?: number,
 	): { changed: boolean; reducedTargets: QueueTarget[]; blockIds: number[] } {
 		const ready = candidateBlocks(snapshot);
 		const reduceTargets = selectTriggerTargets(survey.items);
@@ -1516,7 +1565,7 @@ export class DynamiteRuntime {
 			lastTrigger: {
 				cause,
 				...(policyReason ? { policyReason } : {}),
-				tokensBefore: modelTransition(snapshot.state.lastAdmission, view.feedbackModel) ? 0 : view.usage()?.tokens ?? 0,
+				tokensBefore: tokensBefore ?? this.measure(snapshot, view, this.config(view)).tokens,
 				appliedBlockIds: ready.map((block) => block.blockId),
 				...(appliedPairIds.length ? { appliedPairIds } : {}),
 			},

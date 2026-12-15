@@ -144,13 +144,13 @@ test("observed input is evidence on this endpoint and branch, with no hard cap o
 	send("second",160000,{window:159000});
 	send(" text".repeat(170000),170000);
 	f.reset();
-	assert.match(f.rt.info(f.host), /largest accepted input 170000/);
+	assert.match(f.rt.info(f.host), /largest reported input 170000/);
 	assert.match(f.rt.info(f.host), /last refusal.*160000.*159000/);
 	const branch = f.entries.pop();
 	f.reset();
-	assert.match(f.rt.info(f.host), /largest accepted input 155000/);
+	assert.match(f.rt.info(f.host), /largest reported input 155000/);
 	assert.doesNotMatch(f.rt.info(f.host), /last refusal/);
 	f.entries.push(branch);
 	f.host.endpoint = "https://other.invalid/v1";
-	assert.doesNotMatch(f.rt.info(f.host), /last refusal|largest accepted input|reported input 170000/);
+	assert.doesNotMatch(f.rt.info(f.host), /last refusal|largest reported input|reported input 170000/);
 });

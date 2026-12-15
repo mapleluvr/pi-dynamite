@@ -346,7 +346,7 @@ export function registerContinuations(
 		const refusal = sent && confirmedRefusal(sent, message);
 		const input = ok ? billedPromptTokens(message.usage) : refusal?.input;
 		const reported = input && Number.isSafeInteger(input) && input > 0 ? input : undefined;
-		const receipt = runtime.requestFinished(ok, reported, refusal);
+		const receipt = runtime.requestFinished(ok, reported, refusal, message);
 		if (!refusal || !receipt || ctx.signal?.aborted || receipt.atHostEntryId !== ctx.sessionManager.getLeafId()) return;
 		const branch = ctx.sessionManager.getBranch();
 		const stage = phase(branch);

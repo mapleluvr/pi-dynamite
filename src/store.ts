@@ -152,6 +152,8 @@ export type Admission = Anchored & {
 	type: "admission";
 	/** Missing on pre-slot journals: the request's own anchor then ends the legacy prefix. */
 	legacyTagsThrough?: string | null;
+	/** Length of the on-path applied list still using pre-upgrade call markers. */
+	legacyAppliedCount?: number;
 	request: string;
 	tokens?: number;
 	route?: string;
@@ -159,6 +161,8 @@ export type Admission = Anchored & {
 	outputLimit?: number;
 	reportedInput?: number;
 	reportedWindow?: number;
+	/** Derived evidence only; raw capacity counters above remain unchanged. */
+	meter?: import("./occupancy.ts").MeterReceipt;
 	outcome: "prepared" | "sent" | "rejected" | "unknown";
 };
 /** SQLite only. A stop receipt carries a fingerprint, never a copy of the prompt. */
@@ -190,6 +194,7 @@ export type StoreState = {
 	managed?: boolean;
 	/** Last on-path transport observation, including unconfirmed attempts. */
 	lastAdmission?: Admission;
+	legacyAppliedCount: number;
 	pairRecords: PairRecord[];
 	appliedPairIds: Set<string>;
 	header?: HeaderRecord;
@@ -657,6 +662,7 @@ export function foldRecords(
 ): StoreState {
 	const state: StoreState = {
 		prefix: new Map(),
+		legacyAppliedCount: 0,
 		retiredBlockIds: new Set(),
 		pairRecords: [],
 		appliedPairIds: new Set(),
@@ -668,7 +674,7 @@ export function foldRecords(
 		offPath: 0,
 	};
 
-	for (const record of records) {
+	for (const [index, record] of records.entries()) {
 		if (record.type === "dynamite-header") {
 			state.header = record;
 			continue;
@@ -684,6 +690,9 @@ export function foldRecords(
 		}
 		if (record.type === "admission") {
 			state.lastAdmission = record;
+			// Applied targets are append-only on this branch. A manual flush after
+			// the last old request must not inherit its Assistant placeholders.
+			state.legacyAppliedCount = record.legacyAppliedCount ?? state.applied.length;
 			if (record.outcome === "sent") state.managed = true;
 			continue;
 		}
@@ -718,6 +727,13 @@ export function foldRecords(
 						state.applied.push(target);
 				}
 			}
+			// A crash can leave only the prepared receipt, written just before
+			// its staged reductions in the same transaction.
+			const previous = records[index - 1];
+			if (
+				record.op === "apply" && previous?.type === "admission" && previous.outcome === "prepared" &&
+				previous.legacyAppliedCount === undefined && previous.atHostEntryId === record.atHostEntryId
+			) state.legacyAppliedCount = state.applied.length;
 			continue;
 		}
 		if (record.type === "cursor") {
