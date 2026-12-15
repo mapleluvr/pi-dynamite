@@ -51,6 +51,7 @@ export const PANEL_ABSOLUTE_TOKENS = [
 	"100000",
 	"150000",
 	"200000",
+	"250000",
 	"300000",
 	"500000",
 ];
@@ -170,7 +171,7 @@ export function panelCategories(config: DynamiteConfig): PanelCategory[] {
 	const tokensRow: PanelRow = {
 		id: "thresholdTokens",
 		label: "  · absolute tokens",
-		description: "Occupancy trigger in tokens (clamped to 80% of the window)",
+		description: "Fixed working target across models. Choose a preset or enter e.g. 225k.",
 		currentValue: threshold.mode === "tokens" ? String(threshold.tokens) : "",
 		kind: "choice",
 		values: PANEL_ABSOLUTE_TOKENS,
@@ -211,7 +212,7 @@ export function panelCategories(config: DynamiteConfig): PanelCategory[] {
 					id: "thresholdMode",
 					label: "Trigger threshold",
 					description:
-						"Occupancy is measured as a percentage of the window or in absolute tokens",
+						"Apply ready edits near a percentage of the window or a fixed token target",
 					currentValue: config.threshold.mode,
 					kind: "choice",
 					values: ["percentage", "tokens"],
@@ -546,12 +547,13 @@ export function applyPanelChange(
 				...config,
 				threshold: { mode: "percentage", percentage: positiveInt(value, id) },
 			};
-		case "thresholdTokens":
+		case "thresholdTokens": {
 			if (config.threshold.mode !== "tokens") return config;
-			return {
-				...config,
-				threshold: { mode: "tokens", tokens: positiveInt(value, id) },
-			};
+			const input = value.trim();
+			if (!/^\d+k?$/i.test(input)) throw new Error("Enter a positive token count, e.g. 225000 or 225k");
+			const tokens = positiveInt(input.replace(/k$/i, "000"), id);
+			return { ...config, threshold: { mode: "tokens", tokens } };
+		}
 		case "protectedSteps":
 			return {
 				...config,

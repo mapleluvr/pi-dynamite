@@ -234,7 +234,7 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 			async settings(picks) {
 				send("prompt", "/dynamite");
 				for (const [label, pick] of picks) {
-					const dialog = await until(e => e.method === "select");
+					const dialog = await until(e => e.method === "select" || e.method === "input");
 					assert.equal(dialog.title, label);
 					const value = pick?.(dialog.options);
 					child.stdin.write(JSON.stringify({
@@ -521,6 +521,47 @@ test("accepting the first setting keeps compression off, custom thresholds and r
 	assert.equal(after.tokenProfiles[0].imageReserveTokens, 4096);
 	assert.equal(f.rows.length, 0);
 	await pi.close();
+});
+
+test("Pi: set a fixed target, cancel or customize it, then reopen on a smaller model", async t => {
+	const f = await setup(t, responses, []);
+	const path = join(f.cwd, "agent/dynamite/config.json");
+	f.profile({ imageReserveTokens: 4096 }, { threshold: { mode: "percentage", percentage: 75 } });
+	const pi = await f.open();
+	const field = name => ["Dynamite settings", options => {
+		const found = options.find(o => o.includes(name));
+		assert.ok(found, name);
+		return found;
+	}];
+	const choose = value => options => {
+		assert.ok(options.includes(value), value);
+		return value;
+	};
+	const row = "  · absolute tokens";
+	const custom = "Fixed target in tokens (e.g. 225000 or 225k)";
+	await pi.settings([
+		field("Trigger threshold: percentage"), ["Trigger threshold", choose("tokens")],
+		field("absolute tokens: 200000"), [row, choose("250000")], ["Dynamite settings"],
+	]);
+	const saved = readFileSync(path, "utf8");
+	assert.deepEqual(JSON.parse(saved).threshold, { mode: "tokens", tokens: 250000 });
+	await pi.prompt("/ctx-info", "250,000 tokens");
+	const edit = value => pi.settings([
+		field("absolute tokens: 250000"), [row, choose("Custom…")], [custom, () => value], ["Dynamite settings"],
+	]);
+	await edit(undefined);
+	await edit("-12k");
+	assert.equal(readFileSync(path, "utf8"), saved);
+	await edit("225k");
+	assert.equal(JSON.parse(readFileSync(path, "utf8")).threshold.tokens, 225000);
+	await pi.close();
+	const again = await f.open();
+	await again.select("gpt-4o");
+	await again.prompt("/ctx-info", "225,000 tokens");
+	await again.prompt("/ctx-info --full", "working target: 225,000 tokens");
+	assert.equal(JSON.parse(readFileSync(path, "utf8")).tokenProfiles[0].imageReserveTokens, 4096);
+	assert.equal(f.rows.length, 0);
+	await again.close();
 });
 
 test("one Pi with no profiles switches between providers of the same model and back", async (t) => {

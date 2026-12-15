@@ -12,7 +12,7 @@ import type { ReduceTargetRecord, TriggerCause } from "./store.ts";
 /** Hard value until the queue accounting design lands. */
 export const QUEUE_THRESHOLD_TOKENS = 30000;
 
-/** Thresholds are clamped so a trigger always leaves headroom below the window. */
+/** Ceiling for percentage targets and window-based advice. */
 export const MAX_TRIGGER_PERCENTAGE = 80;
 
 /** A queued reduce target: a raw entry or a whole compaction block. */
@@ -28,6 +28,22 @@ export type QueueItemState = {
 export type OccupancyThreshold =
 	| { mode: "percentage"; percentage: number }
 	| { mode: "tokens"; tokens: number };
+
+/** The shared planner treats an optional window as authority to cap targets
+ * at 80% and expedite ready work at 90%. Use its token-only mode when the
+ * catalog window conflicts with the operator's fixed target. Keep the real
+ * window for metering, status and transport. */
+export function plannerWindow(threshold: OccupancyThreshold, window: number | undefined) {
+	if (threshold.mode === "tokens" && window !== undefined &&
+		threshold.tokens > Math.floor(window * (MAX_TRIGGER_PERCENTAGE / 100))) return undefined;
+	return window;
+}
+
+export function workingTargetLabel(threshold: OccupancyThreshold) {
+	return threshold.mode === "tokens"
+		? threshold.tokens.toLocaleString("en-US") + " tokens"
+		: Math.min(threshold.percentage, MAX_TRIGGER_PERCENTAGE) + "% of window";
+}
 
 export type ContextUsageLike = {
 	tokens?: number;
@@ -127,12 +143,7 @@ function occupancyState(
 		};
 	}
 
-	const limit = window
-		? Math.min(
-				threshold.tokens,
-				Math.floor(window * (MAX_TRIGGER_PERCENTAGE / 100)),
-			)
-		: threshold.tokens;
+	const limit = threshold.tokens;
 	if (used === undefined)
 		return { description: `tokens unavailable (limit ${limit})` };
 	return { fired: used >= limit, description: `${used} / ${limit} tokens` };

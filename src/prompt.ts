@@ -2,6 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { DynamiteConfig } from "./config.ts";
 import type { DynamiteStatus } from "./runtime.ts";
 import { statusRows } from "./panel.ts";
+import { workingTargetLabel } from "./queue.ts";
 
 export type Palette = Pick<ExtensionContext["ui"]["theme"], "fg">;
 
@@ -22,16 +23,11 @@ export function contextSummary(
 	theme?: Palette,
 	counter?: string,
 ) {
-	const settings = config.threshold;
-	const target =
-		settings.mode === "percentage"
-			? settings.percentage + "% of window"
-			: settings.tokens.toLocaleString("en-US") + " tokens";
 	const values = Object.fromEntries(statusRows(status).map((row) => [row.id, row.currentValue]));
 	const rows: [string, string][] = [
 		["Occupancy", values.occupancy],
 		...(status.occupancy?.state ? [["Calibration", status.occupancy.state] as [string, string]] : []),
-		["Target", target],
+		["Target", workingTargetLabel(config.threshold)],
 		["Reduce", values.queue],
 		["Summaries", values.blocks],
 		["Compression", status.compression === "idle" && !config.autoCompress ? "Auto off" : status.compression],

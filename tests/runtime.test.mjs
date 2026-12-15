@@ -349,6 +349,41 @@ test("ready work stays visible below target across volume, age and reopen; press
   await next.shutdown();
 });
 
+for (const contextWindow of [272000, 1048576, 128000]) {
+  test("a fixed target controls the actual queue and pressure at window " + contextWindow, async () => {
+    const { runtime, agentDir, view, storePath, entries } = setup();
+    view.contextWindow = contextWindow;
+    writeConfig(agentDir, { enabled: true, threshold: { mode: "tokens", tokens: 250000 },
+      protectedTail: { steps: 1, tokens: 1 } });
+    await runtime.reduce([{ kind: "message", ordinal: 1 }], "user", view);
+    const project = () => texts(runtime.onContext(entries.map(e => e.message), view));
+    const extend = n => entries.push(message("m" + entries.length, entries.at(-1).id, "user", "work".repeat(n)));
+    // Measure one user message frame. No growth samples or large margin-saving batch.
+    const used = () => runtime.status(view).occupancy.tokens;
+    const start = used();
+    extend(1);
+    const frame = used() - start - 1;
+    for (const n of [218000, 246000]) {
+      extend(n - used() - frame);
+      assert.equal(used(), n);
+      assert.match(project()[0], /first question/);
+    }
+    assert.equal(runtime.status(view).occupancy.contextWindow, contextWindow);
+    extend(250000 - used() - frame);
+    assert.equal(runtime.status(view).occupancy.tokens, 250000);
+    assert.equal(project()[0], "[#1 omitted]");
+    assert.deepEqual(readRecords(storePath).filter(r => r.type === "cursor").map(r => r.lastTrigger.policyReason), ["pressure"]);
+    const call = message("call", entries.at(-1).id, "assistant", "");
+    Object.assign(call.message, { stopReason: "toolUse",
+      content: [{ type: "toolCall", id: "read1", name: "read", arguments: { path: "next" } }] });
+    const result = message("more", call.id, "toolResult", "more".repeat(3000));
+    Object.assign(result.message, { toolCallId: "read1", toolName: "read", isError: false });
+    entries.push(call, result);
+    assert.match(project().at(-1).slice(0, 500), /pressure;.*\/ 250000;/);
+    await runtime.shutdown();
+  });
+}
+
 test("unknown occupancy fallback ages by successful requests, never by repeated projections", async () => {
   const entries = conversation();
   entries[0].message.content[0].text = "payload".repeat(100);

@@ -144,15 +144,17 @@ test("occupancy percentage fires first and is clamped at the cap", () => {
 	assert.match(clamped.reason, new RegExp(`${MAX_TRIGGER_PERCENTAGE}%`));
 });
 
-test("absolute token threshold is clamped by the context window", () => {
-	const decision = evaluateTrigger({
-		usage: { tokens: 85000, contextWindow: 100000 },
-		occupancy: { mode: "tokens", tokens: 200000 },
-		queuedTokens: 0,
-	});
-	assert.equal(decision.trigger, true);
-	assert.equal(decision.cause, "occupancy");
-	assert.match(decision.details.occupancy, new RegExp(String(80000)));
+test("a fixed token target stays exact across catalog windows and missing window metadata", () => {
+	for (const contextWindow of [128000, 272000, 1048576, undefined]) {
+		const check = tokens => evaluateTrigger({
+			usage: { tokens, contextWindow },
+			occupancy: { mode: "tokens", tokens: 250000 },
+			queuedTokens: QUEUE_THRESHOLD_TOKENS,
+		});
+		assert.equal(check(249999).trigger, false);
+		assert.equal(check(250000).cause, "occupancy");
+		assert.equal(check(250000).details.occupancy, "250000 / 250000 tokens");
+	}
 });
 
 test("reduce queue threshold only substitutes for unavailable occupancy", () => {

@@ -157,6 +157,13 @@ async function choosePanelValue(
 		// An empty selection clears the chain; the panel renders it as `(none)`.
 		return picked.join(", ");
 	}
+	if (row.id === "thresholdTokens" && row.values) {
+		const custom = "Custom…";
+		const value = await choose([...row.values, custom]);
+		if (value !== custom) return value;
+		const input = await ctx.ui.input("Fixed target in tokens (e.g. 225000 or 225k)", row.currentValue);
+		return input?.trim() || undefined;
+	}
 	if (row.values) return choose(row.values);
 	return ctx.ui.input(
 		row.label,
