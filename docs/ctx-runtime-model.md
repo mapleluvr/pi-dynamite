@@ -41,36 +41,35 @@ Use only returned source handles and entry IDs. Pass `nextOffset` as `offset` wi
 
 ### Route capabilities
 
-Use `/ctx-check` after selecting a model or editing `dynamite/config.json`. This is a local assessment. It reports `READY`, `CONDITIONAL`, or a blocking reason (e.g. `PROTOCOL`); a supported converter still has to check the actual outgoing body. The plugin checks on session start, model selection and request preparation. It suppresses repeated automatic notices for the same capabilities. Keep a single context manager: Pi lets later extensions change an already checked request.
+`/ctx-check` shows the current model's local capabilities without making a request. The terminal shows a metering card; plain diagnostics report `READY`, `CONDITIONAL` or a blocking reason (e.g. `PROTOCOL`). The adapter still checks the actual outgoing body. The plugin checks on session start, model selection and request preparation. It suppresses repeated automatic notices for the same capabilities. Keep a single context manager: Pi lets later extensions change an already checked request.
 
-The following exact provider, API and base URL combinations (optional trailing slash) default to an 8,192-token reserve per inline image. Signed routes can separately reserve the issuing assistant's positive output usage. These defaults leave Usage Delta and capacity calibration off. A compatible URL, API or model name on its own confers neither allowance.
+Defaults follow the supported request format, including on compatible and self-hosted endpoints. Changing provider requires no new profile. A reserve estimates the size of material already present in this request. Usage Delta and capacity calibration remain opt-in.
 
-| Pi provider | Pi API | Base URL | Signed output reserve |
-| --- | --- | --- | --- |
-| `openai` | `openai-completions` | `https://api.openai.com/v1` | None |
-| `openai` | `openai-responses` | `https://api.openai.com/v1` | Encrypted item |
-| `openai-codex` | `openai-codex-responses` | `https://chatgpt.com/backend-api` | Encrypted item |
-| `anthropic` | `anthropic-messages` | `https://api.anthropic.com` | Thinking signature or redacted block |
-| `google` | `google-generative-ai` | `https://generativelanguage.googleapis.com/v1beta` | Thought signature on text, thinking or a call |
+| Pi API | Signed output reserve | Inline image reserve |
+| --- | --- | ---: |
+| `openai-completions` | Not applicable | 8,192 |
+| `openai-responses`, `openai-codex-responses` | Matched encrypted item | 8,192 |
+| `anthropic-messages` | Thinking signature or redacted block | 8,192 |
+| `google-generative-ai` | Thought signature on text, thinking or a call | 8,192 |
 
 This table selects a local measurement policy. Your account, model permissions, exact tokenizer and server limits are separate. Without an encoder Dynamite estimates text conservatively in bytes. A takeover or explicit input cap can still require an encoder. A profile must use the actual Pi provider, model ID and API used by the selected route.
 
 Use **Model metering** in `/dynamite`, or go directly to `/dynamite route`. The chooser names the active provider, model and API. A change to that selection or its endpoint while choosing invalidates the edit. **Use output reserve** sets `trustReasoningOutput: true`; **Pause on signed reasoning** sets it to false. Chat Completions has no such reserve. **Image reserve** sets the per-image planning allowance. **Default** removes only the selected override. Saving a preference leaves the task paused for explicit continuation. A provider name reused with a different base URL still shares stored preferences for that same triple: use distinct provider IDs for distinct trust decisions.
 
-For a **verified** compatible route, merge an exact profile into `tokenProfiles`, replacing the example names and reserve with values appropriate to the endpoint:
+For example, to use a smaller image allowance and pause on signed reasoning for one route with unreliable output counts, merge this entry into `tokenProfiles` using that route's actual identity:
 
 ```json
 {
   "tokenProfiles": [{
     "provider": "example", "model": "verified-model", "api": "openai-responses",
-    "trustReasoningOutput": true, "trustUsage": false, "imageReserveTokens": 8192
+    "trustReasoningOutput": false, "imageReserveTokens": 4096
   }]
 }
 ```
 
-- `trustReasoningOutput` governs the signed output reserve. When omitted, explicit `trustUsage` supplies its default, then the native route rule applies. A signature must match the projected block on the issuing provider, model and API with original output usage. For Gemini calls this includes the name, arguments and ID when present. Anthropic and Gemini can pack multiple signed parts together; reserve the largest matching allowance once per message. Responses and Codex verify each encrypted item's signature, then charge the issuing Assistant reply **once**, even when it produced several items. Use a positive reasoning count up to total output. When the breakdown is absent, zero or invalid, use total output less matched visible text and tool arguments, crediting at most their original size. Count request framing and added material separately. A missing or ambiguous signature binding still pauses. Plain `reasoning_text` and summaries with an empty encrypted field use ordinary text sizing.
-- `trustUsage: true` separately enables trusted request-growth feedback and the planner's input evidence. It does not configure an input ceiling. Model-ID tokenizer lookup never opts a route into either trust policy.
-- `imageReserveTokens` is a local planning allowance per inline PNG, JPEG, WebP or GIF. Image cost can vary by route, dimensions and detail. A remote reference or unsupported media shape cannot be priced by this setting. History Cut needs a working encoder.
+- `trustReasoningOutput` governs the signed output reserve. It defaults to Reserve even when `trustUsage` is explicitly false. An explicit `trustReasoningOutput: false` still pauses, including with `trustUsage: true`. A signature must match the projected block on the issuing provider, model and API with original output usage. For Gemini calls this includes the name, arguments and ID when present. Anthropic and Gemini can pack multiple signed parts together; reserve the largest matching allowance once per message. Responses and Codex verify each encrypted item's signature, then charge the issuing Assistant reply **once**, even when it produced several items. Use a positive reasoning count up to total output. When the breakdown is absent, zero or invalid, use total output less matched visible text and tool arguments, crediting at most their original size. Count request framing and added material separately. A missing or ambiguous signature binding still pauses. Plain `reasoning_text` and summaries with an empty encrypted field use ordinary text sizing.
+- `trustUsage: true` separately enables trusted request-growth feedback and the planner's input evidence. It does not configure an input ceiling. Model-ID tokenizer lookup selects a text counter independently.
+- `imageReserveTokens` sets a positive token allowance per inline PNG, JPEG, WebP or GIF (default 8,192). Select **Pause on inline images** or set `"imageReserveTokens": "pause"` to stop for review instead. Image cost can vary by route, dimensions and detail. A remote reference or unsupported media shape cannot be priced by this setting. History Cut needs a working encoder.
 
 An invalid profile pauses its own route with `PROFILE`. Valid profiles keep their explicit caps and opt-outs. An unreadable configuration or an entry without a route identity pauses all managed main requests. Fix the indicated `dynamite/config.json` field, check `/ctx-check`, then continue a confirmed pending task once. Ordinary panel edits will not overwrite a partially decoded profile list. A confirmed reset replaces the entire file.
 
@@ -101,7 +100,7 @@ For OpenAI Responses and Chat Completions, a single observed HTTP 400 or 422 wit
 
 - When the error gives a consistent window, total, message size and completion budget matching the request, retry **once** with output set to the reported window minus the reported input, provided at least 4,096 tokens remain. This is an output adjustment on a rejected request only. Preserve the input and check the full route and payload fingerprints before changing the one output field. A hidden control starts the retry; it is excluded from model context. A queued message, branch change or competing continuation prevents automatic recovery. The next ordinary request uses Pi's own output setting.
 - An input-only error, missing numbers or a second rejection leaves a confirmed `PROVIDER_LIMIT` pause. Check `/ctx-check`, choose another model or explicitly authorize a cut, then continue. A cut uses the smaller of the normal target and 90% of the refused estimate, scaled down when the reported input exceeds the reported window. This one-shot goal only applies to an authorized cut. The original Session and completed tools stay available.
-- On upgrade, a saved local `CAPACITY` pause can continue on the same route with no change to the catalog or working target. Explicit caps, transcript checks and permissions still apply.
+- On upgrade, a saved local `CAPACITY` pause can continue on the same route with no change to the catalog or working target. A saved `REASONING` or `MEDIA` pause can likewise use the new defaults. Reopen the original Session, check `/ctx-check` and use `/ctx-continue` once. The request is checked again with the saved tool results. Explicit caps, transcript checks and permissions still apply.
 
 ### Continuing a stopped task
 
@@ -227,16 +226,18 @@ Observations can accumulate. A limit remains worth reporting even if another req
 
 ## 5. Defaults and configuration
 
-The default file is `<Pi agent directory>/dynamite/config.json`, where the agent directory comes from Pi's `getAgentDir()` API.
+The optional settings file is `<Pi agent directory>/dynamite/config.json`, where the agent directory comes from Pi's `getAgentDir()` API. Reading defaults and changing providers do not create it. See [route capabilities](#route-capabilities) for metering overrides.
 
 | Setting | Default | Constraint / meaning |
 | --- | ---: | --- |
 | `enabled` | `true` | Disable to leave the request untouched. |
 | `workerPolicy` | `inherit` | Register the extension for local Pi workers at parent Session start. `manual` leaves selection to the host; invalid values warn and select manual. Reopen the parent after changing this policy. |
-| `autoCompress` | `false` | Opt-in background summarization. |
+| `reviewTools` | `true` | Suggest eligible materials to the model when reduction is available. |
+| `showTokenHints` | `true` | Show size labels independently of review reminders. |
+| `autoCompress` | `false` | Opt-in Dynamite background summarization. Pi's Auto-compact is separate. |
 | Occupancy threshold | 65% | Percentage mode; clamped to 80%. |
-| `protectedTail.steps` | 10 | Recent agentic steps; minimum 2. |
-| `protectedTail.tokens` | 20,000 | Recent estimated/measured prompt tokens; either tail rule protects. |
+| `protectedTail.steps` | 5 | Recent agentic steps; minimum 2. |
+| `protectedTail.tokens` | 10,000 | Recent estimated/measured prompt tokens; either tail rule protects. |
 | `compressionWindowTokens` | 20,000 | Minimum worthwhile raw window. |
 | `compressionMaxWindowTokens` | 60,000 | Maximum window, except for one oversized atomic step. |
 | `compressionContextSteps` | 4 | Assistant steps of earlier, already-compressed context sent before the target; 0 sends the target alone. |
@@ -248,7 +249,9 @@ The default file is `<Pi agent directory>/dynamite/config.json`, where the agent
 | `compressionThinkingLevel` | unset | Optional Pi thinking level (`off` through `max`); when using the session model, unset inherits the active session level. |
 | `queueThresholdTokens` | 30,000 | Volume fallback when occupancy is unknown; caps the sustained pressure batch threshold. |
 
-`/dynamite` opens a two-pane settings panel in TUI hosts: categories on the left, that category's fields and current values on the right. Settings are grouped into General, Trigger, Protected tail, Compression window, Compressor, and Status & actions. The panel is a Pi custom component, so it is TUI-only; RPC, JSON, and print hosts keep the plain select/input dialog path, and a UI-less execution reports the configuration path instead of rendering a terminal component.
+By default, an item becomes eligible for review only after it leaves **both** the newest five steps and the most recent 10,000 tokens. The working threshold governs when ready edits apply. Saved `protectedTail` values take precedence on upgrade. To keep the previous, longer protection, select **Protected tail** in `/dynamite` and set 10 steps and 20,000 tokens.
+
+Ordinary choice dialogs highlight **Keep** first, even for custom values outside the preset list. Accepting it leaves the file untouched. `/dynamite` opens a two-pane settings panel in TUI hosts: categories on the left, that category's fields and current values on the right. Settings are grouped into General, Model metering, Trigger, Protected tail, Compression window, Compressor, and Status & actions. The panel is a Pi custom component, so it is TUI-only; RPC, JSON, and print hosts keep the plain select/input dialog path, and a UI-less execution reports the configuration path instead of rendering a terminal component.
 
 The panel is I/O-free and reports a semantic outcome plus its own state; the command loop closes it before opening any value dialog and reopens it at that state, so a change lands the user back on the same category and field. Focus is signalled textually (`>` selected and focused, `*` selected in the other pane), never by color alone. The footer is built from Pi's injected keybindings, so it shows the user's real bindings. `/` searches every field and jumps to it. The inactive threshold row is marked `(inactive)` rather than showing a blank value, because an empty value alone reads as unset.
 

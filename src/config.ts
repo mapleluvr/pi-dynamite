@@ -3,7 +3,7 @@
  *
  * Lives in `<Pi agent directory>/dynamite/config.json` next to the per-session
  * stores. Defaults mirror docs/ctx-runtime-model.md: occupancy threshold 65%
- * (clamped at 80%), protected tail 10 steps || 20000 tokens (the unit is the
+ * (clamped at 80%), protected tail 5 steps || 10000 tokens (the unit is the
  * agentic step), queue threshold 30000 tokens measured from billed usage.
  */
 
@@ -24,12 +24,12 @@ export type TokenProfile = {
 	model: string;
 	api: string;
 	trustUsage?: boolean;
-	/** Bind signed Responses reasoning to its own assistant output only. */
+	/** Reserve matching signed replies by default, independently of Usage Delta. */
 	trustReasoningOutput?: boolean;
 	/** Operator-defined input cap measured in the configured wire metric, independent of max output. */
 	hardInputTokens?: number;
 	/** Conservative local allowance per inline image. Never evidence for an automatic cut. */
-	imageReserveTokens?: number;
+	imageReserveTokens?: number | "pause";
 	encoding?: TokenizerFamily | "estimate";
 };
 
@@ -220,7 +220,7 @@ export function normalizeConfig(raw: unknown): {
 				const route = { provider, model, api };
 				if ((trustUsage !== undefined && typeof trustUsage !== "boolean") ||
 					(trustReasoningOutput !== undefined && typeof trustReasoningOutput !== "boolean") ||
-					(imageReserveTokens !== undefined && asPositiveInt(imageReserveTokens) === undefined) ||
+					(imageReserveTokens !== undefined && imageReserveTokens !== "pause" && asPositiveInt(imageReserveTokens) === undefined) ||
 					(hardInputTokens !== undefined && (asPositiveInt(hardInputTokens) === undefined || !isFamily(encoding))) ||
 					(encoding !== undefined && encoding !== "estimate" && !isFamily(encoding))) {
 					invalid(field, route);

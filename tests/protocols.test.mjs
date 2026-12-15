@@ -420,16 +420,19 @@ test("replacing old user text at the wire boundary prevents a cut", async (t) =>
 		(e) => e.code === "MAPPING",
 	);
 });
-test("native defaults depend on exact provider and endpoint, never API name alone", () => {
+test("supported APIs reserve locally on both native and custom endpoints without enabling Usage Delta", () => {
 	for (const [api, baseUrl] of [
 		[claude, "https://api.anthropic.com"],
 		[codex, "https://chatgpt.com/backend-api"],
 		[google, "https://generativelanguage.googleapis.com/v1beta"],
 	]) {
 		const r = { ...model(api), baseUrl };
-		assert.equal(routePolicy({}, r).images, 8192);
-		assert.equal(routePolicy({}, r).billing, false);
-		assert.equal(routePolicy({}, { ...r, baseUrl: baseUrl + ".invalid" }).images, undefined);
+		for (const route of [r, { ...r, baseUrl: baseUrl + ".invalid" }, { ...r, provider: "relay" }]) {
+			const p = routePolicy({}, route);
+			assert.equal(p.images, 8192);
+			assert.equal(p.output, true);
+			assert.equal(p.billing, false);
+		}
 	}
 });
 test("new APIs include system and nested tool definitions, output cap, no remote references", async (t) => {

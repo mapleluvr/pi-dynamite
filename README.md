@@ -2,9 +2,9 @@
 
 A Pi Coding Agent extension that projects an append-only session into a smaller request context. It combines Agent-selected edits, a stable displayed prefix and provider feedback on request size. Asynchronous summarization is optional. The original session transcript is not rewritten.
 
-**Use one context manager.** Disable Magic Context and any competing automatic compaction or projection. Load Dynamite after other request editors. Pi gives extensions sequential hooks: another extension can still enlarge or rewrite a request after Dynamite checks it. Pi cannot guarantee the final payload or a hard safety boundary here. Prefer the Pakka host when you need stronger control of the request path.
+**Use one context manager.** Disable Magic Context and competing projections. In Pi 1.10, turn **`/settings` → Auto-compact → `false`** if you want Dynamite alone to manage history. Pi can otherwise request its own summary even when Dynamite’s **Async compression** is off. Load Dynamite after other request editors. Pi gives extensions sequential hooks: another extension can still enlarge or rewrite a request after Dynamite checks it. Pi cannot guarantee the final payload or a hard safety boundary here. Prefer the Pakka host when you need stronger control of the request path.
 
-**Compatibility:** Pi can switch between OpenAI Responses, Chat Completions, Codex Responses, Anthropic Messages and Google Generative AI in the same Session. Dynamite checks the full history available at Pi's request hook. Run `/ctx-check` after changing models. See [supported routes and measurement](docs/ctx-runtime-model.md#route-capabilities) and [what to do if history cannot be mapped](docs/ctx-runtime-model.md#changing-protocols). The optional [Pakka workspace trial launcher](docs/pakka-trial.md) runs an isolated Pi profile; it has the same Pi host boundary.
+**Compatibility:** Pi can switch between OpenAI Responses, Chat Completions, Codex Responses, Anthropic Messages and Google Generative AI in the same Session. Dynamite checks the full history available at Pi's request hook. Use `/ctx-check` to inspect the active model when needed. See [supported routes and measurement](docs/ctx-runtime-model.md#route-capabilities) and [what to do if history cannot be mapped](docs/ctx-runtime-model.md#changing-protocols). The optional [Pakka workspace trial launcher](docs/pakka-trial.md) runs an isolated Pi profile; it has the same Pi host boundary.
 
 ## Install
 
@@ -56,7 +56,9 @@ Install both as normal Pi packages in the same profile. Run `/ctx-check` in the 
 
 ## Continuing on another model
 
-Use Pi's `/model` normally. A model change lets ready edits take effect and refreshes sizing. Your existing call results stay in the Session even when the new API needs different call IDs, image layout or reasoning history. Switching API does not grant access to a different Session.
+Use Pi's `/model` normally, including when switching providers for the same model. Supported routes work without a per-provider setup step. Dynamite reserves matching signed replies using their reported output usage and allows 8,192 tokens per inline image for planning. Chat Completions needs no signed reserve. Usage Delta stays off unless enabled separately. Your explicit choices, including **Pause**, apply only to the matching provider, model and API.
+
+A model change lets ready edits take effect and refreshes sizing. Your existing call results stay in the Session even when the new API needs different call IDs, image layout or reasoning history. Switching API does not grant access to a different Session.
 
 If a switch reports `MAPPING`, try the original route first. For example, a target without call IDs can make two parallel reads indistinguishable when results came back in reverse order. Inspect `/ctx-check`; use `/ctx-continue` only with a confirmed pending task. For history managed by another plugin, prefer a new Session and `/ctx-dig [topic]`.
 
@@ -64,7 +66,9 @@ If a switch reports `MAPPING`, try the original route first. For example, a targ
 
 ## Input capacity and recovery
 
-Your working threshold determines **when to apply edits**. Pi chooses the requested maximum output. For example, a 272k window and 128k maximum output allow Dynamite to send a 150k estimated input unchanged and let the provider decide. Only set `hardInputTokens` if you want an explicit local ceiling. See `/ctx-info --full` for the last estimate, reported input, largest accepted input and most recent capacity refusal on this branch and endpoint.
+Dynamite protects the last **5 steps** and the most recent **10,000 tokens** by default. The Agent can queue edits earlier. They take effect only after the material leaves both ranges. Adjust either value under `/dynamite` → **Protected tail**. Saved settings carry over on upgrade.
+
+Your working threshold (65% by default) determines **when to apply edits**. Pi chooses the requested maximum output. For example, a 272k window and 128k maximum output allow Dynamite to send a 150k estimated input unchanged and let the provider decide. Only set `hardInputTokens` if you want an explicit local ceiling. See `/ctx-info --full` for the last estimate, reported input, largest accepted input and most recent capacity refusal on this branch and endpoint.
 
 - **Upgrading from a `CAPACITY` pause:** reopen the original Session and run `/ctx-continue` once. You can leave the model's maximum output and working threshold in place.
 - **Provider refusal:** on a recognized OpenAI Responses or Chat Completions joint-limit error, Dynamite can retry the same input once with less output. If `PROVIDER_LIMIT` remains, switch to a larger model via `/model` or review `/ctx-takeover cut`, then use `/ctx-continue`. See [recovery conditions](docs/ctx-runtime-model.md#provider-capacity-feedback).
@@ -75,7 +79,7 @@ Your working threshold determines **when to apply edits**. Pi chooses the reques
 If Pi has already read the file, **keep the result and continue the same task**:
 
 1. Run `/ctx-check`. It reports local capabilities and any pending step without calling a model.
-2. Open `/dynamite route` (or **Model metering** in `/dynamite`). For `REASONING`, choose **Signed reasoning → Use output reserve** only if this route reports reliable output counts. For `MEDIA`, choose an appropriate **Image reserve** in tokens per image. Exit with Esc and recheck with `/ctx-check`. You can also switch with `/model`. [Route policy and JSON example](docs/ctx-runtime-model.md#route-capabilities).
+2. After upgrading from an older `REASONING` or `MEDIA` pause, the defaults may already cover the saved result. If you explicitly selected **Pause**, use `/dynamite route` → **Signed reasoning** or **Image reserve** → **Default** to clear just that override. If a signature or output count is missing, or the media format is unsupported, check the source or switch with `/model`. [Route policy and JSON example](docs/ctx-runtime-model.md#route-capabilities).
 3. When a pending input or continuation is confirmed, run `/ctx-continue` once. Leave the original prompt in place. Dynamite asks Pi to start a real model turn with the existing evidence. To drop the task instead, use `/ctx-cancel`. Check the effects of earlier tools separately.
 
 A saved Session can be reopened with the same profile. If an older version showed `[CHANGED]` after a tool call, update and reopen the original Session with `/resume`. Extension storage such as a pi-pretty-tui footer no longer invalidates a pause. If `[CHANGED]` persists, inspect the branch; even a hidden message can change the task. An unknown delivery outcome or a changed branch requires inspection. A command cannot turn an ambiguous request into a safe retry. [Recovery rules and CLI signals](docs/ctx-runtime-model.md#continuing-a-stopped-task).
@@ -130,7 +134,7 @@ Switching models assumes a cold prompt cache. The first request can apply ready 
 - The extension uses a Session SQLite journal under the selected profile's `dynamite/` directory. A compatible old Dynamite sidecar is imported read-only. Preserve the original profile and transcript.
 - An unaligned request pauses at the provider boundary. A permitted History Cut leaves a search marker in the outgoing history.
 
-The default configuration is created at `~/.pi/agent/dynamite/config.json` (or under the active Pi agent directory). Values and constraints are documented in [docs/ctx-runtime-model.md](docs/ctx-runtime-model.md).
+Dynamite uses built-in defaults until you save a setting or supply `~/.pi/agent/dynamite/config.json` (under the active Pi agent directory). Values and constraints are documented in [docs/ctx-runtime-model.md](docs/ctx-runtime-model.md).
 
 ## Development
 

@@ -71,13 +71,16 @@ function run(t, route, profile, output = 125, wire = rs) {
 	f.rt.admit(f.host, { model: route.model, input }, route);
 	return f.rt.lastEstimate;
 }
-test("native Responses output covers only its signed item, independent of billing policy", (t) => {
+test("Responses reserves only the issuing output across providers, independent of Usage Delta", (t) => {
 	const measured = run(t, route);
 	assert(measured > 125 && measured < 600);
 	assert.equal(feedbackFor({}, route).trustUsage, undefined);
-	assert.throws(() => run(t, proxy), /trusted output/);
-	assert.throws(() => run(t, route, { trustReasoningOutput: false, trustUsage: true }), /trusted output/);
-	assert.throws(() => run(t, route, undefined, 0), /trusted output/);
+	assert.equal(run(t, proxy), measured);
+	assert.equal(run(t, route, { trustUsage: false }), measured);
+	assert.equal(run(t, proxy, { trustUsage: false }), measured);
+	assert.throws(() => run(t, proxy, { trustReasoningOutput: false }), /Signed reasoning paused/);
+	assert.throws(() => run(t, route, { trustReasoningOutput: false, trustUsage: true }), /Signed reasoning paused/);
+	assert.throws(() => run(t, route, undefined, 0), /missing output count/);
 	assert.throws(() => run(t, route, undefined, 100, { ...rs, id: "other" }), /signature/);
 	assert.equal(run(t, proxy, { trustReasoningOutput: true }), measured);
 	assert.throws(() => run(t, route, undefined, 125, { ...rs, encrypted_content: "different" }), /signature/);
@@ -144,7 +147,7 @@ for (const api of ["openai-completions", "openai-responses"])
 		(t) => {
 			const f = fixture();
 			t.after(() => f.rt.shutdown());
-			const active = { ...route, api };
+			const active = { ...proxy, provider: "custom", api };
 			f.host.feedbackModel = active;
 			f.add("user", "task");
 			const send = (
@@ -172,5 +175,7 @@ for (const api of ["openai-completions", "openai-responses"])
 			assert.throws(() => send(1, "data:image/svg+xml;base64,AAAA"), /media/);
 			writeConfig(f.agentDir, { ...f.cfg, tokenProfiles: [{ ...active, imageReserveTokens: 2300 }] });
 			assert.equal(send(2) - send(1), 2300);
+			writeConfig(f.agentDir, { ...f.cfg, tokenProfiles: [{ ...active, imageReserveTokens: "pause" }] });
+			assert.throws(() => send(1), e => e.code === "MEDIA");
 		},
 	);

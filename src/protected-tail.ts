@@ -46,8 +46,8 @@ export type ProtectedResult = {
  * literal — flattened into summary text it could orphan a tool result.
  */
 export const DEFAULT_PROTECTED_TAIL: ProtectedConfig = {
-	steps: 10,
-	tokens: 20000,
+	steps: 5,
+	tokens: 10000,
 };
 
 /** Clamps a config so the tail can never protect less than the floor. */

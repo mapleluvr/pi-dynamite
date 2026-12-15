@@ -80,6 +80,18 @@ test("distinguish a provider refusal from an unsent request and recover a legacy
 	}
 });
 
+test("a pending reasoning pause never points to an unavailable control after a switch to Chat", () => {
+	const route = { provider: "relay", model: "gpt-4o", api: "openai-completions", contextWindow: 128000, maxTokens: 4096 };
+	const chat = routePolicy({}, route);
+	const text = pauseNotice("REASONING", "continuation", chat, undefined, ["read"]);
+	assert.doesNotMatch(text, /Signed reasoning|\/dynamite route/);
+	assert.match(text, /Saved results: read.*\n.*[Cc]ontinue/);
+	const signed = { ...route, api: "openai-responses" };
+	const pause = routePolicy({ tokenProfiles: [{ ...signed, trustReasoningOutput: false }] }, signed);
+	assert.match(pauseNotice("REASONING", "continuation", pause), /Signed reasoning → Default/);
+	assert.match(pauseNotice("REASONING", "continuation", routePolicy({}, signed), "unmatched"), /signature/);
+});
+
 test("Passive hint only once per asset, leaves before work, skips non-interactive hosts", async (t) => {
 	const f = fixture(t),
 		ui = f.init();

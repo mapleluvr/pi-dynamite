@@ -38,25 +38,15 @@ export class AdmissionError extends Error {
 	}
 }
 
-// No network lookup. An OpenAI-compatible API or a familiar model ID alone
-// says nothing about an endpoint's accounting. Do not log URLs/credentials.
+// Local planning allowance per inline image. Usage Delta and input caps
+// require separate, exact-route choices.
+export const DEFAULT_IMAGE_RESERVE = 8192;
 export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: string) {
 	const matches = config.tokenProfiles?.filter(
 		(p) => p.provider === route.provider && p.model === route.model && p.api === route.api,
 	);
 	const profile = matches?.length === 1 ? matches[0] : undefined;
-	const url = route.baseUrl?.replace(/\/$/, "");
-	const native =
-		(route.provider === "openai" &&
-			url === "https://api.openai.com/v1" &&
-			(route.api === chat || route.api === "openai-responses")) ||
-		(route.provider === "openai-codex" &&
-			route.api === "openai-codex-responses" &&
-			url === "https://chatgpt.com/backend-api") ||
-		(route.provider === "anthropic" && route.api === anthropic && url === "https://api.anthropic.com") ||
-		(route.provider === "google" &&
-			route.api === google &&
-			url === "https://generativelanguage.googleapis.com/v1beta");
+	const image = profile?.imageReserveTokens;
 	const supported = !!historyField(route.api);
 	const invalid = config.profileErrors?.find(({ route: p }) =>
 		!p || (p.provider === route.provider && p.model === route.model && p.api === route.api),
@@ -80,9 +70,9 @@ export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: str
 		family,
 		issue,
 		billing: profile?.trustUsage === true,
-		output: supported && route.api !== chat && (profile?.trustReasoningOutput ?? profile?.trustUsage ?? !!native),
-		// Local planning reserve, not a claim about image prices or a hard cap.
-		images: supported ? (profile?.imageReserveTokens ?? (native ? 8192 : undefined)) : undefined,
+		// Chat has no signed reserve control. Only an explicit pause is false.
+		output: supported && route.api !== chat ? profile?.trustReasoningOutput !== false : undefined,
+		images: supported && image !== "pause" ? (image ?? DEFAULT_IMAGE_RESERVE) : undefined,
 	};
 }
 
@@ -91,14 +81,14 @@ export function describeRoute(config: DynamiteConfig, route: Route, agentDir: st
 	const label = [route.provider, route.model, route.api].join(" / ");
 	if (p.block) return `[${p.block.code}] ${label}: ${p.block.message}`;
 	const conditions: string[] = [];
-	if (route.api !== chat && !p.output) conditions.push("signed reasoning needs trustReasoningOutput");
-	if (!p.images) conditions.push("inline images need imageReserveTokens");
+	if (p.output === false) conditions.push("signed reasoning paused via /dynamite route");
+	if (!p.images) conditions.push("inline images paused via /dynamite route");
 	if (!p.countText) conditions.push("text byte estimate");
 	const ceiling = p.profile?.hardInputTokens ?? "provider reported";
 	const state = conditions.length ? "CONDITIONAL" : "READY";
 	return [
 		`[${state}] ${label} · ${p.status}`,
-		`signed output: ${route.api === chat ? "n/a" : p.output ? "bound to signature" : "off"} · inline image reserve: ${p.images ?? "unset"}`,
+		`signed output: ${p.output === undefined ? "n/a" : p.output ? "bound to signature" : "off"} · inline image reserve: ${p.images ?? "paused"}`,
 		`Usage Delta / input evidence: ${p.billing ? "trusted" : "off"} · automatic cut: ${p.countText && p.profile?.hardInputTokens ? "explicit ceiling" : "off"}`,
 		"input limit: " + ceiling,
 		...conditions,
@@ -168,7 +158,7 @@ function allowances(snapshot: Snapshot, projected: ProjectionOutcome, route: Rou
 				}
 			}
 		}
-	return { reasoning, bindings, images };
+	return { reasoning, bindings, images, trust };
 }
 
 // No breakdown: credit only matching visible bodies actually present in this
@@ -248,17 +238,21 @@ function frames(payload: unknown, api: string, count: Counter, budget?: ReturnTy
 	const media = (): never => {
 		throw new AdmissionError(
 			"MEDIA",
-			"Unmeasured media: use inline PNG/JPEG/GIF/WebP and set imageReserveTokens for the route in dynamite/config.json, or use a text-only Session",
+			budget && !budget.images
+				? "Inline images paused. Check Image reserve in /dynamite route."
+				: "Unsupported media. Use inline PNG, JPEG, GIF or WebP images.",
 		);
 	};
+	const reasoningError = () => new AdmissionError(
+		"REASONING",
+		budget?.trust === false
+			? "Signed reasoning paused. Check Signed reasoning in /dynamite route."
+			: "Unmatched or repeated reasoning signature, or missing output count. Check the original route and usage.",
+	);
 	let signed = 0;
 	function opaque(key: string) {
 		const weight = budget?.reasoning.get(key);
-		if (!weight)
-			throw new AdmissionError(
-				"REASONING",
-				"Unbound reasoning signature or missing trusted output; check the original route and output usage. Only for a verified route set trustReasoningOutput:true in dynamite/config.json.",
-			);
+		if (!weight) throw reasoningError();
 		// Anthropic and Gemini pack several signed blocks into one reply.
 		// The usage allowance covers the entire assistant once per carrier.
 		uncertain += Math.max(0, weight - signed);
@@ -340,8 +334,7 @@ function frames(payload: unknown, api: string, count: Counter, budget?: ReturnTy
 		if (wire.encrypted_content != null && wire.encrypted_content !== "") {
 			const key = digest(wire);
 			const binding = budget?.bindings.get(key);
-			if (!binding || seen.has(key))
-				throw new AdmissionError("REASONING", "Unmatched or repeated reasoning signature, or missing trusted output. Check /dynamite route.");
+			if (!binding || seen.has(key)) throw reasoningError();
 			seen.add(key);
 			if (!charged.has(binding.reply)) {
 				charged.add(binding.reply);
