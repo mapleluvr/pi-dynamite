@@ -80,7 +80,9 @@ for (const [model, count] of [["gpt-4.1",1500],["gpt-4",3000]]) {
 		const body=f.project();
 		assert.doesNotMatch(JSON.stringify(body),/SPENT/);
 		assert.match(JSON.stringify(body),new RegExp("text "+count+" tok"));
-		assert.throws(()=>send([{role:"user",content:"x ".repeat(210000)}]),/safe estimate/);
+		// A real wire fault still leaves the ride staged for a later attempt.
+		assert.throws(()=>f.rt.admit(f.host, {model,messages:[],previous_response_id:"remote"},
+			{...f.host.feedbackModel,contextWindow:200000,maxTokens:4096}), /server-side history/);
 		assert.equal(records().filter(r=>r.op==="apply").length,0);
 		const switched=send();
 		assert.equal(records().findLast(r=>r.type==="cursor").lastTrigger.policyReason,"ride");

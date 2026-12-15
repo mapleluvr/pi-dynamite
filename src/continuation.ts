@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { routeKey } from "./feedback.ts";
-import { isRetryControl } from "./pi-adapter.ts";
+import { fitControl, isFitControl, isRetryControl } from "./pi-adapter.ts";
+import { attemptFor, confirmedRefusal, type OutputFit } from "./provider-capacity.ts";
+import { billedPromptTokens } from "./accounting.ts";
 import { pauseNotice, registerTokenizerUI, routeDetails } from "./tokenizer-ui.ts";
 import { AdmissionError, describeRoute, routePolicy, type Route } from "./admission.ts";
 import { digest } from "./journal.ts";
@@ -31,10 +33,14 @@ function phase(branch: SessionEntry[]) {
 	const tools: string[] = [];
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const e = branch[i];
-		if (e.type === "custom_message" && (e.customType === resumeType || isRetryControl(e))) continue;
+		if (e.type === "custom_message" && (e.customType === resumeType || isRetryControl(e) || isFitControl(e))) continue;
 		if (e.type !== "message" && e.type !== "custom_message") continue;
 		if (e.type !== "message") break;
-		if (e.message.role === "system" || (e.message.role === "assistant" && e.message.stopReason === "aborted")) continue;
+		if (e.message.role === "system") continue;
+		// A failed attempt introduces no new tool step. Track the saved
+		// results across a refused fit or another explicit continuation.
+		if (e.message.role === "assistant" &&
+			(e.message.stopReason === "aborted" || (e.message.stopReason === "error" && !e.message.content.length))) continue;
 		if (e.message.role !== "toolResult") break;
 		tools.push(e.message.toolName || "tool");
 	}
@@ -66,9 +72,12 @@ function retryOnly(branch: SessionEntry[], hold: PauseRecord) {
 		tail.slice(0, -1).every(e => e.type === "message" && e.message.role === "system");
 }
 
-type Ticket = { id: string; nonce: string; cut: boolean; started: boolean };
+type Ticket = { id: string; nonce: string; cut: boolean; started: boolean; fit?: OutputFit };
 type Rejected = {
 	notice?: string;
+	failedReply?: string;
+	cutTarget?: number;
+	fit?: OutputFit;
 	code: string;
 	before: string;
 	length: number;
@@ -76,8 +85,8 @@ type Rejected = {
 	phase: "input" | "continuation";
 };
 
-/** Only the local admission guard can issue a stop receipt. Neither an aborted
- * assistant entry nor a historical custom message can mint a continuation. */
+/** A live local stop or a confirmed provider refusal can issue a receipt.
+ * Neither historical messages nor a bare abort can mint a continuation. */
 export function registerContinuations(
 	pi: ExtensionAPI,
 	runtime: DynamiteRuntime,
@@ -87,6 +96,9 @@ export function registerContinuations(
 	isWorker = () => false,
 ) {
 	let rejected: Rejected | undefined;
+	let attempt: ReturnType<typeof attemptFor>;
+	let automatic: { id: string; fit: OutputFit } | undefined;
+	let fit: OutputFit | undefined;
 	let grant: string | undefined;
 	let ticket: Ticket | undefined;
 	let prior: string | undefined;
@@ -117,6 +129,8 @@ export function registerContinuations(
 				tools,
 			);
 		}
+		if (hold.code === "PROVIDER_LIMIT")
+			return `[PENDING/${hold.phase}] Provider rejected the request. Switch via /model or review /ctx-takeover cut. ` + instructions;
 		return (
 			`[PENDING/${hold.phase}] [${hold.code}/${hold.phase}] Paused before sending. ` +
 			(hold.code === "TAKEOVER" ? "Review /ctx-takeover cut or raise the target. " : "") +
@@ -183,7 +197,7 @@ export function registerContinuations(
 	});
 	pi.on("model_select", (_, ctx) => check(ctx, false, true));
 	pi.on("session_tree", () => {
-		grant = ticket = rejected = undefined;
+		grant = ticket = rejected = automatic = fit = attempt = undefined;
 		runtime.clearAuthorization();
 	});
 	function acceptsInput(ctx: ExtensionContext) {
@@ -233,7 +247,7 @@ export function registerContinuations(
 		if (!hold)
 			return void report(
 				ctx,
-				summary(ctx) ?? "[NO_PENDING] No confirmed unsent request on this branch.",
+				summary(ctx) ?? "[NO_PENDING] No confirmed pending request on this branch.",
 				"warning",
 			);
 
@@ -323,6 +337,28 @@ export function registerContinuations(
 			ticket.started = true;
 		else ticket = undefined;
 	});
+	pi.on("after_provider_response", e => { attempt?.statuses.push(e.status); });
+	pi.on("message_end", ({ message }, ctx) => {
+		if (message.role !== "assistant") return;
+		const sent = attempt;
+		attempt = undefined;
+		const ok = message.stopReason !== "aborted" && message.stopReason !== "error";
+		const refusal = sent && confirmedRefusal(sent, message);
+		const input = ok ? billedPromptTokens(message.usage) : refusal?.input;
+		const reported = input && Number.isSafeInteger(input) && input > 0 ? input : undefined;
+		const receipt = runtime.requestFinished(ok, reported, refusal);
+		if (!refusal || !receipt || ctx.signal?.aborted || receipt.atHostEntryId !== ctx.sessionManager.getLeafId()) return;
+		const branch = ctx.sessionManager.getBranch();
+		const stage = phase(branch);
+		const ratio = refusal.input && refusal.window ? Math.min(1, refusal.window / refusal.input) : 1;
+		rejected = {
+			code: "PROVIDER_LIMIT", before: digest(branch), length: branch.length,
+			phase: stage.phase, route: receipt.route, failedReply: digest(message), fit: refusal.fit,
+			// Only used if the user explicitly authorizes a cut. Make that
+			// operation useful even below the configured working target.
+			cutTarget: receipt.tokens && Math.max(1, Math.floor(receipt.tokens * ratio * 0.9)),
+		};
+	});
 	pi.on("agent_end", (_, ctx) => {
 		const stop = rejected;
 		rejected = ticket = undefined;
@@ -336,13 +372,15 @@ export function registerContinuations(
 			additions.length !== 1 ||
 			last.type !== "message" ||
 			last.message.role !== "assistant" ||
-			last.message.stopReason !== "aborted" ||
+			(stop.failedReply ? digest(last.message) !== stop.failedReply : last.message.stopReason !== "aborted") ||
 			digest(branch.slice(0, stop.length)) !== stop.before
 		)
 			return report(ctx, changed, "warning");
+		const id = randomUUID();
 		runtime.recordPause(view(ctx), {
 			type: "pause",
-			id: randomUUID(),
+			id,
+			cutTarget: stop.cutTarget,
 			timestamp: new Date().toISOString(),
 			atHostEntryId: branch[branch.length - 1].id,
 			phase: stop.phase,
@@ -350,12 +388,44 @@ export function registerContinuations(
 			route: stop.route,
 			fingerprint: digest(branch),
 		});
-		report(ctx, stop.notice ?? `[PENDING/${stop.phase}] ` + instructions, "warning");
+		if (stop.fit) automatic = { id, fit: stop.fit };
+		else report(ctx, stop.notice ?? summary(ctx) ?? changed, "warning");
 	});
+
+	// Pi has finished its own retry/compaction decisions here. A queued
+	// task, intervening branch change or another continuation takes priority.
+	pi.on("agent_before_settle", (event, ctx) => {
+		const next = automatic;
+		automatic = undefined;
+		if (!next) return;
+		const hold = pending(ctx);
+		if (!hold || hold.id !== next.id) return;
+		if (!runtime.config(view(ctx)).enabled || event.outcome !== "error" || event.continue ||
+			event.entries.length || event.context.pendingMessages.length || ctx.hasPendingMessages() ||
+			ctx.signal?.aborted || suffix(ctx.sessionManager.getBranch(), hold)?.length !== 0) {
+			report(ctx, summary(ctx) ?? changed, "warning");
+			return;
+		}
+		ticket = { id: hold.id, nonce: randomUUID(), cut: false, started: true, fit: next.fit };
+		return {
+			entries: [{ type: "custom_message" as const, ...fitControl, details: ticket.nonce }],
+			continue: true,
+		};
+	});
+	pi.on("agent_settled", () => { automatic = ticket = fit = undefined; });
 
 	return {
 		acceptsInput,
+		admit(ctx: ExtensionContext, payload: unknown, route: Route) {
+			const retry = fit;
+			fit = undefined;
+			const result = runtime.admit(view(ctx), payload, route, retry);
+			attempt = attemptFor(route, result, !!retry);
+			if (retry) report(ctx, `Provider limit · retrying the same input with up to ${retry.value} output tokens.`);
+			return result;
+		},
 		beforeProjection(ctx: ExtensionContext) {
+			fit = undefined;
 			check(ctx);
 			const hold = pending(ctx);
 			if (!hold && !ticket) return;
@@ -371,13 +441,13 @@ export function registerContinuations(
 			if (
 				!tail ||
 				marker?.type !== "custom_message" ||
-				marker.customType !== resumeType ||
+				(once.fit ? !isFitControl(marker) : marker.customType !== resumeType || marker.content !== resumeText) ||
 				marker.details !== once.nonce ||
-				marker.content !== resumeText ||
 				tail.slice(0, -1).some((e) => e.type !== "message" || e.message.role !== "system")
 			)
 				throw Error(changed);
-			if (once.cut) runtime.authorizeCut(view(ctx));
+			fit = once.fit;
+			if (once.cut) runtime.authorizeCut(view(ctx), false, hold.cutTarget);
 		},
 		blocked(ctx: ExtensionContext, error: unknown) {
 			const signal = ctx.signal;
@@ -392,7 +462,7 @@ export function registerContinuations(
 				const hold = pending(ctx);
 				if (hold && retryOnly(branch, hold)) {
 					rejected = {
-						code: hold.code, phase: hold.phase, route: hold.route, before: digest(branch),
+						code: hold.code, phase: hold.phase, route: hold.route, cutTarget: hold.cutTarget, before: digest(branch),
 						length: branch.length, notice: `[PENDING/${hold.phase}] ${error.message}`,
 					};
 					return;

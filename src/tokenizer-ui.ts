@@ -51,8 +51,7 @@ export function routeDetails(route: Route, p: Policy, theme?: Palette) {
 		],
 		["API", clean(route.api)],
 	];
-	if (!p.profile?.hardInputTokens && route.maxTokens >= route.contextWindow)
-		rows.push(["Input", "Depends on final output limit"]);
+	rows.push(["Input limit", p.profile?.hardInputTokens?.toLocaleString("en-US") ?? "Provider enforced"]);
 	return card(theme, title, rows);
 }
 
@@ -64,7 +63,8 @@ export function pauseNotice(
 	tools: string[] = [],
 	estimate?: AdmissionError["estimate"],
 ) {
-	const title = stage === "input" ? "Task paused before sending" : "Paused after tool execution";
+	const title = stage === "continuation" ? "Paused after tool execution"
+		: code === "PROVIDER_LIMIT" ? "Task paused" : "Task paused before sending";
 	let next = reason;
 	if (code === "ENCODER") {
 		if (p?.countText) next = "Local counts available. Resume to check the input limit.";
@@ -80,6 +80,10 @@ export function pauseNotice(
 		next = p?.output
 			? reason ? "Cannot match the signature or output count. Check the original model." : "Output reserve enabled. Continue to recheck this request."
 			: "Verified output counts? Use /dynamite route → Signed reasoning.";
+	if (code === "PROVIDER_LIMIT")
+		next = "Provider declined this request. Switch via /model or review /ctx-takeover cut.";
+	if (code === "CAPACITY" && !next && !p?.profile?.hardInputTokens)
+		next = "Resume with the current model. The provider checks its input limit.";
 	if (code === "TAKEOVER" && !next) next = "Review /ctx-takeover before authorizing a cut, or raise the target.";
 	return [
 		code === "ENCODER" ? title : title + "  ·  " + code,

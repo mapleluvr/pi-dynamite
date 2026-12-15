@@ -58,8 +58,14 @@ export function isRetryControl(value: { customType?: unknown; content?: unknown;
 		value.content === "Retrying." && value.details === undefined;
 }
 
+export const fitControl = { customType: "dynamite:fit-output", content: "Retry with reduced output.", display: false };
+export function isFitControl(value: { customType?: unknown; content?: unknown; display?: unknown; details?: unknown }) {
+	return value.customType === fitControl.customType && value.display === false &&
+		value.content === fitControl.content && typeof value.details === "string";
+}
+
 export function isRetryMessage(message: MessageLike): boolean {
-	return message.role === "custom" && isRetryControl(message);
+	return message.role === "custom" && (isRetryControl(message) || isFitControl(message));
 }
 
 /** Adapts Pi's read-only session APIs to the engine's host-neutral view. */

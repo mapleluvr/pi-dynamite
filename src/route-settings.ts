@@ -30,7 +30,7 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 				id: "trustReasoningOutput",
 				label: "Signed reasoning",
 				kind: signed ? "choice" : "readonly",
-				description: "Reserve the original output count for matching signatures only.",
+				description: "Use reported usage once per matching signed reply.",
 				currentValue: !signed
 					? "n/a"
 					: (p.output ? "Reserve" : "Pause") + (value === undefined ? " (default)" : ""),

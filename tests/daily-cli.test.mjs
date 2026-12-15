@@ -1,7 +1,7 @@
 // Native Pi, no personal profile. Provider, user and tool inputs are local fixtures.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
@@ -42,7 +42,8 @@ async function setup(t, api, actions, native = false, tour = []) {
 			const history = JSON.stringify(body.input ?? body.messages ?? body.contents);
 			return {
 				model: body.model,
-				maxOutput: body.max_tokens ?? body.max_completion_tokens,
+				maxOutput: body.max_output_tokens ?? body.max_tokens ?? body.max_completion_tokens,
+				inputHash: createHash("sha256").update(history).digest("hex"),
 				resultSize: history.match(/\[text (\d+) tok\]/)?.[1],
 				layout: body.contents ? "contents" : body.input ? "input" : body.messages ? "messages" : undefined,
 				readResults: history.split("SOURCE_572").length - 1,
@@ -250,6 +251,10 @@ async function setup(t, api, actions, native = false, tour = []) {
 				);
 				service.check();
 			},
+			async nextRun() {
+				await until(e => e.type === "agent_end");
+				service.check();
+			},
 			async close() {
 				// Separate the Windows native RPC close race from request observations.
 				await delay(500);
@@ -267,8 +272,8 @@ async function setup(t, api, actions, native = false, tour = []) {
 	return { open, rows: service.rows, profile, cwd, sessions, entries, journal, launch };
 }
 
-test("Kimi: no unsafe byte fallback; a verified asset allows continuation with Pi's clamped output", async (t) => {
-	const f = await setup(t, chat, [read]);
+test("Kimi: byte estimates allow ordinary work; installing the asset improves result sizing", async (t) => {
+	const f = await setup(t, chat, [read, undefined, read, undefined]);
 	const path = join(f.cwd, "agent", "models.json");
 	const { providers } = JSON.parse(readFileSync(path, "utf8"));
 	const window = 1048576;
@@ -283,19 +288,19 @@ test("Kimi: no unsafe byte fallback; a verified asset allows continuation with P
 	assert.match(pi.notices.at(-1), /kimi_k3: asset missing/);
 	writeFileSync(join(f.cwd, "source.txt"), "int x=314;你好!\\n".repeat(400));
 	await pi.prompt("TASK_572");
-	assert.equal(f.rows.length, 0);
-	assert(pi.notices.some(line => line.includes("[ENCODER/input]")), JSON.stringify(pi.notices));
+	assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
+	assert(!pi.notices.some(line => line.includes("[ENCODER/input]")));
 	if (process.env.DY_TEST_TOKENIZERS) {
 		installFixture(f, "kimi_k3");
 		await pi.prompt("/ctx-check", "Usage Delta");
 		assert.match(pi.notices.at(-1), /kimi_k3 \(provider alias\)/);
-		await pi.prompt("/ctx-continue");
-		assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
+		await pi.prompt("Read the same file again.");
+		assert.equal(f.rows.length, 4, JSON.stringify(pi.notices));
 		for (const row of f.rows) {
 			assert(row.maxOutput > 0 && row.maxOutput < window);
 			assert.equal(row.copies, 1);
 		}
-		assert.equal(f.rows[1].resultSize, "2801");
+		assert.equal(f.rows[3].resultSize, "2801");
 	}
 	await pi.close();
 });
@@ -659,6 +664,109 @@ test("an unrelated hidden insertion alongside a retry still invalidates a pause"
 	assert.equal(f.rows.length, 1);
 	assert.equal(f.journal().filter(e => e.type === "pause").length, 1);
 	await pi.close();
+});
+
+const overflow = message => ({ httpError: { message, type: "invalid_request_error", code: "context_length_exceeded" } });
+const joint = (output = 128000) => overflow(
+	"This model's maximum context length is 160000 tokens. However, you requested " +
+	(51000 + output) + " tokens (51000 in the messages, " + output + " in the completion).",
+);
+
+for (const api of [responses, chat]) {
+	test(api + ": a confirmed joint limit retries once with the identical input and a smaller output", async t => {
+		const f = await setup(t, api, [read, joint(), undefined, undefined]);
+		f.profile({ trustReasoningOutput: true });
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
+		assert.equal(f.rows[1].maxOutput, 128000);
+		assert(f.journal().some(e => e.outcome === "rejected"), JSON.stringify(pi.notices));
+		await pi.nextRun();
+		assert.equal(f.rows.length, 3, JSON.stringify(pi.notices));
+		assert.equal(f.rows[2].inputHash, f.rows[1].inputHash);
+		assert.equal(f.rows[2].maxOutput, 109000);
+		assert.equal(f.rows[2].readResults, 1);
+		assert.equal(f.rows[2].copies, 1);
+		assert.equal(f.rows[2].cut, false);
+		assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 1);
+		await pi.prompt("/ctx-continue", "NO_PENDING");
+		await pi.prompt("Follow up");
+		assert.equal(f.rows.length, 4);
+		assert.equal(f.rows[3].copies, 1);
+		assert.equal(f.rows[3].maxOutput, 128000);
+		assert(f.journal().some(e => e.outcome === "sent" && e.reportedInput === 1200));
+		await pi.close();
+	});
+}
+
+test("real Pi sends over 144k input with 128k output; the provider decides whether it fits", async t => {
+	const f = await setup(t, responses, [undefined]);
+	f.profile({ trustReasoningOutput: true }, {threshold:{mode:"percentage",percentage:75}});
+	const pi = await f.open();
+	await pi.prompt("TASK_572 " + "321 ".repeat(75000));
+	assert.equal(f.rows.length,1,JSON.stringify(pi.notices));
+	assert.equal(f.rows[0].copies,1);
+	assert.equal(f.rows[0].maxOutput,128000);
+	assert(!f.rows[0].cut);
+	const last = f.journal().findLast(e => e.type === "admission");
+	assert.equal(last.outcome,"sent");
+	assert(last.tokens > 144000, String(last.tokens));
+	assert.equal(last.reportedInput,1200); // Fixture usage differs from the local estimate.
+	await pi.close();
+});
+
+test("a second joint refusal preserves the original tool continuation and never loops", async t => {
+	const again = overflow("This model's maximum context length is 150000 tokens. However, you requested 160000 tokens (51000 in the messages, 109000 in the completion).");
+	const f = await setup(t, responses, [read, joint(), again, undefined]);
+	f.profile({ trustReasoningOutput: true });
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	await pi.nextRun();
+	await delay(400);
+	assert.equal(f.rows.length, 3);
+	const holds = f.journal().filter(e => e.type === "pause");
+	assert.deepEqual(holds.map(e => e.phase), ["continuation","continuation"]);
+	assert.equal(holds[1].code, "PROVIDER_LIMIT");
+	assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 1);
+	await pi.close();
+});
+
+test("a numeric input refusal below the working target only cuts after consent", async t => {
+	const f = await setup(t, responses, [undefined, undefined, read,
+		overflow("Input length (33000) exceeds model's maximum context length (31000)"), undefined]);
+	f.profile({ trustReasoningOutput: true }, {protectedTail:{steps:1,tokens:1}});
+	const pi = await f.open();
+	await pi.prompt("PAST_572" + " data".repeat(9000));
+	await pi.prompt("Other task");
+	await pi.prompt("TASK_572");
+	assert.equal(f.rows.length, 4);
+	assert(f.rows.at(-1).archive && !f.rows.at(-1).cut);
+	await pi.prompt("/ctx-takeover cut", "authorized");
+	await pi.prompt("/ctx-continue");
+	assert.equal(f.rows.length, 5, JSON.stringify(pi.notices));
+	assert(f.rows.at(-1).cut && !f.rows.at(-1).archive && f.rows.at(-1).result);
+	assert.equal(f.rows.at(-1).copies, 1);
+	assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 1);
+	assert(f.entries().some(e => e.message?.role === "user" && JSON.stringify(e.message).includes("PAST_572")));
+	await pi.close();
+});
+
+test("a provider input refusal persists a continuation without blindly replaying tools or trimming", async t => {
+	const f = await setup(t, responses, [read, overflow("Your input exceeds the context window of this model."), undefined]);
+	f.profile({ trustReasoningOutput: true });
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	assert.equal(f.rows.length, 2);
+	assert(f.journal().some(e => e.code === "PROVIDER_LIMIT" && e.phase === "continuation"), JSON.stringify(pi.notices));
+	await pi.close();
+	const again = await f.open();
+	await again.select("gpt-4o");
+	await again.prompt("/ctx-continue");
+	assert.equal(f.rows.length, 3, JSON.stringify(again.notices));
+	assert.equal(f.rows[2].readResults, 1);
+	assert.equal(f.rows[2].copies, 1);
+	assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 1);
+	await again.close();
 });
 
 test("a transport failure after dispatch never grants continuation", async (t) => {

@@ -118,6 +118,11 @@ export async function start({
 			const t = syntheticUsage ? { total: 1200, hit: 0 } : cache.request(req.url, body, "local", n);
 			rows.push({ n, ...t, ...observe(body) });
 			const action = selectAction ? await selectAction(body, n) : actions[n - 1];
+			if (action?.httpError) {
+				res.writeHead(action.status ?? 400, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: action.httpError }));
+				return;
+			}
 			if (action instanceof Error) {
 				res.writeHead(503);
 				res.end("local fixture unavailable");

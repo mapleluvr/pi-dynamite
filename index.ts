@@ -69,6 +69,7 @@ export function viewFrom(ctx: ExtensionContext): HostView {
 	if (ctx.model) {
 		const { provider, id: model, api } = ctx.model;
 		view.feedbackModel = { provider, model, api };
+		view.endpoint = ctx.model.baseUrl;
 	}
 	return view;
 }
@@ -555,17 +556,13 @@ export function registerDynamite(
 			if (failure) throw failure;
 			const route = activeRoute(ctx);
 			if (!route) throw Error("Select a model with a known input allowance");
-			const payload = runtime.admit(viewFrom(ctx), event.payload, route);
+			const payload = recovery.admit(ctx, event.payload, route);
 			workers?.admitted(payload);
 			return payload;
 		} catch (error) {
 			recovery.blocked(ctx, error);
 			workers?.blocked();
 		}
-	});
-	pi.on("message_end", (event) => {
-		if (event.message.role === "assistant")
-			runtime.requestFinished(!["aborted", "error"].includes(event.message.stopReason));
 	});
 	pi.on("context", (event, ctx) => {
 		failure = undefined;
