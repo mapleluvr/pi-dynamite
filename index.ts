@@ -104,16 +104,24 @@ async function choosePanelValue(
 	ctx: ExtensionCommandContext,
 	row: PanelRow,
 ): Promise<string | undefined> {
+	if (row.inactive) return;
+	// Pi highlights index zero. Enter alone must never start paid background
+	// work or replace a custom value that isn't among the presets.
+	const choose = async (values: readonly string[]) => {
+		const choices = values.filter(value => value !== row.currentValue);
+		const value = await ctx.ui.select(row.label, ["Keep: " + row.currentValue, ...choices]);
+		return value !== undefined && choices.includes(value) ? value : undefined;
+	};
 	if (row.kind === "model") {
 		const values = compressorModels(ctx, row.currentValue);
-		if (!isTui(ctx))
-			return ctx.ui.select(`Compression model (${row.currentValue})`, values);
-		return searchableSelect(
+		if (!isTui(ctx)) return choose(values);
+		const value = await searchableSelect(
 			ctx,
 			`Compression model (now ${row.currentValue})`,
 			values.map((value) => ({ value, label: value })),
 			{ initialValue: row.currentValue, maxVisible: 12 },
 		);
+		return value === row.currentValue ? undefined : value;
 	}
 	if (row.kind === "model-list") {
 		// The ordered fallback chain holds real models only, so no sentinel here.
@@ -141,14 +149,7 @@ async function choosePanelValue(
 		// An empty selection clears the chain; the panel renders it as `(none)`.
 		return picked.join(", ");
 	}
-	if (row.values) {
-		const choices = row.values.map((value) =>
-			value === row.currentValue ? `${value} (current)` : value,
-		);
-		const selected = await ctx.ui.select(row.label, choices);
-		if (selected === undefined) return undefined;
-		return row.values[choices.indexOf(selected)];
-	}
+	if (row.values) return choose(row.values);
 	return ctx.ui.input(
 		row.label,
 		row.currentValue === "(none)" ? "" : row.currentValue,

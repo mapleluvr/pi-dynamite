@@ -38,17 +38,18 @@ test("exact route controls preserve other routes, tokenizer, hard cap and billin
 	const approved = select(initial, "trustReasoningOutput", "Use output reserve");
 	assert.equal(routePolicy(approved, route).output, true);
 	assert.equal(feedbackFor(approved, route).trustUsage, undefined);
-	assert.equal(routePolicy(initial, route).output, false);
-	const both = select(approved, "imageReserveTokens", "8192");
-	assert.equal(routePolicy(both, route).images, 8192);
+	assert.equal(routePolicy(initial, route).output, true);
+	const both = select(approved, "imageReserveTokens", "4096");
+	assert.equal(routePolicy(both, route).images, 4096);
 	assert.deepEqual(both.tokenProfiles, [
-		{ ...target, trustReasoningOutput: true, imageReserveTokens: 8192 },
+		{ ...target, trustReasoningOutput: true, imageReserveTokens: 4096 },
 		other,
 	]);
 	for (const v of [{ provider: "new" }, { model: "gpt-6.1-sol" }, { api: "openai-codex-responses" }]) {
 		const policy = routePolicy(both, { ...route, ...v });
-		assert.equal(policy.output, false);
-		assert.equal(policy.images, undefined);
+		assert.equal(policy.output, true);
+		assert.equal(policy.images, 8192);
+		assert.equal(policy.profile, undefined);
 	}
 	assert.doesNotMatch(JSON.stringify([controls(both), both]), /private|secret/);
 });
@@ -57,7 +58,7 @@ test("route defaults remove only these overrides and respect explicit off", () =
 	const approved = select(DEFAULT_CONFIG, "trustReasoningOutput", "Use output reserve");
 	const both = select(approved, "imageReserveTokens", "8192");
 	const images = select(both, "trustReasoningOutput", "Default");
-	assert.equal(routePolicy(images, route).output, false);
+	assert.equal(routePolicy(images, route).output, true);
 	assert.equal(routePolicy(images, route).images, 8192);
 	assert.equal(select(images, "imageReserveTokens", "Default").tokenProfiles?.length ?? 0, 0);
 	const native = { ...route, provider: "openai", baseUrl: "https://api.openai.com/v1" };
@@ -71,6 +72,22 @@ test("route defaults remove only these overrides and respect explicit off", () =
 			.kind,
 		"readonly",
 	);
+});
+
+test("new routes reserve by default; explicit pauses are local and reset independently", () => {
+	const initial = controls(DEFAULT_CONFIG);
+	assert.equal(initial[0].currentValue, "Reserve (default)");
+	assert.equal(initial[1].currentValue, "8192 (default)");
+	const stop = select(DEFAULT_CONFIG, "trustReasoningOutput", "Pause on signed reasoning");
+	const both = select(stop, "imageReserveTokens", "Pause on inline images");
+	assert.equal(routePolicy(both, route).output, false);
+	assert.equal(routePolicy(both, route).images, undefined);
+	const second = routePolicy(both, { ...route, provider: "another" });
+	assert(second.output && !second.billing && second.images === 8192);
+	const signed = select(both, "imageReserveTokens", "Default");
+	assert.equal(routePolicy(signed, route).images, 8192);
+	assert.equal(routePolicy(signed, route).output, false);
+	assert.equal(select(signed, "trustReasoningOutput", "Default").tokenProfiles.length, 0);
 });
 
 test("route editing refuses conflicting identities and invalid values", () => {

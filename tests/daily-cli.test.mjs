@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { extname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -158,9 +158,6 @@ async function setup(t, api, actions, native = false, tour = []) {
 	if (tour.length) {
 		const settings = join(agent, "models.json");
 		const catalog = JSON.parse(readFileSync(settings, "utf8"));
-		const tokenProfiles = [];
-		const policy = { encoding: "o200k_base", trustReasoningOutput: true, imageReserveTokens: 4096 };
-		tokenProfiles.push({ provider, api, model, ...policy });
 		for (const step of new Set(tour.slice(1))) {
 			const route = tourRoute(step);
 			catalog.providers[route.provider] = {
@@ -177,10 +174,8 @@ async function setup(t, api, actions, native = false, tour = []) {
 					},
 				],
 			};
-			tokenProfiles.push({ ...route, ...policy });
 		}
 		writeFileSync(settings, JSON.stringify(catalog));
-		writeFileSync(join(agent, "dynamite/config.json"), JSON.stringify({ tokenProfiles }));
 	}
 	const launch = (...args) =>
 		spawn(
@@ -236,6 +231,19 @@ async function setup(t, api, actions, native = false, tour = []) {
 		assert.doesNotMatch(stderr, /Host-provided extension packages/);
 		return {
 			notices,
+			async settings(picks) {
+				send("prompt", "/dynamite");
+				for (const [label, pick] of picks) {
+					const dialog = await until(e => e.method === "select");
+					assert.equal(dialog.title, label);
+					const value = pick?.(dialog.options);
+					child.stdin.write(JSON.stringify({
+						type: "extension_ui_response", id: dialog.id,
+						...(value === undefined ? { cancelled: true } : { value }),
+					}) + "\n");
+				}
+				await until(e => e.type === "response" && e.command === "prompt");
+			},
 			async changeApi(step) {
 				const route = tourRoute(step);
 				await this.select(route.model, route.provider);
@@ -339,14 +347,6 @@ if (process.env.DY_TEST_TOKENIZERS) {
 		await pi.prompt("/ctx-check", "Usage Delta");
 		assert(pi.notices.at(-1).includes(" · " + family + " ("));
 		await pi.prompt("TASK_572");
-		if (provider === "google") {
-			// A matching vocabulary does not grant trust to a non-native origin.
-			assert.equal(f.rows.length, 1);
-			assert(pi.notices.some(line => line.includes("[REASONING/continuation]")));
-			const tokenProfiles = [{ provider, model, api: "google-generative-ai", trustReasoningOutput: true }];
-			writeFileSync(join(f.cwd, "agent/dynamite/config.json"), JSON.stringify({ tokenProfiles }));
-			await pi.prompt("/ctx-continue");
-		}
 		assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
 		assert.equal(f.rows[1].resultSize, String(tokens));
 		await pi.close();
@@ -385,8 +385,9 @@ for (const api of [responses, chat]) {
 		assert.equal(f.entries().at(-1).message.stopReason, "stop");
 		await pi.close();
 	});
-	test(api + ": stop after read, reopen, bind configuration and continue once", async (t) => {
+	test(api + ": stop after read, restore defaults, reopen and continue once", async (t) => {
 		const f = await setup(t, api, [api === responses ? read : image]);
+		f.profile(api === responses ? { trustReasoningOutput: false } : { imageReserveTokens: "pause" });
 		const pi = await f.open();
 		await pi.prompt("TASK_572");
 		assert.equal(f.rows.length, 1);
@@ -403,7 +404,8 @@ for (const api of [responses, chat]) {
 		assert(!/TASK_572|data:image|SOURCE_572/.test(JSON.stringify(pause)));
 		await pi.prompt("NEW_TASK", "New input not submitted");
 		await pi.close();
-		f.profile({ trustReasoningOutput: true, imageReserveTokens: 8192 });
+		// Restore defaults, just as upgrading a Session paused under the old policy would do.
+		rmSync(join(f.cwd, "agent/dynamite/config.json"));
 		const again = await f.open();
 		assert(
 			again.notices.some((x) => x.includes("/ctx-continue")),
@@ -443,7 +445,80 @@ test("invalid route profile holds the task locally until repaired, then continue
 	await pi.close();
 });
 
-test("one running Pi switches across five APIs, keeps call results and drops foreign signatures", async (t) => {
+test("accepting the first setting keeps compression off, custom thresholds and route overrides intact", async t => {
+	const f = await setup(t, responses, []);
+	const path = join(f.cwd, "agent/dynamite/config.json");
+	f.profile({ imageReserveTokens: 4096 }, { threshold: { mode: "percentage", percentage: 73 } });
+	const before = readFileSync(path, "utf8");
+	const pi = await f.open();
+	const field = name => ["Dynamite settings", options => {
+		const found = options.find(o => o.includes(name));
+		assert(found, name);
+		return found;
+	}];
+	const first = ([value]) => value;
+	await pi.settings([
+		field("Async compression:"), ["Async compression", first],
+		field("percentage: 73"), ["  · percentage", first],
+		["Dynamite settings"],
+	]);
+	assert.equal(readFileSync(path, "utf8"), before);
+	await pi.settings([
+		field("Async compression:"), ["Async compression", options => options.find(s => s === "on")],
+		["Dynamite settings"],
+	]);
+	const after = JSON.parse(readFileSync(path, "utf8"));
+	assert.equal(after.autoCompress, true);
+	assert.equal(after.threshold.percentage, 73);
+	assert.equal(after.tokenProfiles[0].imageReserveTokens, 4096);
+	assert.equal(f.rows.length, 0);
+	await pi.close();
+});
+
+test("one Pi with no profiles switches between providers of the same model and back", async (t) => {
+	const f = await setup(t, responses, [read, undefined, image, undefined, read, undefined]);
+	const path = join(f.cwd, "agent", "models.json");
+	const { providers } = JSON.parse(readFileSync(path, "utf8"));
+	providers.relay = { ...providers.localtest };
+	writeFileSync(path, JSON.stringify({ providers }));
+	const pi = await f.open();
+	for (const [i, provider] of ["localtest", "relay", "localtest"].entries()) {
+		if (i) await pi.select("gpt-6.3-astra", provider);
+		await pi.prompt(i ? "Next " + i : "TASK_572");
+		assert.equal(f.rows.length, 2 * (i + 1), JSON.stringify(pi.notices));
+		const last = f.rows.at(-1);
+		assert(last.signed && last.result && !last.cut);
+		assert.equal(last.image, i >= 1);
+		assert.equal(last.copies, 1);
+	}
+	assert.deepEqual(f.entries().filter(e => e.message?.stopReason === "toolUse").map(e => e.message.provider),
+		["localtest", "relay", "localtest"]);
+	assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 3);
+	assert(!f.journal().some(e => e.type === "pause"));
+	await pi.close();
+	assert.equal(existsSync(join(f.cwd, "agent", "dynamite", "config.json")), false);
+});
+
+test("a signed reasoning pause can continue once over Chat with the original tool result", async t => {
+	const f = await setup(t, responses, [read, undefined], false, [responses, chat]);
+	f.profile({ trustReasoningOutput: false });
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	assert.equal(f.rows.length, 1);
+	assert(pi.notices.some(m => m.includes("[REASONING/continuation]")));
+	await pi.changeApi(chat);
+	await pi.prompt("/ctx-continue");
+	assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
+	const next = f.rows[1];
+	assert.equal(next.layout, "messages");
+	assert(!next.signed && !next.cut);
+	assert.equal(next.copies, 1);
+	assert.equal(next.readResults, 1);
+	assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 1);
+	await pi.close();
+});
+
+test("one running Pi switches across five APIs without profiles, keeps call results and drops foreign signatures", async (t) => {
 	const tour = [
 		responses,
 		chat,
@@ -493,7 +568,7 @@ test("one running Pi switches across five APIs, keeps call results and drops for
 });
 test("a pending continuation can switch model, using the new allowance and original image", async (t) => {
 	const f = await setup(t, chat, [image]);
-	f.profile({ model: "gpt-4o", imageReserveTokens: 8192 });
+	f.profile({ imageReserveTokens: "pause" });
 	const pi = await f.open();
 	await pi.prompt("TASK_572");
 	assert.equal(f.rows.length, 1);
@@ -514,6 +589,7 @@ test("a pending continuation can switch model, using the new allowance and origi
 for (const kind of ["custom", "custom_message"]) {
 	test("paused branch with an extension " + kind + " entry after the abort", async (t) => {
 		const f = await setup(t, responses, [read]);
+		f.profile({ trustReasoningOutput: false });
 		writeFileSync(join(f.cwd, "footer"), "");
 		const first = await f.open();
 		await first.prompt("TASK_572");
@@ -548,6 +624,7 @@ for (const kind of ["custom", "custom_message"]) {
 
 test("unknown hidden insertion cannot borrow a cut; cancellation is visible to the next request", async (t) => {
 	const f = await setup(t, responses, [read]);
+	f.profile({ trustReasoningOutput: false });
 	const pi = await f.open();
 	await pi.prompt("TASK_572");
 	f.profile({ trustReasoningOutput: true });
@@ -567,6 +644,7 @@ test("unknown hidden insertion cannot borrow a cut; cancellation is visible to t
 
 test("a known missing prerequisite does not pile up continuation requests or run the tool twice", async (t) => {
 	const f = await setup(t, responses, [read]);
+	f.profile({ trustReasoningOutput: false });
 	const pi = await f.open();
 	await pi.prompt("TASK_572");
 	const before = f.entries().length;
@@ -630,6 +708,7 @@ for (const first of [true, false]) {
 
 test("pi-retry cannot spend or invalidate an existing local pause", async (t) => {
 	const f = await setup(t, responses, [read]);
+	f.profile({ trustReasoningOutput: false });
 	installRetry(f);
 	const pi = await f.open();
 	await pi.prompt("TASK_572");
@@ -655,6 +734,7 @@ test("pi-retry cannot spend or invalidate an existing local pause", async (t) =>
 
 test("an unrelated hidden insertion alongside a retry still invalidates a pause", async (t) => {
 	const f = await setup(t, responses, [read]);
+	f.profile({ trustReasoningOutput: false });
 	installRetry(f);
 	const pi = await f.open();
 	await pi.prompt("TASK_572");
@@ -789,6 +869,7 @@ test("a transport failure after dispatch never grants continuation", async (t) =
 
 test("a stopped dig may carry existing evidence, but continuing cannot reopen access", async (t) => {
 	const f = await setup(t, responses, [["ctx_dig", {}]]);
+	f.profile({ trustReasoningOutput: false });
 	const timestamp = new Date().toISOString();
 	writeFileSync(
 		join(f.sessions, "prior.jsonl"),
@@ -821,6 +902,7 @@ test("a stopped dig may carry existing evidence, but continuing cannot reopen ac
 
 test("reopening a changed result cannot resume with the same entry IDs", async (t) => {
 	const f = await setup(t, chat, [image]);
+	f.profile({ imageReserveTokens: "pause" });
 	const pi = await f.open();
 	await pi.prompt("TASK_572");
 	await pi.close();
@@ -919,7 +1001,6 @@ for (const api of [responses, chat, "anthropic-messages", "google-generative-ai"
 for (const api of ["anthropic-messages", "google-generative-ai", "openai-codex-responses"]) {
 	test(api + ": real SDK sends signed tools, screenshot and restart to loopback", async (t) => {
 		const f = await setup(t, api, [read, image, undefined]);
-		f.profile({ encoding: "o200k_base", trustReasoningOutput: true, imageReserveTokens: 4096 });
 		const pi = await f.open();
 		await pi.prompt("TASK_572");
 		assert.equal(f.rows.length, 3, JSON.stringify(pi.notices));
@@ -935,8 +1016,9 @@ for (const api of ["anthropic-messages", "google-generative-ai", "openai-codex-r
 		assert.equal(f.entries().filter((e) => e.message?.role === "toolResult").length, 2);
 		await again.close();
 	});
-	test(api + ": stop before a second request without evidence for the signed result", async (t) => {
+	test(api + ": explicit pause for signed reasoning still stops before the second request", async (t) => {
 		const f = await setup(t, api, [read]);
+		f.profile({ trustReasoningOutput: false, trustUsage: true });
 		const pi = await f.open();
 		await pi.prompt("TASK_572");
 		assert.equal(f.rows.length, 1, JSON.stringify(pi.notices));

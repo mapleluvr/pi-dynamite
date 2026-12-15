@@ -32,12 +32,12 @@ export function routeDetails(route: Route, p: Policy, theme?: Palette) {
 	const title = `Dynamite  ·  ${clean(route.provider)} / ${clean(route.model)}`;
 	if (p.block) return title + "\n" + p.block.message;
 	const reasoning =
-		route.api === "openai-completions" ? "n/a" : p.output ? "Matched by signature" : "Paused · /dynamite route";
+		p.output === undefined ? "n/a" : p.output ? "Reserve · matched signatures" : "Paused · /dynamite route";
 	const rows: [string, string][] = [
 		["Text", textStatus(p)],
 		[
 			"Images",
-			p.images ? p.images.toLocaleString("en-US") + " tokens per image (reserve)" : "Unset · /dynamite route",
+			p.images ? p.images.toLocaleString("en-US") + " tokens per image (reserve)" : "Paused · /dynamite route",
 		],
 		["Reasoning", reasoning],
 		["Usage Delta", p.billing ? "On" : "Off"],
@@ -75,11 +75,15 @@ export function pauseNotice(
 	if (code === "MEDIA")
 		next = p?.images
 			? reason ? "Check for inline PNG, JPEG, GIF or WebP images." : "Image reserve set. Continue to recheck this request."
-			: "Set Image reserve in /dynamite route or use /model.";
-	if (code === "REASONING")
-		next = p?.output
-			? reason ? "Cannot match the signature or output count. Check the original model." : "Output reserve enabled. Continue to recheck this request."
-			: "Verified output counts? Use /dynamite route → Signed reasoning.";
+			: "Images paused. Use /dynamite route → Image reserve → Default.";
+	if (code === "REASONING") {
+		if (!p || p.block) next = "Check /ctx-check or select a compatible model via /model.";
+		else if (p.output === undefined) next = "Chat requires no reasoning reserve. Continue to recheck this request.";
+		else if (!p.output) next = "Reasoning paused. Use /dynamite route → Signed reasoning → Default.";
+		else next = reason
+			? "Cannot match the signature or output count. Check the original model."
+			: "Output reserve enabled. Continue to recheck this request.";
+	}
 	if (code === "PROVIDER_LIMIT")
 		next = "Provider declined this request. Switch via /model or review /ctx-takeover cut.";
 	if (code === "CAPACITY" && !next && !p?.profile?.hardInputTokens)

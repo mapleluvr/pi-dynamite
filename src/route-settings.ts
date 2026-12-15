@@ -1,11 +1,12 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { routePolicy, type Route } from "./admission.ts";
+import { DEFAULT_IMAGE_RESERVE, routePolicy, type Route } from "./admission.ts";
 import { readConfig, writeConfig, type DynamiteConfig, type TokenProfile } from "./config.ts";
 import { routeKey } from "./feedback.ts";
 import type { PanelCategory, PanelRow } from "./panel.ts";
 
 const allow = "Use output reserve";
 const pause = "Pause on signed reasoning";
+const pauseImages = "Pause on inline images";
 const reset = "Default";
 const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
 
@@ -22,7 +23,7 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 	const rows: PanelRow[] = [];
 	if (p.block) rows.push(readonly("routeError", "Check /ctx-check", p.block.code));
 	else {
-		const signed = route.api !== "openai-completions";
+		const signed = p.output !== undefined;
 		const value = p.profile?.trustReasoningOutput;
 		const image = p.profile?.imageReserveTokens;
 		rows.push(
@@ -30,7 +31,7 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 				id: "trustReasoningOutput",
 				label: "Signed reasoning",
 				kind: signed ? "choice" : "readonly",
-				description: "Use reported usage once per matching signed reply.",
+				description: signed ? "Use reported usage once per matching signed reply." : "Chat uses no signed reserve.",
 				currentValue: !signed
 					? "n/a"
 					: (p.output ? "Reserve" : "Pause") + (value === undefined ? " (default)" : ""),
@@ -42,7 +43,10 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 				kind: "choice",
 				description: "Local planning tokens per inline image.",
 				currentValue: (p.images ? String(p.images) : "Pause") + (image === undefined ? " (default)" : ""),
-				values: [...new Set(["8192", "4096", "16384", ...(image ? [String(image)] : []), reset])],
+				values: [...new Set([
+					String(DEFAULT_IMAGE_RESERVE), "4096", "16384",
+					...(typeof image === "number" ? [String(image)] : []), pauseImages, reset,
+				])],
 			},
 		);
 	}
@@ -70,7 +74,8 @@ export function changeRouteSetting(
 	const index = profiles.findIndex((p) => routeKey(p) === routeKey(route));
 	const next: TokenProfile = { ...(profiles[index] ?? { provider, model, api }) };
 	if (field === "trustReasoningOutput") next.trustReasoningOutput = value === reset ? undefined : value === allow;
-	else if (field === "imageReserveTokens") next.imageReserveTokens = value === reset ? undefined : Number(value);
+	else if (field === "imageReserveTokens")
+		next.imageReserveTokens = value === reset ? undefined : value === pauseImages ? "pause" : Number(value);
 	else throw Error("Unknown route setting.");
 	if (
 		next.trustUsage === undefined &&
@@ -99,8 +104,8 @@ export async function editRouteSetting(
 		clean(`${route.provider} / ${route.model}`),
 		clean(route.api) + " · this route only",
 		row.id === "trustReasoningOutput"
-			? "Use only if output counts are reliable.\nReserves tokens for matching signatures.\nUsage Delta stays unchanged."
-			: "Reserve tokens per inline image.\nChoose a budget suitable for this model.",
+			? "Default: reserve matching signed replies.\nPause if output counts are unreliable.\nUsage Delta stays unchanged."
+			: `Default: ${DEFAULT_IMAGE_RESERVE} tokens per inline image.\nThis is a local estimate.`,
 	].join("\n");
 	const selected = await ctx.ui.select(title, ["Keep: " + row.currentValue, ...row.values]);
 	if (!selected || !row.values.includes(selected)) return;

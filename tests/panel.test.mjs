@@ -141,9 +141,23 @@ test("switching threshold mode keeps the active side's value", () => {
 	assert.deepEqual(kept.threshold, { mode: "percentage", percentage: 75 });
 });
 
+test("the default tail protects five steps or 10k tokens and respects saved values", () => {
+	const { config } = normalizeConfig({});
+	const rows = Object.fromEntries(
+		panelRows(config).map((row) => [row.id, row.currentValue]),
+	);
+	assert.equal(rows.protectedSteps, "5");
+	assert.equal(rows.protectedTokens, "10000");
+
+	const saved = { steps: 10, tokens: 20000 };
+	assert.deepEqual(normalizeConfig({ protectedTail: saved }).config.protectedTail, saved);
+});
+
 test("protected tail rows change one side at a time", () => {
-	const next = applyPanelChange(DEFAULT_CONFIG, "protectedSteps", "5");
-	assert.deepEqual(next.protectedTail, { steps: 5, tokens: 20000 });
+	const next = applyPanelChange(DEFAULT_CONFIG, "protectedSteps", "10");
+	assert.deepEqual(next.protectedTail, { steps: 10, tokens: 10000 });
+	const updated = applyPanelChange(next, "protectedTokens", "20000");
+	assert.deepEqual(updated.protectedTail, { steps: 10, tokens: 20000 });
 });
 
 test("the model row sets and clears the override", () => {
