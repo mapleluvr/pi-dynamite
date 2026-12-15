@@ -57,7 +57,7 @@ test("raw messages are tagged with their ordinal", () => {
 	assert.equal(outcome.aligned, true);
 	assert.deepEqual(
 		outcome.messages.map((message) => message.content[0].text),
-		["[#1] hi", "[#2] hello", "[#3] again"],
+		["[#1] hi", "hello\n\n[#2]", "[#3] again"],
 	);
 	assert.equal(outcome.tagged, 3);
 });
@@ -163,7 +163,7 @@ test("candidates that no trigger committed stay out of the request", () => {
 	const outcome = projectMessages(messages, emptyState);
 	assert.deepEqual(
 		outcome.messages.map((message) => message.content[0].text),
-		["[#1] one", "[#2] two"],
+		["[#1] one", "two\n\n[#2]"],
 	);
 });
 

@@ -150,6 +150,8 @@ export type CutRecord = Anchored & {
 };
 export type Admission = Anchored & {
 	type: "admission";
+	/** Missing on pre-slot journals: the request's own anchor then ends the legacy prefix. */
+	legacyTagsThrough?: string | null;
 	request: string;
 	tokens?: number;
 	route?: string;

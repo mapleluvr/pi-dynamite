@@ -336,7 +336,7 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
       return;
     }
     assert.deepEqual(requests[0].tools.map((t) => t.function.name).sort(), ["ctx_reduce", "read"]);
-    assert.match(results[1][0].slice(0, 200), /\[#3\] \[text 9001 tok\]/);
+    assert.match(results[1][0].slice(0, 200), /\[#3\] \[call #2\] \[text 9001 tok\]/);
     assert.doesNotMatch(results[1][0].slice(0, 200), /review/);
     assert.equal(results[2][0], results[1][0]);
     assert.match(results[2][1], /step #2 \+9300 tok; output 200; results #3 ~9100/);
@@ -350,7 +350,7 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
     assert.match(results[3][2], /queued 1 item.*protected/);
     assert.doesNotMatch(results[3][0].slice(0, 200), /review/);
     assert.ok(original.includes("hi ".repeat(9000)));
-    assert.doesNotMatch(original, /text 9001 tok|step #2|review #3/);
+    assert.doesNotMatch(original, /text 9001 tok|step #2|review #3|\[call #2\]/);
   } finally {
     server.closeAllConnections();
     server.close();

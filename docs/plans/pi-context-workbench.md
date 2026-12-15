@@ -201,7 +201,7 @@ pi-dynamite  ── 工作台服务 ── 项目接续 / 来源目录 / Pi 专�
 
 ### Agent 工作流：把主动管理放回任务里
 
-以这次跨 Session 修复为例，工具说明只交代动作边界，随包 skill 给出下列决策顺序。使用 Pi/Dynamite 自己提供的标签及返回引用；无须助手给每条回复手写编号。
+以这次跨 Session 修复为例，工具说明只交代动作边界，随包 skill 给出下列决策顺序。材料按 Session Entry 编号。User 和 Tool Result 保留前缀；并行结果用 `[call #44/2]` 或已有的 `[args #44/2 …]` 指回第 44 号 Assistant 声明的第二个调用。工具调用不另造纯编号发言。普通 Assistant 正文的最后一个独立段落可作自编号位，缺号补、对号留、错号仅在投影中校正。Responses 只处理明确的 Final Answer，保留 Commentary、推理和调用；可识别的结构化输出保留原文。无须助手手写编号。旧投影按原发送回执保留到换模重建，详见 [Request projection](../ctx-runtime-model.md#2-request-projection)。
 
 1. 开始时先读当前仓的规则和变更状态。用户问「为什么」时查 `resourceId`，命中 P4 就沿 `sourceRefs` 读原话；若是一次历史测试，继续核对执行目录、版本及最终结果。需要回忆上次工作时才扩大到被授权项目。
 2. 排错期间暂留尚未解释的失败、当前实现和用户约束。确定原因并写入回归后，`ctx_reduce` 可以排队移出已消费的重复日志。需要多轮保留的调查用 `ctx_compress` 直接写明决定、依据、范围和仍未知的部分；只把明确选取的连续原文范围交给辅助模型。跟踪返回的 change ID，后续优先查询原操作。
