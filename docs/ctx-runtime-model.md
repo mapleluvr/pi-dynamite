@@ -16,6 +16,12 @@ Pi's `context` hook removes `role: "system"` messages before handlers run and re
 
 Raw entries establish stable ordinals and branch anchors. Canonical projection messages establish what the request actually contains. Entries omitted by a context edit keep their raw position but contribute no projected message. An enabled extension needs a matching projection at final admission. If alignment fails the earlier hook may return the input, but the last hook aborts the request. Throwing from a Pi 1.10.0 hook alone does not reliably prevent transmission.
 
+### pi-retry controls
+
+Empty Enter and `/retry` in pi-retry start a custom turn. Pi retains that turn in the Session, but pi-retry filters it out before conversion, including on later requests. Dynamite excludes the same control from both sides of alignment, independently of extension order. The recognized envelope is a custom message with `customType: "__retry_trigger"`, `display: false`, the literal string `"Retrying."` and no details. Raw entries keep their ordinals. Other hidden messages still participate in alignment.
+
+A retry control grants no continuation or cut. While a verified pause is active, Dynamite refuses the retry. It can preserve the existing task at a new anchor only if the original branch digest matches, the only new prompt material is a system loadout and the exact control, and Pi records the locally aborted attempt. The user still needs `/ctx-continue`. A retry after an interrupted provider request is a separate decision by the user or retry extension; check original delivery and side effects.
+
 ### Session archaeology
 
 When changing managers, leave the old Session closed. Start `pi` in the original working directory with the same session storage and run `/ctx-dig [topic]` in a new Session. If an existing Session with assistant history has no journal in this profile, the plugin offers this route without trying to identify the prior manager. `/new` gets back to a fresh Session. A fork or a conversation already in progress is ineligible. Plain startup notifications are allowed. Another explicit dig can refine an ambiguous result before the first ordinary user message.

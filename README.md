@@ -60,6 +60,8 @@ Use Pi's `/model` normally. A model change lets ready edits take effect and refr
 
 If a switch reports `MAPPING`, try the original route first. For example, a target without call IDs can make two parallel reads indistinguishable when results came back in reverse order. Inspect `/ctx-check`; use `/ctx-continue` only with a confirmed pending task. For history managed by another plugin, prefer a new Session and `/ctx-dig [topic]`.
 
+**Using pi-retry?** After interrupting a response, check for completed tools or other effects. If it is safe to retry, switch models and use empty Enter or `/retry` as usual. After restarting Pi, reopen the original Session and type a short follow-up such as “continue the previous task” instead of pasting the task again. If Dynamite reports a pending request, use `/ctx-continue` after correcting the cause.
+
 ## When a task stops before sending
 
 If Pi has already read the file, **keep the result and continue the same task**:

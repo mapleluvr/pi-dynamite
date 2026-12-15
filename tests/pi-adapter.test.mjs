@@ -239,6 +239,57 @@ test("Pi context leaves bash executions excluded from provider context untagged"
 	assert.equal(snapshot.protectedIds.has("bash-1"), false);
 });
 
+test("retry controls keep raw positions but never become turns, including on reopen", () => {
+	const { value } = context();
+	const fixture = [
+		{ role: "user", content: "original" },
+		{ role: "assistant", content: [], stopReason: "aborted" },
+		{ role: "custom", customType: "__retry_trigger", display: false, content: "Retrying." },
+		{ role: "assistant", content: [], stopReason: "aborted" },
+		{ role: "custom", customType: "__retry_trigger", display: false, content: "Retrying." },
+		{ role: "user", content: "follow up" },
+	];
+	const sources = fixture.map((message, i) => ({
+		type: message.role === "custom" ? "custom_message" : "message",
+		id: "r" + i,
+		parentId: i ? "r" + (i - 1) : null,
+		message,
+		...(message.role === "custom" ? message : {}),
+	}));
+	value.sessionManager.getEntries = () => sources;
+	value.sessionManager.getLeafId = () => "r5";
+	value.sessionManager.buildSessionProjection = () => ({
+		entries: sources.map(sourceEntry => ({ sourceEntry, messages: [sourceEntry.message] })),
+	});
+	const view = createPiHostView(value, e => [e.message]);
+	const snapshot = buildSnapshot({
+		records: [], agentDir: "profile", session: view.session(), leafId: view.leafId(),
+		fileEntries: view.fileEntries(), contextEntries: view.contextEntries(),
+		toMessages: view.toMessages, toContextMessages: view.toContextMessages,
+		protectedTail: { steps: 2, tokens: 20_000 },
+	});
+	assert.deepEqual([...snapshot.ordinals.values()], [1, 2, 3, 4, 5, 6]);
+	assert.deepEqual(snapshot.visible.map(e => e.ordinal), [1, 2, 4, 6]);
+	assert.deepEqual(snapshot.alignmentEntries, snapshot.visible);
+	assert.equal(snapshot.turnByEntry.get("r5"), 2);
+	assert.equal(snapshot.tokensByEntry.has("r2"), false);
+	assert.equal(view.toMessages(sources[4])[0].content, "Retrying.");
+});
+
+test("a hidden message, same text, or same custom type alone is not a retry control", () => {
+	const { value } = context();
+	const trigger = { role: "custom", customType: "__retry_trigger", display: false, content: "Retrying." };
+	for (const override of [
+		{ role: "user" }, { customType: "other" }, { display: true }, { content: "Retrying. Additional task" },
+		{ details: { task: true } }, { content: [{ type: "text", text: "Retrying." }] },
+	]) {
+		const message = { ...trigger, ...override };
+		const source = { ...message, type: "custom_message", id: "control" };
+		const view = createPiHostView(value, () => [message]);
+		assert.deepEqual(view.toContextMessages(source), [message]);
+	}
+});
+
 test("Pi view preserves hidden session entries and degrades when usage is unknown", () => {
 	const { value } = context();
 	value.getContextUsage = () => ({ tokens: null, percent: null, contextWindow: null });

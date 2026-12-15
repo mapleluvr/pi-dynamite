@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { routeKey } from "./feedback.ts";
+import { isRetryControl } from "./pi-adapter.ts";
 import { pauseNotice, registerTokenizerUI, routeDetails } from "./tokenizer-ui.ts";
 import { AdmissionError, describeRoute, routePolicy, type Route } from "./admission.ts";
 import { digest } from "./journal.ts";
@@ -30,10 +31,10 @@ function phase(branch: SessionEntry[]) {
 	const tools: string[] = [];
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const e = branch[i];
-		if (e.type === "custom_message" && e.customType === resumeType) continue;
+		if (e.type === "custom_message" && (e.customType === resumeType || isRetryControl(e))) continue;
 		if (e.type !== "message" && e.type !== "custom_message") continue;
 		if (e.type !== "message") break;
-		if (e.message.role === "assistant" && e.message.stopReason === "aborted") continue;
+		if (e.message.role === "system" || (e.message.role === "assistant" && e.message.stopReason === "aborted")) continue;
 		if (e.message.role !== "toolResult") break;
 		tools.push(e.message.toolName || "tool");
 	}
@@ -41,7 +42,7 @@ function phase(branch: SessionEntry[]) {
 }
 
 // Pi's custom entries are extension storage (e.g. a response footer).
-// custom_message participates in the prompt, even with display:false.
+// Even a hidden custom_message may change the task. Validate controls separately.
 // Keep the entire original prefix, including metadata, in the receipt.
 function metadata(e: SessionEntry) {
 	return e.type === "custom" || e.type === "thinking_level_change" || e.type === "model_change" ||
@@ -52,6 +53,17 @@ function suffix(branch: SessionEntry[], hold: PauseRecord) {
 	const at = branch.findIndex((e) => e.id === hold.atHostEntryId);
 	if (at < 0 || digest(branch.slice(0, at + 1)) !== hold.fingerprint) return;
 	return branch.slice(at + 1).filter((e) => !metadata(e));
+}
+
+class RetryDuringPause extends Error {}
+
+// A retry may start with a new Pi loadout. Compare the full original pause
+// first; any other insertion, including a second control, still invalidates it.
+function retryOnly(branch: SessionEntry[], hold: PauseRecord) {
+	const tail = suffix(branch, hold);
+	const last = tail?.at(-1);
+	return tail && last?.type === "custom_message" && isRetryControl(last) &&
+		tail.slice(0, -1).every(e => e.type === "message" && e.message.role === "system");
 }
 
 type Ticket = { id: string; nonce: string; cut: boolean; started: boolean };
@@ -349,8 +361,12 @@ export function registerContinuations(
 			if (!hold && !ticket) return;
 			const once = ticket;
 			ticket = undefined;
-			if (!hold || !once?.started || once.id !== hold.id) throw Error(changed);
-			const tail = suffix(ctx.sessionManager.getBranch(), hold);
+			if (!hold) throw Error(changed);
+			const branch = ctx.sessionManager.getBranch();
+			if (!once && retryOnly(branch, hold))
+				return new RetryDuringPause("Task still paused. Use /ctx-check and /ctx-continue instead of retrying.");
+			if (!once?.started || once.id !== hold.id) throw Error(changed);
+			const tail = suffix(branch, hold);
 			const marker = tail?.at(-1);
 			if (
 				!tail ||
@@ -370,6 +386,18 @@ export function registerContinuations(
 			const branch = ctx.sessionManager.getBranch();
 			const stage = phase(branch);
 			const code = error instanceof AdmissionError ? error.code : "GUARD";
+			// Only a confirmed local refusal can carry the existing pause forward.
+			// agent_end also checks that the sole new message is our aborted reply.
+			if (live && signal.aborted && error instanceof RetryDuringPause) {
+				const hold = pending(ctx);
+				if (hold && retryOnly(branch, hold)) {
+					rejected = {
+						code: hold.code, phase: hold.phase, route: hold.route, before: digest(branch),
+						length: branch.length, notice: `[PENDING/${hold.phase}] ${error.message}`,
+					};
+					return;
+				}
+			}
 			if (live && signal.aborted && error instanceof AdmissionError) {
 				const route = activeRoute(ctx);
 				rejected = { code, route: route && routeKey(route), before: digest(branch), length: branch.length, phase: stage.phase };

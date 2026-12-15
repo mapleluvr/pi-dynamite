@@ -283,7 +283,7 @@ export class DynamiteRuntime {
 
 	admit(view: HostView, payload: unknown, route: Route) {
 		const delivery = this.delivery;
-		if (!delivery) throw Error("No aligned projection. Start a new session or inspect the sidecar.");
+		if (!delivery) throw Error("Request history differs from the Session. Check extensions that change context before retrying.");
 		const { snapshot, projected } = delivery;
 		if (delivery.route && delivery.route !== routeKey(route))
 			throw Error("Model changed during projection. Retry on the selected route.");

@@ -51,6 +51,17 @@ function withoutSystemMessages(messages: MessageLike[]): MessageLike[] {
 	return messages.filter((message) => message.role !== "system");
 }
 
+// pi-retry persists this control to start a turn, then removes it in its
+// context hook. Recognize only the literal envelope, never all hidden messages.
+export function isRetryControl(value: { customType?: unknown; content?: unknown; display?: unknown; details?: unknown }) {
+	return value.customType === "__retry_trigger" && value.display === false &&
+		value.content === "Retrying." && value.details === undefined;
+}
+
+export function isRetryMessage(message: MessageLike): boolean {
+	return message.role === "custom" && isRetryControl(message);
+}
+
 /** Adapts Pi's read-only session APIs to the engine's host-neutral view. */
 export function createPiHostView(
 	ctx: PiContextLike,
@@ -60,12 +71,7 @@ export function createPiHostView(
 	const projectedEntries = (): EntryLike[] => {
 		const projection = ctx.sessionManager.buildSessionProjection?.();
 		if (projection) {
-			projectedMessages = new Map(
-				projection.entries.map(({ sourceEntry, messages }) => [
-					sourceEntry.id,
-					withoutSystemMessages(messages),
-				]),
-			);
+			projectedMessages = new Map(projection.entries.map(({ sourceEntry, messages }) => [sourceEntry.id, messages]));
 			return projection.entries.map(({ sourceEntry }) => sourceEntry);
 		}
 		projectedMessages = new Map();
@@ -83,9 +89,10 @@ export function createPiHostView(
 		fileEntries: () => ctx.sessionManager.getEntries(),
 		contextEntries: projectedEntries,
 		toMessages: (entry) => withoutSystemMessages(toMessages(entry)),
+		// Keep raw ordinals intact. Only the model-facing view drops controls.
 		toContextMessages: (entry) =>
-			withoutSystemMessages(
-				projectedMessages.get(entry.id) ?? toMessages(entry),
+			(projectedMessages.get(entry.id) ?? toMessages(entry)).filter(
+				(message) => message.role !== "system" && !isRetryMessage(message),
 			),
 		usage: () => normalizePiUsage(ctx.getContextUsage()),
 		notify: (message, level) => {

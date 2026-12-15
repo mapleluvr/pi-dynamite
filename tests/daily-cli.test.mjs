@@ -31,7 +31,7 @@ async function setup(t, api, actions, native = false, tour = []) {
 		actions,
 		reply: tour.length
 			? (res, n, call, usage) => {
-					const step = tour[Math.floor((n - 1) / 2)];
+					const step = tour[n - 1];
 					const reply = protocolFixture(step)?.reply ?? (step === chat ? chatReply : respond);
 					reply(res, n, call, usage, true);
 				}
@@ -49,6 +49,7 @@ async function setup(t, api, actions, native = false, tour = []) {
 				callAddresses: (history.match(/\[#\d+\] \[call #\d+\]/g) ?? []).length,
 				bareAddress: /"\[#\d+\] *"/.test(history),
 				copies: history.split("TASK_572").length - 1,
+				retryText: history.includes("Retrying."),
 				reasoning: history.includes("opaque-"),
 				image: history.includes("data:image/") || history.includes("iVBORw0KGgoAAA"),
 				signed: history.includes("Zml4dHVyZQ==") || history.includes("opaque-"),
@@ -451,7 +452,7 @@ test("one running Pi switches across five APIs, keeps call results and drops for
 		responses,
 		tour.flatMap((_, i) => [i === 1 ? image : read, undefined]),
 		false,
-		tour,
+		tour.flatMap(step => [step, step]),
 	);
 	const pi = await f.open();
 	for (const [i, step] of tour.entries()) {
@@ -573,6 +574,90 @@ test("a known missing prerequisite does not pile up continuation requests or run
 	assert.equal(f.rows[1].copies, 1);
 	assert(f.rows[1].result);
 	assert.equal(f.entries().filter((e) => e.message?.role === "toolResult").length, 1);
+	await pi.close();
+});
+
+// The retry plugin persists a custom turn, then filters its controls from
+// every context hook. Emulate both extension orders without an external dependency.
+function installRetry(f, first = true) {
+	const plugin = join(f.cwd, "retry.ts");
+	writeFileSync(plugin, `export default function(pi) {
+		pi.registerCommand("test-retry", { handler() {
+			pi.sendMessage({ customType: "__retry_trigger", content: "Retrying.", display: false }, { triggerTurn: true });
+		} });
+		pi.on("context", e => ({
+			messages: e.messages.filter(m => !(m.role === "custom" && m.customType === "__retry_trigger"))
+		}));
+	}`);
+	const path = join(f.cwd, "agent/settings.json");
+	const settings = JSON.parse(readFileSync(path, "utf8"));
+	settings.packages[first ? "unshift" : "push"](plugin);
+	writeFileSync(path, JSON.stringify(settings));
+}
+
+for (const first of [true, false]) {
+	test("pi-retry " + (first ? "before" : "after") + " Dynamite: retry across APIs, then reopen", async (t) => {
+		const f = await setup(t, chat, [new Error("unavailable"), undefined], false, [chat, responses, responses]);
+		installRetry(f, first);
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		assert.equal(f.rows.length, 1);
+		await pi.changeApi(responses);
+		await pi.prompt("/ctx-continue", "[UNKNOWN]");
+		assert.equal(f.rows.length, 1);
+		await pi.prompt("/test-retry");
+		assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
+		assert.equal(f.rows.at(-1).layout, "input");
+		await pi.close();
+
+		const again = await f.open();
+		await again.changeApi(responses);
+		await again.prompt("Follow up on this.");
+		assert.equal(f.rows.length, 3, JSON.stringify(again.notices));
+		for (const row of f.rows) {
+			assert.equal(row.copies, 1);
+			assert.equal(row.retryText, false);
+		}
+		assert.equal(f.entries().filter(e => e.customType === "__retry_trigger").length, 1);
+		await again.close();
+	});
+}
+
+test("pi-retry cannot spend or invalidate an existing local pause", async (t) => {
+	const f = await setup(t, responses, [read]);
+	installRetry(f);
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	assert(pi.notices.some(m => m.includes("[REASONING/continuation]")));
+	f.profile({ trustReasoningOutput: true });
+	await pi.prompt("/test-retry");
+	await pi.prompt("/test-retry");
+	assert.equal(f.rows.length, 1);
+	assert.match(pi.notices.join("\n"), /still paused.*ctx-continue/);
+	await pi.close();
+	const again = await f.open();
+	await again.prompt("/ctx-check", "Usage Delta");
+	assert.match(again.notices.at(-1), /PENDING\/continuation/);
+	await again.prompt("/ctx-continue");
+	await again.prompt("/ctx-continue", "NO_PENDING");
+	assert.equal(f.rows.length, 2);
+	assert.equal(f.rows[1].copies, 1);
+	assert.equal(f.rows[1].readResults, 1);
+	assert.equal(f.rows[1].retryText, false);
+	assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 1);
+	await again.close();
+});
+
+test("an unrelated hidden insertion alongside a retry still invalidates a pause", async (t) => {
+	const f = await setup(t, responses, [read]);
+	installRetry(f);
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	writeFileSync(join(f.cwd, "insert"), "");
+	await pi.prompt("/test-retry");
+	await pi.prompt("/ctx-continue", "CHANGED");
+	assert.equal(f.rows.length, 1);
+	assert.equal(f.journal().filter(e => e.type === "pause").length, 1);
 	await pi.close();
 });
 
