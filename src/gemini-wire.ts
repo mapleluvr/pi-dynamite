@@ -1,6 +1,7 @@
 /** Match replayed Gemini steps using the actual Pi transport. Only inspect
  * protocol-owned fields; a tool's arguments can contain identical keys. */
 import type { MessageLike } from "./entries.ts";
+import { GOOGLE_DUMMY, googleSignature } from "./google-reasoning.ts";
 import { digest } from "./journal.ts";
 import { anthropic, chat, google, historyField, object, responses, sanitizeSurrogates, type Item } from "./transcript.ts";
 
@@ -19,9 +20,9 @@ export function geminiSignature(m: MessageLike) {
 	const keys: unknown[] = [];
 	for (const p of m.content) {
 		if (m.api === google) {
-			const sig = p.type === "toolCall" ? p.thoughtSignature :
-				p.type === "thinking" ? p.thinkingSignature : p.type === "text" ? p.textSignature : undefined;
-			if (sig && sig.length % 4 === 0 && /^[A-Za-z0-9+/_-]+={0,2}$/.test(sig)) keys.push(sig);
+			const sig = googleSignature(p);
+			if (sig === GOOGLE_DUMMY) return;
+			if (sig) keys.push(sig);
 			continue;
 		}
 		if (p.type !== "thinking" || typeof p.thinkingSignature !== "string" || !p.thinkingSignature.trim()) continue;
@@ -81,5 +82,6 @@ export function signedAppend(api: string, rows: Item[], signature?: unknown[]) {
 			images += blocks(row.content ?? row.output).filter(p => p.type === "input_image").length;
 		}
 	}
-	return { carried: !!signature && digest(keys) === digest(signature), images };
+	return { carried: !!signature && !(api === google && keys.includes(GOOGLE_DUMMY)) &&
+		digest(keys) === digest(signature), images };
 }

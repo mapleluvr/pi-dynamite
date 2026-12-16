@@ -96,7 +96,7 @@ A saved Session can be reopened with the same profile. If an older version showe
 - `/dynamite route` opens the current provider/model/API settings. Calibration is automatic. Saving a reserve leaves History Cut policy unchanged. Switching back reuses your choice; use separate provider names for unrelated endpoints.
 - `/ctx-dig [topic]` starts a one-run, same-directory history investigation in a fresh session.
 - `/ctx-info` shows session usage, target setting, queued work, summaries and the current text counter. `/ctx-info --full` adds projection details, storage paths and the model ledger. `/ctx-info <sessionId>` reads the stored report for that Session.
-- `/ctx-reduce <tags>` queues raw message ordinals (`#4`, `#2,5-7`) or completed blocks (`Compaction:2-3`) for reduction.
+- `/ctx-reduce <tags>` queues raw messages (`#4`, `#2,5-7`), completed blocks (`Compaction:2-3`) or just the reasoning from a signed Google Gemini tool step (`Reasoning:4`).
 - `/ctx-flush` applies ready blocks, pair edits and queued reductions immediately.
 - `/ctx-check` shows the current provider, model and API, text sizing, reasoning, image and usage policies, and any confirmed stop.
 - `/ctx-tokenizer` checks the current text counter. In interactive Pi you can install a missing vocabulary for this profile.
@@ -104,6 +104,8 @@ A saved Session can be reopened with the same profile. If an older version showe
 - `/ctx-takeover cut` authorizes one local conversion on this branch. For paused native history or a Fork, follow it with `/ctx-continue`. With no pending task it applies to the next direct input.
 
 The model-side `ctx_reduce` tool shares the `/ctx-reduce` queue. Queueing does not change the current request; ready changes stay queued while there is headroom. They take effect on pressure, a compatible rewrite, or `/ctx-flush`. With no usable occupancy signal, queue volume or three more successful requests can also trigger a batch.
+
+**Keep the call and its result.** On Gemini 3/4 via `google-generative-ai`, if a result shows `[call #44/2]`, use `/ctx-reduce Reasoning:44` or `ctx_reduce({"tags":"Reasoning:44"})` once that step’s reasoning is spent. This removes the Thinking summary and replaces the original signatures for the entire Assistant step, including parallel calls. Commentary, arguments and results stay in place. Use `#44` only when the commentary can go too. [Projection and protocol scope](docs/ctx-runtime-model.md#signed-gemini-tool-steps).
 
 The model can use `ctx_search` and `ctx_expand` to read original material from this session path, even after a reduction, and `ctx_compress` to replace contiguous ranges, rewrite or merge active summaries, or edit completed tool pairs. For example, keep result #25 and omit large string arguments with `{"id":"trim-7","edits":[{"resultTag":25,"mode":"replace","changes":[{"key":"/result","keep":true}]}]}`. See [reading and editing](docs/ctx-runtime-model.md#reading-evidence-and-editing-tool-pairs). These tools need exclusive names: do not load another context manager that registers them in the same Pi process.
 

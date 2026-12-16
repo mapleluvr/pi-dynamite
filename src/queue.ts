@@ -15,7 +15,7 @@ export const QUEUE_THRESHOLD_TOKENS = 30000;
 /** Ceiling for percentage targets and window-based advice. */
 export const MAX_TRIGGER_PERCENTAGE = 80;
 
-/** A queued reduce target: a raw entry or a whole compaction block. */
+/** A raw entry, just its signed reasoning, or a whole compaction block. */
 export type QueueTarget = ReduceTargetRecord;
 
 export type QueueItemState = {

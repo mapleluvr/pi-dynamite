@@ -19,14 +19,14 @@ import { object } from "./transcript.ts";
 import type { Admission, CutRecord, PauseRecord } from "./store.ts";
 import { stableHints, type PrefixDecision } from "./vendor/step-feedback.js";
 import { PiReader } from "./reader.ts";
-import { pairView, pairProjection, type PairSubmission } from "./vendor/tool-pairs.js";
+import type { PairSubmission } from "./vendor/tool-pairs.js";
+import { pairView, pairProjection, planMarks, entryTarget, type QueueResult } from "./reduction.ts";
+import { signedGoogleStep } from "./google-reasoning.ts";
 import { createRequestPlanner } from "./vendor/application-policy.js";
 import { occupancy, retentionWeight, sizingFor, type MeterReceipt } from "./occupancy.ts";
 import {
 	createStepFeedback,
 	requestEvidence,
-	planReduction,
-	type ReductionReceipt,
 } from "./vendor/step-feedback.js";
 import { feedbackFor, routeKey, type FeedbackModel } from "./feedback.ts";
 import { type DynamiteConfig, readConfig } from "./config.ts";
@@ -67,7 +67,7 @@ import {
 	type CursorRecord,
 	totalUsage,
 } from "./store.ts";
-import type { TagTarget } from "./tags.ts";
+import { formatTarget, type TagTarget } from "./tags.ts";
 import {
 	contextStepsBefore,
 	selectCompressionWindows,
@@ -112,7 +112,7 @@ export type HostView = {
 	notify: (message: string, level?: NotifyLevel) => void;
 };
 
-export type QueueResult = ReductionReceipt;
+export type { QueueResult } from "./reduction.ts";
 
 export type CompressionModelAttempt = {
 	summarize: Summarizer;
@@ -526,7 +526,7 @@ export class DynamiteRuntime {
 			usage: { tokens: reading.tokens, contextWindow: plannerWindow(config.threshold, reading.contextWindow) },
 			config,
 			blocks,
-			targets,
+			targets: targets.map(entryTarget),
 			pairIds,
 			queued: survey.queuedTokens,
 		});
@@ -691,8 +691,8 @@ export class DynamiteRuntime {
 		const rejected: QueueResult["rejected"] = [];
 
 		for (const target of targets) {
-			if (target.kind === "message") {
-				const label = `#${target.ordinal}`;
+			if (target.kind !== "block") {
+				const label = formatTarget(target);
 				const entryId = snapshot.entryIdByOrdinal.get(target.ordinal);
 				if (!entryId) rejected.push({ label, reason: "unknown ordinal" });
 				else if (!snapshot.visibleIds.has(entryId))
@@ -708,9 +708,15 @@ export class DynamiteRuntime {
 					rejected.push({ label, reason: "owned by a Tool Pair edit; use ctx_compress to edit it" });
 				else if (covered.has(entryId))
 					rejected.push({ label, reason: "already covered by a compaction block" });
-				// Inside the protected tail the target is accepted but does not count
-				// (docs/ctx-runtime-model.md §4): it becomes actionable once it ages out.
-				else candidates.push({ label, target: { kind: "message", entryId } });
+				else if (target.kind === "reasoning") {
+					const entry = snapshot.visible.find(e => e.entryId === entryId);
+					const m = entry?.messages.length === 1 && entry.messages[0];
+					const route = view.feedbackModel;
+					if (!m || !route || m.provider !== route.provider || m.api !== route.api ||
+						m.model !== route.model || !signedGoogleStep(m))
+						rejected.push({ label, reason: "requires a signed Gemini 3/4 call on the current Google route" });
+					else candidates.push({ label, target: { kind: "reasoning", entryId } });
+				} else candidates.push({ label, target: { kind: "message", entryId } });
 				continue;
 			}
 			const label = `Compaction:${target.blockId}`;
@@ -726,13 +732,7 @@ export class DynamiteRuntime {
 			else rejected.push({ label, reason: "unknown compaction block" });
 		}
 
-		const receipt = planReduction(
-			candidates,
-			rejected,
-			snapshot.state,
-			snapshot.protectedIds,
-			snapshot.alignmentEntries,
-		);
+		const receipt = planMarks(candidates, rejected, snapshot);
 		const { accepted } = receipt;
 		if (accepted.length > 0) {
 			const record: ReduceRecord = {

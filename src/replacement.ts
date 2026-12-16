@@ -3,7 +3,7 @@ import { parseTags } from "./tags.ts";
 import { blockReadiness } from "./projection.ts";
 import type { Snapshot } from "./snapshot.ts";
 import type { BlockRecord } from "./store.ts";
-import { pairProjection } from "./vendor/tool-pairs.js";
+import { pairProjection } from "./reduction.ts";
 
 export type Replacement = { id: string; tags: string; replacementText: string; reason?: string };
 
@@ -57,6 +57,7 @@ export function replacement(
 	const selected = new Set<string>(),
 		replaces = new Set<number>();
 	for (const t of parsed.targets) {
+		if (t.kind === "reasoning") throw Error("Use Reasoning:N with ctx_reduce only");
 		if (t.kind === "message") {
 			const source = snapshot.entryIdByOrdinal.get(t.ordinal);
 			if (!source || !snapshot.visibleIds.has(source)) throw Error("Unavailable source");
@@ -84,7 +85,8 @@ export function replacement(
 	const paired = pairProjection(snapshot).occupied;
 	if (
 		ids.some((id) => paired.has(id)) ||
-		[...state.pending, ...state.applied].some((x) => x.kind === "message" && selected.has(x.entryId))
+		state.pending.some(x => x.kind !== "block" && selected.has(x.entryId)) ||
+		state.applied.some(x => x.kind === "message" && selected.has(x.entryId))
 	)
 		throw Error("Range overlaps a Pair or reduction");
 	for (const b of state.blocks.values()) {

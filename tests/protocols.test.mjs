@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fixture } from "./fixture-session.mjs";
+import { createReduceTool } from "../src/tool.ts";
+import { parseTags } from "../src/tags.ts";
 import { writeConfig } from "../src/config.ts";
 import { MARKER, routePolicy } from "../src/admission.ts";
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
@@ -111,6 +113,180 @@ function run(t, api, id) {
 	};
 	return { f, route, wire, send, append, config };
 }
+const dummy = "skip_thought_signature_validator";
+function signedStep(t, id = "gemini-4-neon") {
+	const env = run(t, google, id);
+	const { f, append } = env;
+	append(0, { same: true });
+	const m = f.entries[1].message;
+	m.usage = { output: 1350, reasoning: 1250 };
+	m.content[1].thoughtSignature = "QUJD";
+	m.content[1].arguments.thoughtSignature = "argument-data";
+	m.content.unshift({ type: "thinking", thinking: "recap ".repeat(120) });
+	return { ...env, m };
+}
+
+test("Reasoning:N queues only the signed Gemini step, keeps parallel calls and commentary, survives reopen", async t => {
+	const { f, wire, send, m } = signedStep(t);
+	const reduce = async tags => (await createReduceTool({ runtime: f.rt, view: () => f.host })
+		.execute("task", { tags })).content[0].text;
+	const copy = structuredClone(m);
+	assert.match(await reduce("Reasoning:2"), /protected, waiting: Reasoning:2/);
+	assert.equal(f.rt.flush(f.host).ok, false);
+	assert.deepEqual(f.project()[1], copy);
+	f.add("user", "more");
+	f.add("assistant", "ok");
+	f.reset();
+	assert.match(await reduce("reasoning:2"), /already queued: Reasoning:2/);
+	const before = send(await wire());
+	const admission = f.rt.lastEstimate;
+	const { queue, occupancy } = f.rt.status(f.host);
+	assert(queue.tokens > 100 && queue.tokens < 200);
+	assert(f.rt.flush(f.host).ok);
+	assert.equal(occupancy.tokens - f.rt.status(f.host).occupancy.tokens, queue.tokens);
+	const sent = send(await wire());
+	assert(admission - f.rt.lastEstimate > 1250);
+	const expected = structuredClone(before.contents);
+	const model = expected.find(row => row.role === "model");
+	model.parts = model.parts.filter(p => !p.thought);
+	model.parts.find(p => p.functionCall).thoughtSignature = dummy;
+	assert.deepEqual(sent.contents, expected);
+	assert.deepEqual(m, copy);
+	f.reset();
+	assert.deepEqual(send(await wire()).contents, expected);
+	assert.match(await reduce("Reasoning:2"), /already applied/);
+	assert.match(await reduce("#2"), /queued 1/);
+	assert(f.rt.flush(f.host).ok);
+	const full = send(await wire()).contents.find(row => row.role === "model");
+	assert.deepEqual(full.parts, model.parts.filter(p => p.functionCall));
+});
+
+test("whole Gemini reduction uses the first call only; admission binds the dummy to the exact projected call", async t => {
+	const { f, wire, send, m } = signedStep(t, "gemini-3-pro");
+	m.content[1].textSignature = "QUJD";
+	m.content.at(-1).thoughtSignature = "REVG";
+	f.add("user", "more");
+	f.add("assistant", "ok");
+	const queue = tags => f.rt.reduce(parseTags(tags).targets, "user", f.host);
+	assert.equal(queue("Reasoning:2").accepted.length, 1);
+	assert.equal(queue("#2").accepted.length, 1);
+	assert.equal(f.rt.status(f.host).queue.count, 1);
+	assert(f.rt.flush(f.host).ok);
+	const parts = send(await wire()).contents.find(x => x.role === "model").parts;
+	assert.deepEqual(parts.map(p => p.thoughtSignature), [dummy, undefined]);
+	for (const tamper of [
+		p => { p[1].thoughtSignature = dummy; },
+		p => { delete p[0].thoughtSignature; },
+		p => { p[0].functionCall.args.path = "new"; },
+		p => { p[0].thoughtSignature = "REVG"; },
+	]) {
+		// Pi shares argument objects with the Session. Change the wire copy only.
+		const body = await wire();
+		body.contents = structuredClone(body.contents);
+		tamper(body.contents.find(x => x.role === "model").parts);
+		assert.throws(() => send(body), e => e.code === "REASONING");
+	}
+});
+
+test("Google binds the first surviving dummy after a History Cut and strips it on a foreign route", async t => {
+	const { f, append, wire, send, config, route } = signedStep(t);
+	f.entries.unshift({ type: "message", id: "failed", parentId: null,
+		message: { ...structuredClone(f.entries[1].message), stopReason: "aborted" } });
+	f.entries[1].parentId = "failed";
+	append(1, { same: true });
+	f.entries.at(-3).message.content[1].thoughtSignature = "REVG";
+	f.add("user", "more");
+	f.add("assistant", "ok");
+	assert.equal(f.rt.reduce(parseTags("Reasoning:3,Reasoning:6").targets, "user", f.host).accepted.length, 2);
+	assert(f.rt.flush(f.host).ok);
+	const before = send(await wire());
+	assert.equal(JSON.stringify(before.contents).split(dummy).length, 3);
+	config(2100, 29000);
+	f.rt.authorizeCut(f.host);
+	const cut = send(await wire());
+	assert(JSON.stringify(cut.contents).includes(MARKER));
+	assert.equal(JSON.stringify(cut.contents).split(dummy).length, 2);
+	f.reset();
+	assert.deepEqual(send(await wire()).contents, cut.contents);
+	const other = model(google, "gemini-4-carbon");
+	f.host.feedbackModel = other;
+	const foreign = f.rt.admit(f.host, await build(other, f.project()), other);
+	assert(!JSON.stringify(foreign.contents).includes(dummy));
+	f.rt.requestFinished(true);
+	f.host.feedbackModel = route;
+	assert.deepEqual(send(await wire()).contents, cut.contents);
+});
+
+test("identical call IDs reused on separate steps bind independently, including with signed output paused", async t => {
+	const { f, wire, send, route, append } = signedStep(t);
+	append(0, { same: true });
+	const second = f.entries[4].message;
+	second.content[1].thoughtSignature = "REVG";
+	second.content[1].arguments.thoughtSignature = "argument-data";
+	f.add("user", "more");
+	f.add("assistant", "ok");
+	writeConfig(f.agentDir, { ...f.cfg, tokenProfiles: [{ ...route, trustReasoningOutput: false }] });
+	const mark = ordinal => f.rt.reduce([{ kind: "reasoning", ordinal }], "model", f.host);
+	assert.equal(mark(2).accepted.length, 1);
+	assert(f.rt.flush(f.host).ok);
+	const moved = await wire();
+	const [firstCall, otherCall] = moved.contents.flatMap(row => row.parts.filter(p => p.thoughtSignature));
+	delete firstCall.thoughtSignature;
+	otherCall.thoughtSignature = dummy;
+	assert.throws(() => send(moved), e => e.code === "REASONING");
+	assert.equal(mark(5).accepted.length, 1);
+	assert(f.rt.flush(f.host).ok);
+	const saved = send(await wire());
+	assert.deepEqual(saved.contents.flatMap(row => row.parts.flatMap(p => p.thoughtSignature ?? [])), [dummy, dummy]);
+});
+
+test("reasoning alone survives a rejected pressure batch, then permits a later pair replacement", async t => {
+	const { f, m, send, wire, config } = signedStep(t);
+	m.content[2].arguments.body = "data ".repeat(500);
+	f.add("user", "more");
+	f.add("assistant", "ok");
+	send(await wire());
+	const mark = f.rt.reduce([{ kind: "reasoning", ordinal: 2 }], "model", f.host);
+	assert.equal(mark.accepted.length, 1);
+	const pair = id => f.rt.pairChange({ id, edits: [{ resultTag: 4, mode: "replace",
+		changes: [{ key: "/result", keep: true }] }] }, f.host).edits[0].state;
+	assert.equal(pair("early"), "rejected");
+	config(500, 29000);
+	const blocked = await wire();
+	assert(JSON.stringify(blocked.contents).includes(dummy));
+	delete blocked.contents.find(row => row.role === "model").parts.find(p => p.functionCall).thoughtSignature;
+	assert.throws(() => send(blocked), e => e.code === "REASONING");
+	assert.equal(f.rt.status(f.host).queue.count, 1);
+	f.reset();
+	assert(JSON.stringify(send(await wire()).contents).includes(dummy));
+	assert.equal(f.rt.status(f.host).queue.count, 0);
+	assert.equal(pair("after"), "queued");
+	assert(f.rt.flush(f.host).ok);
+	const result = JSON.stringify(send(await wire()).contents);
+	assert(result.includes("<dynamite-holder>"));
+	assert(result.includes("EVIDENCE_0_0"));
+	assert(!result.includes("recap ") && !result.includes(dummy));
+});
+
+test("reasoning marks cannot erase results, unsigned or non-native replies or become summary ranges", t => {
+	const { f, m } = signedStep(t);
+	const reduce = tags => f.rt.reduce(parseTags(tags).targets, "model", f.host);
+	assert.equal(reduce("Reasoning:1,Reasoning:3").rejected.length, 2);
+	assert.throws(() => f.rt.compression({ id: "r", tags: "Reasoning:2", replacementText: "gone" }, f.host));
+	const original = structuredClone(m);
+	for (const change of [{ api: claude }, { model: "gemini-2.5-pro" }, { provider: "other" },
+		{ content: [text("answer")] }, { content: original.content.slice(-1) },
+		{ content: [{ ...original.content[2], thoughtSignature: "not-valid!" }] },
+		{ content: [{ ...original.content[2], thoughtSignature: dummy }] }]) {
+		Object.assign(m, original, change);
+		assert.equal(reduce("Reasoning:2").rejected.length, 1);
+	}
+	assert.equal(f.rt.status(f.host).queue.count, 0);
+	Object.assign(m, original);
+	const both = reduce("Reasoning:2,#2");
+	assert.deepEqual(both.accepted.map(x => x.label), ["#2"]);
+});
+
 for (const api of apis) {
 	test(api + ": reduced parallel calls reach the SDK without invented assistant prose", async (t) => {
 		const { f, append, wire, send } = run(t, api);

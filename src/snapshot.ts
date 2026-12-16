@@ -49,7 +49,8 @@ import {
 import { digest } from "./journal.ts";
 import { currentSource } from "./replacement.ts";
 import type { StoreRecord } from "./store.ts";
-import { pairProjection } from "./vendor/tool-pairs.js";
+import { pairProjection, wholeMarks } from "./reduction.ts";
+import { releaseReasoning } from "./google-reasoning.ts";
 
 export type Snapshot = {
 	identity: SessionIdentity;
@@ -71,6 +72,7 @@ export type Snapshot = {
 	boundaryIds: Set<string>;
 	protectedIds: Set<string>;
 	tokensByEntry: Map<string, number>;
+	retentionWeight: NonNullable<SnapshotInput["weight"]>;
 	/** Tokens per entry, with where each number came from. */
 	accounting: TokenAccounting;
 	/** Step index per visible entry (agentic steps, the compressible unit). */
@@ -204,6 +206,7 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
 		boundaryIds,
 		protectedIds,
 		tokensByEntry,
+		retentionWeight: weight,
 		accounting,
 		stepByEntry,
 		currentStep: step,
@@ -260,7 +263,8 @@ export function projectionState(snapshot: Snapshot): ProjectionState {
 		committedBlocks: projectionBlocks(committedBlocks(snapshot)),
 		reducedBlocks: appliedBlockIds(snapshot),
 		reducedEntries: appliedEntryIds(snapshot),
-		callMarks: snapshot.state.applied,
+		callMarks: snapshot.state.applied.filter(t => t.kind === "message"),
+		reducedReasoning: new Set(snapshot.state.applied.flatMap(t => t.kind === "reasoning" ? [t.entryId] : [])),
 	};
 }
 
@@ -302,6 +306,20 @@ export function candidates(snapshot: Snapshot): BlockRecord[] {
 	return result;
 }
 
+function queueWeights(s: Snapshot, covered: ReadonlySet<string>) {
+	const weights = new Map(s.tokensByEntry);
+	const reasoning = new Set(s.state.pending.flatMap(t => t.kind === "reasoning" ? [t.entryId] : []));
+	const released = new Set(s.state.applied.flatMap(t => t.kind === "reasoning" ? [t.entryId] : []));
+	if (reasoning.size || released.size) for (const { entryId, messages } of s.visible) {
+		if (!reasoning.has(entryId) && !released.has(entryId)) continue;
+		const m = messages[0];
+		const retained = s.retentionWeight(releaseReasoning(m), s.byId.get(entryId)?.parentId);
+		// A subsequent group fold can only free what remains.
+		weights.set(entryId, released.has(entryId) ? retained : Math.max(0, (weights.get(entryId) ?? 0) - retained));
+	}
+	return queueTokenWeights(s.alignmentEntries, wholeMarks(s.state), s.protectedIds, covered, weights);
+}
+
 export function surveyFor(
 	snapshot: Snapshot,
 	committed: readonly BlockRecord[],
@@ -317,13 +335,7 @@ export function surveyFor(
 		protectedIds: snapshot.protectedIds,
 		boundaryIds: snapshot.boundaryIds,
 		coveredIds: covered,
-		tokensByEntry: queueTokenWeights(
-			snapshot.alignmentEntries,
-			snapshot.state,
-			snapshot.protectedIds,
-			covered,
-			snapshot.tokensByEntry,
-		),
+		tokensByEntry: queueWeights(snapshot, covered),
 		availableBlockIds: available,
 		reducedBlockIds: appliedBlockIds(snapshot),
 	});

@@ -135,9 +135,10 @@ A completed and committed `Compaction:N` block can replace the raw entries that 
 2. A reduced compaction block is removed as a whole.
 3. An applied pair edit renders the complete group as labelled history, preserving the other pairs.
 4. A fully spent large interaction may be replaced as one historical record.
-5. Other applied marks blank individual messages while preserving native tool pairing.
+5. Whole-message marks blank individual messages while preserving native tool pairing.
+6. A reasoning-only mark removes Thinking and signed history from a retained Gemini tool step.
 
-A plugin may take a long script, nested object or list and return only an ID. Marking the result alone removes its body. Marking the assistant alone removes its text and thinking, keeping native call IDs, names and exact argument values. A reduced tool-calling Assistant contains only those calls. An unambiguous result still carries the address, even if the result is reduced too (e.g. `[#47 omitted] [call #46]`). When pairing is ambiguous, use search or a known ordinal. A reduced Assistant with no calls retains a text placeholder so its turn has content. Literal `[#N omitted]` in the original commentary is ordinary model output; only applied marks determine reduction. Stale thought signatures are dropped on reduced calls. A shortened path or edit span would describe a different action, so the request path never calls `reduceToolCallArguments()` to rewrite arguments.
+A plugin may take a long script, nested object or list and return only an ID. Marking the result alone removes its body. Marking the assistant alone removes its text and thinking, keeping native call IDs, names and exact argument values. A reduced tool-calling Assistant contains only those calls. An unambiguous result still carries the address, even if the result is reduced too (e.g. `[#47 omitted] [call #46]`). When pairing is ambiguous, use search or a known ordinal. A reduced Assistant with no calls retains a text placeholder so its turn has content. Literal `[#N omitted]` in the original commentary is ordinary model output; only applied marks determine reduction. Reduced calls discard stale signatures; signed Gemini steps use the placeholder described below. A shortened path or edit span would describe a different action, so the request path never calls `reduceToolCallArguments()` to rewrite arguments.
 
 To release the inputs, mark the assistant and **every** paired result only when the entire interaction is spent. Separate submissions work. An `arguments retained` receipt means paired results are still unmarked. Once all marks apply, one generated history marker can stand in for the whole group:
 
@@ -157,6 +158,16 @@ A committed block must also preserve Pi-native tool associations in the current 
 
 All projection changes are request-local. Raw Pi session files remain available for TUI rendering, export, and later reads.
 
+### Signed Gemini tool steps
+
+`Reasoning:44` addresses the Assistant at #44, even when the result shows `[call #44/2]`. One mark covers the entire parallel step. It uses the same queue and protected tail as `#44`. Queue it on the originating provider, model and `google-generative-ai` API for a Gemini 3/4 Assistant with a tool call and a replayable signature. Unsigned replies, other protocols (including Neon over Anthropic Messages) and result ordinals are rejected for this target.
+
+Projection removes Thinking parts and the old signatures on text and calls. It keeps commentary and places Google’s [validation placeholder](https://ai.google.dev/gemini-api/docs/thought-signatures#faqs) `skip_thought_signature_validator` on the first function call only. A whole-Assistant reduction uses the same placeholder if a signed step stays native. Call order, names, IDs, arguments and results are unchanged by the reasoning mark. Pi strips signatures on foreign routes. The Session keeps its original messages.
+
+- A whole-message mark subsumes a waiting reasoning mark. A reasoning mark alone never authorizes folding a tool group. It can follow an independent result reduction. While pending, it reserves the step against overlapping pair edits and range summaries. Once applied, it leaves the step available for further edits subject to their usual rules.
+- Queue credit uses the estimated difference between the original and retained step. A later fold can release only what remains. Missing calibrated output can leave the estimate closer to the size of the visible Thinking summary than to the original reasoning usage.
+- Admission matches the placeholder to its projected call group, name, arguments and ID, even when signed output is paused. It charges the visible content without reserving the original Assistant output. The placeholder supplies no signed evidence for occupancy or image learning. Provider usage after the rewrite is a separate observation.
+
 ## 3. Triggers and reduce queue
 
 A normal request compares the current projection with the same request after all compatible, ready work. Score the difference in material weights, including arguments, markers and replacement text. The active profile sets the working target for all its routes. The planner uses it to time ready edits. Provider capacity and an explicit `hardInputTokens` policy independently govern sending.
@@ -169,7 +180,7 @@ Application timing:
 - Below target with no forecast pressure, accumulate ready edits indefinitely. Neither queue volume nor elapsed requests alone can break the prefix. Even at low usage, a positive batch can ride a proven change if the entire edit starts inside the already affected suffix. Ordinary appends and retries cannot create that opportunity.
 - Entering current or forecast pressure triggers ready work. When a compatible window is available to the planner, approaching 90% of that window expedites ready work. During sustained pressure, a batch covering the current gap or saving at least 2048 tokens above target can apply before it covers the forecast. Within the last min(1024, 1% of target) tokens, recover that margin if saving at least 2048 or aged three requests. Smaller high-water batches can wait three further successful primary completions. When neither tokens versus target nor percentage can establish occupancy, use the queue or net threshold and the same three-request fallback. Repeat renders, failed attempts and new queue arrivals do not advance or restart its clock. Reopening resets the in-memory planner trend and wait counters; queued operations and matching occupancy checkpoints persist. The cursor keeps the legacy class and records the more precise optional `policyReason` (`pressure`, `urgent`, `volume`, `ride`, `wait`).
 
-`/ctx-reduce <tags>` and the model-side `ctx_reduce` tool share the same queue. Targets are `#N` raw message ordinals or `Compaction:N` blocks; comma-separated values and ranges are supported. Queueing does not alter the current request. `/ctx-flush` forces one trigger, and can apply a reduction queue even when no compression block is ready. Targets inside the protected tail may be queued but do not count as actionable until they leave the tail.
+`/ctx-reduce <tags>` and the model-side `ctx_reduce` tool share the same queue. Targets are `#N` raw message ordinals, `Reasoning:N` on signed Gemini tool steps, or `Compaction:N` blocks. Each comma-separated target or range has its own prefix, e.g. `Reasoning:44,Reasoning:49,#52`. Queueing does not alter the current request. `/ctx-flush` forces one trigger, and can apply a reduction queue even when no compression block is ready. Targets inside the protected tail may be queued but do not count as actionable until they leave the tail.
 
 ## 4. Asynchronous compression
 
@@ -428,7 +439,7 @@ The default factory uses Pi's agent directory. A launcher may instead call `regi
 | --- | --- |
 | `/ctx-info` | Show current usage and work in the terminal. `--full` opens the detailed ledger, also the default outside the TUI. A Session ID selects a sidecar-only report. |
 | `/ctx-tokenizer` | Check the current counter, install the pinned vocabulary after confirmation, or hide its offer. |
-| `/ctx-reduce <tags>` | Queue message or block targets. |
+| `/ctx-reduce <tags>` | Queue message, signed Gemini reasoning or block targets. |
 | `/ctx-flush` | Apply ready work immediately. |
 | `/ctx-dig [topic]` | Investigate prior work in this cwd using `ctx_dig` for this run only. |
 | `/ctx-check` | Inspect route capabilities and the current pause locally. |

@@ -35,6 +35,20 @@ test("ranges also accept the .. form and duplicate tags collapse", () => {
 	]);
 });
 
+test("a spaced Reasoning prefix never promotes its number to a whole-message mark", () => {
+	const { targets, invalid } = parseTags("Reasoning: 12, Reasoning:13-14; reasoning:12 #14 Compaction:3");
+	assert.deepEqual(invalid, []);
+	assert.deepEqual(targets.map(formatTarget), ["Reasoning:12", "Reasoning:13", "Reasoning:14", "#14", "Compaction:3"]);
+});
+
+test("both endpoints of a spaced reasoning range stay partial, including reversed ranges", () => {
+	const { targets, invalid } = parseTags("Reasoning: #12 - 14, Reasoning:16.. 17; Reasoning:24 - 20 #25");
+	assert.deepEqual(targets.map(formatTarget), [
+		"Reasoning:12", "Reasoning:13", "Reasoning:14", "Reasoning:16", "Reasoning:17", "#25",
+	]);
+	assert.deepEqual(invalid, ["Reasoning:24-20"]);
+});
+
 test("labels round-trip through formatTarget", () => {
 	assert.equal(formatTarget({ kind: "message", ordinal: 9 }), "#9");
 	assert.equal(formatTarget({ kind: "block", blockId: 2 }), "Compaction:2");

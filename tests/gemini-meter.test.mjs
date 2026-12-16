@@ -10,6 +10,7 @@ import { feedbackFor } from "../src/feedback.ts";
 import { occupancy, sizingFor } from "../src/occupancy.ts";
 import { materialCounter } from "../src/material.ts";
 import { assistantTail } from "../src/entries.ts";
+import { geminiSignature, signedAppend } from "../src/gemini-wire.ts";
 
 const route = { provider: "proxy", model: "gemini-4-neon", api: "google-generative-ai", contextWindow: 1048576 };
 const signature = "Zml4dHVyZQ==";
@@ -69,6 +70,18 @@ test("same-model Google signatures count one accepted output, including parallel
 	}
 	assert.equal(n({ ...response(1), content: [call, { ...call, id: "b" }] }, accepted), 100);
 	assert.ok(n({ ...response(1), content: [{ ...call, thoughtSignature: "invalid!" }] }, accepted) < 50);
+});
+
+test("a Google dummy call signature cannot carry prior output or teach the image meter", () => {
+	const n = materialCounter(route, s => s.length);
+	const dummy = "skip_thought_signature_validator";
+	const msg = { ...response(1), content: [{ ...call, thoughtSignature: dummy }] };
+	const sample = { output: { total: 4000, reasoning: 3987 } };
+	assert.equal(n(msg, sample), 13);
+	assert.equal(geminiSignature(msg), undefined);
+	const row = { role: "model", parts: [{ functionCall: { name: "read", args: {} }, thoughtSignature: dummy }] };
+	assert.equal(signedAppend(route.api, [row], [dummy]).carried, false);
+	assert.equal(signedAppend(route.api, [row], [signature]).carried, false);
 });
 
 test("Gemini media working estimate is separate from per-image admission allowance", () => {

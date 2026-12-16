@@ -5,7 +5,7 @@ import { registerWorkers } from "./src/workers.ts";
 import { contextSummary } from "./src/prompt.ts";
 import { feedbackFor } from "./src/feedback.ts";
 import { Type } from "typebox";
-import { reductionText } from "./src/vendor/step-feedback.js";
+import { reductionText } from "./src/reduction.ts";
 import {
 	compact as piCompact,
 	DEFAULT_COMPACTION_SETTINGS,
@@ -53,7 +53,7 @@ import { parseTags } from "./src/tags.ts";
 import { openDynamitePanel, type PanelState } from "./src/tui-panel.ts";
 import { searchableMultiSelect, searchableSelect } from "./src/tui-select.ts";
 import { registerContextTools } from "./src/context-tools.ts";
-import { createReduceTool } from "./src/tool.ts";
+import { createReduceTool, CTX_REDUCE_PARAMETERS } from "./src/tool.ts";
 import { DYNAMITE_VERSION } from "./src/version.ts";
 
   type CompressionModel = NonNullable<
@@ -243,7 +243,7 @@ async function runPanelAction(
 	if (rowId === "reduceMessages") {
 		const input = await ctx.ui.input(
 			"Reduce",
-			"message tags, for example #3-5 or Compaction:1",
+			"targets, for example #3-5, Compaction:1 or Reasoning:4",
 		);
 		if (input === undefined) return;
 		await queueReduction(ctx, runtime, input);
@@ -400,7 +400,7 @@ async function queueReduction(
 	if (parsed.targets.length === 0) {
 		notify(
 			ctx,
-			`Nothing to queue in "${args.trim()}". Use #N (ranges like 3-5) or Compaction:N.`,
+			`Nothing to queue in "${args.trim()}". Use #N (ranges like 3-5), Compaction:N or Reasoning:N.`,
 			"warning",
 		);
 		return;
@@ -645,8 +645,7 @@ export function registerDynamite(
 		parameters: Type.Object(
 			{
 				tags: Type.String({
-					description:
-						'Raw message ordinals (#12,15-17) or stored blocks (Compaction:2); multiple values are comma-separated.',
+					description: CTX_REDUCE_PARAMETERS.properties.tags.description,
 				}),
 				reason: Type.Optional(
 					Type.String({ description: "Optional reason for this reduction." }),
@@ -657,7 +656,7 @@ export function registerDynamite(
 	});
 
 	pi.registerCommand("ctx-reduce", {
-		description: "Queue raw messages or stored compaction blocks for removal",
+		description: "Queue messages, summary blocks or signed Gemini call reasoning for removal",
 		handler: async (args, ctx) => queueReduction(ctx, runtime, args),
 	});
 
