@@ -1,6 +1,7 @@
 /** Final projection checks. Only an explicit route cap or a one-shot
  * authorization can remove history. Provider limits are observed separately. */
 import type { MessageLike } from "./entries.ts";
+import { GOOGLE_DUMMY } from "./google-reasoning.ts";
 import type { DynamiteConfig } from "./config.ts";
 import { feedbackFor, type FeedbackModel } from "./feedback.ts";
 import { geminiMeter, modelIdentity } from "./tokenizer-families.ts";
@@ -113,6 +114,40 @@ type Reply = {
 };
 type Binding = { reply: Reply; index: number };
 
+// Bind protocol placeholders independently of output allowances. IDs can
+// repeat across completed steps, so match the call group as well as its first
+// call. A History Cut can renumber groups but retains the original wire parts.
+function googlePlaceholders(projected: ProjectionOutcome, route: Route, payload: unknown) {
+	const bound = new Set<Item>();
+	if (route.api !== google) return bound;
+	const expected = new Map<number, string>();
+	let group = 0;
+	for (const m of projected.messages) {
+		if (m.role !== "assistant" || !Array.isArray(m.content) ||
+			m.stopReason === "error" || m.stopReason === "aborted") continue;
+		const first = m.content.find(p => p.type === "toolCall");
+		if (!first) continue;
+		if (m.api === google && m.model === route.model && m.provider === route.provider &&
+			first.thoughtSignature === GOOGLE_DUMMY)
+			expected.set(group, digest([first.name, first.arguments ?? {}, first.id]));
+		group++;
+	}
+	if (!expected.size) return bound;
+	group = 0;
+	if (object(payload) && Array.isArray(payload.contents)) for (const row of payload.contents) {
+		if (!object(row) || row.role !== "model" || !Array.isArray(row.parts)) continue;
+		const first = row.parts.find(p => object(p) && object(p.functionCall));
+		if (!first) continue;
+		const key = expected.get(group++);
+		if (key === undefined || first.thoughtSignature !== GOOGLE_DUMMY) continue;
+		const { name, args, id } = first.functionCall;
+		if (key === digest([name, args, id])) bound.add(first);
+	}
+	if (bound.size !== expected.size)
+		throw new AdmissionError("REASONING", "Google reasoning placeholder missing or changed. Check the projected call.");
+	return bound;
+}
+
 function allowances(snapshot: Snapshot, projected: ProjectionOutcome, route: Route, trust?: boolean, images?: number) {
 	const reasoning = new Map<string, number>();
 	const bindings = new Map<string, Binding | null>();
@@ -141,7 +176,7 @@ function allowances(snapshot: Snapshot, projected: ProjectionOutcome, route: Rou
 			for (const [index, part] of msg.content.entries()) {
 				if (route.api === google || route.api === anthropic) {
 					const sig = part.thinkingSignature ?? part.thoughtSignature ?? part.textSignature;
-					if (!sig) continue;
+					if (!sig || (route.api === google && sig === GOOGLE_DUMMY)) continue;
 					const block: Item = part;
 					const key =
 						part.type === "toolCall"
@@ -199,7 +234,8 @@ function remainder(binding: Binding, at: number, list: Item[], tokens: (text: st
 	return Math.max(0, reply.output - visible);
 }
 
-function frames(payload: unknown, api: string, count: Counter, budget?: ReturnType<typeof allowances>) {
+function frames(payload: unknown, api: string, count: Counter, budget?: ReturnType<typeof allowances>,
+	placeholders?: ReadonlySet<Item>) {
 	if (
 		!object(payload) ||
 		payload.previous_response_id ||
@@ -285,13 +321,14 @@ function frames(payload: unknown, api: string, count: Counter, budget?: ReturnTy
 		for (const p of v) {
 			if (!object(p)) return media();
 			if (api === google) {
+				if (p.thoughtSignature === GOOGLE_DUMMY && !placeholders?.has(p)) throw reasoningError();
 				if (object(p.inlineData)) {
 					image(p.inlineData.mimeType, p.inlineData.data);
 					continue;
 				}
 				if (p.fileData || p.videoMetadata || p.inline_data || p.file_data) return media();
 				const { thoughtSignature, ...visible } = p;
-				if (thoughtSignature) {
+				if (thoughtSignature && thoughtSignature !== GOOGLE_DUMMY) {
 					const c = p.functionCall;
 					opaque(
 						digest(
@@ -405,7 +442,8 @@ export function admitRequest(input: {
 	if (block) throw block;
 	const count: Counter = encoder ?? ((text) => Buffer.byteLength(text));
 	const budget = allowances(snapshot, projected, route, output, images);
-	const { payload, field, parts, total, uncertain, weigh } = frames(input.payload, route.api, count, budget);
+	const placeholders = googlePlaceholders(projected, route, input.payload);
+	const { payload, field, parts, total, uncertain, weigh } = frames(input.payload, route.api, count, budget, placeholders);
 	const explicit =
 		route.api === google && object(payload.config)
 			? payload.config.maxOutputTokens
@@ -533,7 +571,7 @@ export function admitRequest(input: {
 		...(efforts?.reasoning ? { reasoning: efforts.reasoning } : {}),
 		[field]: revised,
 	};
-	const final = frames(outgoing, route.api, count, budget);
+	const final = frames(outgoing, route.api, count, budget, placeholders);
 	mapped(() => checkPairs(final.parts, route));
 	if (
 		final.total !== remaining ||

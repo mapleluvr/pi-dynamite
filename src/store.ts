@@ -93,7 +93,9 @@ export type BlockRecord = {
 export type ReduceOperation = "queue" | "unqueue" | "apply";
 
 export type ReduceTargetRecord =
-	{ kind: "message"; entryId: string; callGroup?: string } | { kind: "block"; blockId: number };
+	| { kind: "message"; entryId: string; callGroup?: string }
+	| { kind: "reasoning"; entryId: string }
+	| { kind: "block"; blockId: number };
 
 export type ReduceRecord = {
 	type: "reduce";
@@ -321,6 +323,10 @@ function asStringArray(value: unknown): string[] | undefined {
 function parseTarget(value: unknown): ReduceTargetRecord | undefined {
 	const raw = fields(value);
 	if (!raw) return undefined;
+	if (raw.kind === "reasoning") {
+		const entryId = asString(raw.entryId);
+		return entryId ? { kind: "reasoning", entryId } : undefined;
+	}
 	if (raw.kind === "message") {
 		const entryId = asString(raw.entryId);
 		if (entryId === undefined) return;
@@ -614,7 +620,7 @@ function isOnPath(
 
 /** Two reduce targets are the same item (used while folding queue/unqueue). */
 function sameTarget(a: ReduceTargetRecord, b: ReduceTargetRecord): boolean {
-	if (a.kind === "message" && b.kind === "message")
+	if (a.kind !== "block" && b.kind === a.kind)
 		return a.entryId === b.entryId;
 	if (a.kind === "block" && b.kind === "block") return a.blockId === b.blockId;
 	return false;
@@ -715,6 +721,9 @@ export function foldRecords(
 		if (record.type === "reduce") {
 			for (const target of record.targets) {
 				if (record.op === "queue") {
+					// A later whole-message mark subsumes a waiting reasoning mark.
+					if (target.kind === "message")
+						state.pending = state.pending.filter(t => t.kind !== "reasoning" || t.entryId !== target.entryId);
 					if (!state.pending.some((candidate) => sameTarget(candidate, target)))
 						state.pending.push(target);
 					continue;

@@ -54,6 +54,8 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 				reasoning: history.includes("opaque-"),
 				image: history.includes("data:image/") || history.includes("iVBORw0KGgoAAA"),
 				signed: history.includes("Zml4dHVyZQ==") || history.includes("opaque-"),
+				googleCalls: body.contents?.flatMap(row => row.parts.filter(p => p.functionCall)
+					.map(p => [p.functionCall.id, p.functionCall.name, p.thoughtSignature])),
 				prompt: JSON.stringify(body.system ?? body.systemInstruction ?? body.input ?? "").length,
 				result: history.includes("SOURCE_572"),
 				archive: history.includes("PAST_572"),
@@ -1131,6 +1133,29 @@ for (const api of [responses, chat, "anthropic-messages", "google-generative-ai"
 		await again.close();
 	});
 }
+test("Google: a queued Reasoning mark changes one call signature on the actual Pi transport after restart", async t => {
+	const f = await setup(t, "google-generative-ai", [read, read, undefined, undefined]);
+	f.profile({}, { protectedTail: { steps: 2, tokens: 1 } });
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	assert.equal(f.rows.length, 3, JSON.stringify(pi.notices));
+	const before = f.rows.at(-1).googleCalls;
+	assert.deepEqual(before.map(c => c[2]), ["Zml4dHVyZQ==", "Zml4dHVyZQ=="]);
+	await pi.prompt("/ctx-reduce Reasoning:2", "queued");
+	assert.match(pi.notices.at(-1), /queued 1 item.*Reasoning:2/);
+	await pi.prompt("/ctx-flush", "applied");
+	await pi.close();
+	const again = await f.open();
+	await again.prompt("NEXT");
+	assert.equal(f.rows.length, 4, JSON.stringify(again.notices));
+	const expected = structuredClone(before);
+	expected[0][2] = "skip_thought_signature_validator";
+	assert.deepEqual(f.rows.at(-1).googleCalls, expected);
+	assert.equal(f.rows.at(-1).readResults, 2);
+	assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 2);
+	await again.close();
+});
+
 for (const api of ["anthropic-messages", "google-generative-ai", "openai-codex-responses"]) {
 	test(api + ": real SDK sends signed tools, screenshot and restart to loopback", async (t) => {
 		const f = await setup(t, api, [read, image, undefined]);

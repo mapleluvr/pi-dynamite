@@ -12,9 +12,11 @@
  * Must stay free of Pi runtime imports so unit tests can run under plain Node.
  */
 
+import { GOOGLE_DUMMY, releaseReasoning } from "./google-reasoning.ts";
+
 export type ToolCallArgumentsLike = Record<string, unknown>;
 
-type MessagePart = {
+export type MessagePart = {
 	type?: string;
 	text?: string;
 	id?: string;
@@ -560,12 +562,12 @@ export function blankVisibleText(
 			// live call into a different one (truncated paths, URLs, edit spans).
 			// Payload reduction belongs to the surrounding trajectory, never inside a
 			// tool call.
-			const toolCalls = partsOf(message)
+			const toolCalls = partsOf(releaseReasoning(message))
 				.filter((part) => part.type === "toolCall")
 				.map((part) => {
 					const reduced = { ...part };
-					// This is a reduced historical call, not the signed original.
-					delete reduced.thoughtSignature;
+					if (message.api !== "google-generative-ai" || part.thoughtSignature !== GOOGLE_DUMMY)
+						delete reduced.thoughtSignature;
 					return reduced;
 				});
 			// A native call is already a valid Assistant turn. A text placeholder

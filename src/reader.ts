@@ -7,7 +7,7 @@ import type { DynamiteConfig } from "./config.ts";
 import type { HostView } from "./runtime.ts";
 import { selectAppliedBlocks } from "./projection.ts";
 import { projectionState, type Snapshot } from "./snapshot.ts";
-import { pairProjection } from "./vendor/tool-pairs.js";
+import { pairProjection } from "./reduction.ts";
 import {
 	createContextIndex,
 	createContextReader,

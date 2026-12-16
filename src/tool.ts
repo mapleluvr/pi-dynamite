@@ -4,7 +4,8 @@
  */
 
 import type { HostView, DynamiteRuntime } from "./runtime.ts";
-import { REDUCE_GUIDANCE, reductionText } from "./vendor/step-feedback.js";
+import { REDUCE_GUIDANCE } from "./vendor/step-feedback.js";
+import { reductionText } from "./reduction.ts";
 import { parseTags } from "./tags.ts";
 
 export const CTX_REDUCE_TOOL_NAME = "ctx_reduce";
@@ -22,7 +23,7 @@ export const CTX_REDUCE_PARAMETERS = {
 		tags: {
 			type: "string",
 			description:
-				'Targets to queue for removal, e.g. "#12,15-17" for raw message blocks or "Compaction:2" for a finished compaction block. Ranges and multiple values separated by commas are allowed.',
+				'Comma-separated targets: messages (#12,15-17), finished summaries (Compaction:2), or just spent reasoning from a signed Google Gemini 3/4 tool step (Reasoning:12, using the assistant number; keeps prose, calls and results).',
 		},
 		reason: {
 			type: "string",
@@ -34,7 +35,7 @@ export const CTX_REDUCE_PARAMETERS = {
 } as const;
 
 export const CTX_REDUCE_DESCRIPTION =
-	"Queue numbered messages or Compaction:N blocks for removal. " + REDUCE_GUIDANCE;
+	"Queue messages or Compaction:N blocks for removal. On native Gemini 3/4, use Reasoning:N for spent reasoning alone on signed tool step #N. " + REDUCE_GUIDANCE;
 
 export type ReduceToolDeps = {
 	runtime: DynamiteRuntime;
@@ -60,7 +61,7 @@ export function createReduceTool(deps: ReduceToolDeps) {
 			const parsed = parseTags(params?.tags ?? "");
 			if (parsed.targets.length === 0) {
 				throw new Error(
-					`No usable tags in "${params?.tags ?? ""}". Use #N for raw messages (ranges like 3-5) or Compaction:N for a compaction block.`,
+					`No usable tags in "${params?.tags ?? ""}". Use #N for raw messages (ranges like 3-5) or Compaction:N for a compaction block, Reasoning:N for signed Gemini calls.`,
 				);
 			}
 

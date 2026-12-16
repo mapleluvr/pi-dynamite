@@ -22,6 +22,7 @@ import {
 } from "./entries.ts";
 import { spentCallRanges, toolGroups, type SpentCallRange } from "./vendor/step-feedback.js";
 import type { ReduceTargetRecord } from "./store.ts";
+import { releaseReasoning } from "./google-reasoning.ts";
 import { intersectsProtected } from "./protected-tail.ts";
 
 export type ProjectionBlock = {
@@ -44,7 +45,8 @@ export type ProjectionState = {
 	/** Raw entry ids blanked by a reduce trigger. */
 	reducedEntries: ReadonlySet<string>;
 	/** Only new assistant marks may carry a proof for a complete interaction. */
-	callMarks?: readonly ReduceTargetRecord[];
+	callMarks?: readonly Exclude<ReduceTargetRecord, { kind: "reasoning" }>[];
+	reducedReasoning?: ReadonlySet<string>;
 };
 
 export type VisibleEntry = {
@@ -398,7 +400,7 @@ export function project(input: LegacyDisplay & {
 	}
 
 	for (let index = 0; index < messages.length; index += 1) {
-		const message = messages[index];
+		let message = messages[index];
 		const id = alignment.perIndex[index];
 		owners[out.length] = id ? [id] : [];
 		if (id && cut.has(id)) {
@@ -469,6 +471,7 @@ export function project(input: LegacyDisplay & {
 			continue;
 		}
 
+		if (state.reducedReasoning?.has(entryId)) message = releaseReasoning(message);
 		if (message.role === "assistant" && !input.legacyTags?.has(entryId)) {
 			const displayed = assistantTail(message, ordinal);
 			if (displayed !== message) tagged++;

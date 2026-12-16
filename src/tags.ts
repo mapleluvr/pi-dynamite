@@ -3,6 +3,7 @@
  *
  * Two numbering spaces:
  *   `#N`              raw message blocks, N = host entry ordinal (see entries.ts)
+ *   `Reasoning:N`     reasoning only, on a signed Google call step at #N
  *   `Compaction:N`    finished compaction blocks, N = blockId
  *
  * Ranges expand over the numbering space (`3-5` = 3,4,5); a compaction block is
@@ -11,6 +12,7 @@
 
 export type TagTarget =
 	| { kind: "message"; ordinal: number }
+	| { kind: "reasoning"; ordinal: number }
 	| { kind: "block"; blockId: number };
 
 export type ParsedTags = {
@@ -22,13 +24,13 @@ export type ParsedTags = {
 const COMPACTION_PREFIX = "compaction:";
 
 function parseSpace(
-	space: "message" | "block",
+	space: TagTarget["kind"],
 	range: { from: number; to: number },
 	targets: TagTarget[],
 ): void {
 	for (let value = range.from; value <= range.to; value += 1) {
 		if (!Number.isSafeInteger(value)) return;
-		if (space === "message") targets.push({ kind: "message", ordinal: value });
+		if (space !== "block") targets.push({ kind: space, ordinal: value });
 		else targets.push({ kind: "block", blockId: value });
 	}
 }
@@ -37,12 +39,15 @@ function parseFragment(fragment: string, targets: TagTarget[]): boolean {
 	const trimmed = fragment.trim();
 	if (!trimmed) return false;
 
-	let space: "message" | "block" = "message";
+	let space: TagTarget["kind"] = "message";
 	let body = trimmed;
 	const lower = trimmed.toLowerCase();
 	if (lower.startsWith(COMPACTION_PREFIX)) {
 		space = "block";
 		body = trimmed.slice(COMPACTION_PREFIX.length).trim();
+	} else if (lower.startsWith("reasoning:")) {
+		space = "reasoning";
+		body = trimmed.slice("reasoning:".length).trim();
 	} else if (trimmed.startsWith("#")) {
 		body = trimmed.slice(1).trim();
 	}
@@ -73,7 +78,11 @@ export function parseTags(input: string): ParsedTags {
 	const targets: TagTarget[] = [];
 	const invalid: string[] = [];
 	const seen = new Set<string>();
+	// Keep the qualifier attached; a stray space must never turn a partial
+	// mark into permission to remove the entire Assistant message.
 	const fragments = input
+		.replace(/(^|[\s,;])reasoning\s*:\s*#?\s*(?=\d)/gi, "$1Reasoning:")
+		.replace(/(^|[\s,;])(Reasoning:\d+)\s*(-|\.\.)\s*#?\s*(?=\d)/g, "$1$2$3")
 		.trim()
 		.split(/[\s,;]+/)
 		.filter((fragment) => fragment.length > 0);
@@ -95,7 +104,6 @@ export function parseTags(input: string): ParsedTags {
 }
 
 export function formatTarget(target: TagTarget): string {
-	return target.kind === "message"
-		? `#${target.ordinal}`
-		: `Compaction:${target.blockId}`;
+	if (target.kind === "block") return `Compaction:${target.blockId}`;
+	return target.kind === "reasoning" ? `Reasoning:${target.ordinal}` : `#${target.ordinal}`;
 }
