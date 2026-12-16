@@ -3,6 +3,8 @@ import { DEFAULT_IMAGE_RESERVE, routePolicy, type Route } from "./admission.ts";
 import { readConfig, writeConfig, type DynamiteConfig, type TokenProfile } from "./config.ts";
 import { routeKey } from "./feedback.ts";
 import type { PanelCategory, PanelRow } from "./panel.ts";
+import { modelIdentity } from "./tokenizer-families.ts";
+import type { DynamiteStatus } from "./runtime.ts";
 import { gptResponses } from "./reasoning.ts";
 
 const currentTurn = "Current turn";
@@ -13,19 +15,38 @@ const pauseImages = "Pause on inline images";
 const reset = "Default";
 const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
 
-export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: string): PanelCategory {
+export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: string, status?: DynamiteStatus): PanelCategory {
 	const p = routePolicy(config, route, agentDir);
-	const scope = clean(`${route.provider} / ${route.model} · ${route.api}`);
-	const readonly = (id: string, label: string, value: string): PanelRow => ({
+	const identity = modelIdentity(route);
+	const scope = "Overrides apply only to this provider, model ID and API.";
+	const readonly = (id: string, label: string, value: string, description = scope): PanelRow => ({
 		id,
 		label,
-		description: scope,
+		description,
 		currentValue: clean(value),
 		kind: "readonly",
 	});
-	const rows: PanelRow[] = [];
+	const rows: PanelRow[] = [
+		readonly("routeProvider", "Provider", route.provider),
+		readonly("routeModel", "Model ID", route.model),
+		readonly("routeApi", "Protocol", route.api),
+		readonly("routeIdentity", "Meter ID", identity.id + (identity.source === "provider alias" ? " · alias" : ""),
+			"Metering lookup only. Requests use the original model ID."),
+	];
 	if (p.block) rows.push(readonly("routeError", "Check /ctx-check", p.block.code));
 	else {
+		const budget = status?.meter.imageBudget;
+		const sizing = budget && route.api !== "openai-completions"
+			? "Adaptive · ~" + budget.tier.toLocaleString("en-US") + (budget.clip ? " · tiled" : "")
+			: p.imageSizing;
+		rows.push(
+			readonly("routeText", "Text estimate", p.issue ? p.family + " · /ctx-tokenizer" : p.status,
+				p.issue ?? "Working estimate for the projected context."),
+			readonly("imageSizing", "Image estimate", sizing ?? "Reserve fallback",
+				"Working estimate for new images. The send reserve is separate."),
+			readonly("routeCalibration", "Calibration", status?.occupancy?.state ?? "Adaptive",
+				"Automatic per-route calibration. See /ctx-info --full for evidence."),
+		);
 		const signed = p.output !== undefined;
 		const value = p.profile?.trustReasoningOutput;
 		const image = p.profile?.imageReserveTokens;
@@ -34,7 +55,7 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 				id: "trustReasoningOutput",
 				label: "Signed reasoning",
 				kind: signed ? "choice" : "readonly",
-				description: signed ? "Use reported usage once per matching signed reply." : "Chat uses no signed reserve.",
+				description: signed ? "Send check · reserve the output once per matching signed reply." : "Chat uses no signed reserve.",
 				currentValue: !signed
 					? "n/a"
 					: (p.output ? "Reserve" : "Pause") + (value === undefined ? " (default)" : ""),
@@ -44,14 +65,16 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 				id: "imageReserveTokens",
 				label: "Image reserve",
 				kind: "choice",
-				description: "Admission allowance per inline image.",
-				currentValue: (p.images ? String(p.images) : "Pause") + (image === undefined ? " (default)" : ""),
+				description: "Send check · allowance per inline image, separate from working estimates.",
+				currentValue: (p.images ? p.images.toLocaleString("en-US") : "Pause") + (image === undefined ? " (default)" : ""),
 				values: [...new Set([
 					String(DEFAULT_IMAGE_RESERVE), "4096", "16384",
 					...(typeof image === "number" ? [String(image)] : []), pauseImages, reset,
 				])],
 			},
 		);
+		rows.push(readonly("routeLimit", "Input limit", p.profile?.hardInputTokens?.toLocaleString("en-US") ?? "Provider enforced",
+			"A fixed working target does not set a sending limit."));
 		if (gptResponses(route)) rows.push({
 			id: "reasoningReplay", label: "Reasoning replay", kind: "choice",
 			currentValue: p.profile?.reasoningReplay === "selective" ? selective :
@@ -60,13 +83,7 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 			values: [reset, currentTurn, selective],
 		});
 	}
-	rows.push(
-		readonly("routeProvider", "Provider", route.provider),
-		readonly("routeModel", "Model", route.model),
-		readonly("routeApi", "API", route.api),
-		readonly("routeCalibration", "Calibration", "Adaptive"),
-	);
-	return { id: "route", label: "Model metering", rows };
+	return { id: "route", label: "Model & Route", rows };
 }
 
 export function changeRouteSetting(

@@ -12,7 +12,7 @@
 
 import { existsSync } from "node:fs";
 import { adopt, replacement, type Replacement } from "./replacement.ts";
-import { SessionJournal, journalPath, inspectJournal, digest } from "./journal.ts";
+import { SessionJournal, journalPath, previewJournal, inspectJournal, digest } from "./journal.ts";
 import { AdmissionError, admitRequest, type Route } from "./admission.ts";
 import { capacityReport, type OutputFit } from "./provider-capacity.ts";
 import { object } from "./transcript.ts";
@@ -29,7 +29,7 @@ import {
 	createStepFeedback,
 	requestEvidence,
 } from "./vendor/step-feedback.js";
-import { feedbackFor, routeKey, type FeedbackModel } from "./feedback.ts";
+import { routeKey, type FeedbackModel } from "./feedback.ts";
 import { type DynamiteConfig, readConfig } from "./config.ts";
 import {
 	compressWindow,
@@ -40,7 +40,7 @@ import {
 } from "./compressor.ts";
 import { ancestorIds, type EntryLike, type MessageLike, sameMessage, tagVisibleText } from "./entries.ts";
 import { blockReadiness, coveredEntryIds, project, type LegacyDisplay, type ProjectionOutcome } from "./projection.ts";
-import { type ContextUsageLike, type QueueTarget, plannerWindow, selectTriggerTargets, workingTargetLabel } from "./queue.ts";
+import { type ContextUsageLike, type QueueTarget, type QueueItemState, plannerWindow, selectTriggerTargets, workingTargetLabel } from "./queue.ts";
 import {
 	buildSnapshot,
 	candidates as candidateBlocks,
@@ -148,18 +148,26 @@ export type CompressionStarter = (
 
 export type FlushResult = { ok: boolean; message: string };
 
-/**
- * Structured runtime state behind the `/dynamite` Status category. Formatting
- * lives in the panel module, so every host renders identical text for the same
- * state.
- */
+type Reading = ReturnType<typeof occupancy>;
+type Waiting = NonNullable<QueueItemState["reason"]>;
+
+/** Read model without messages, provider item IDs or meter callbacks. */
 export type DynamiteStatus = {
-	/** Current effective projection against the selected model window. */
-	occupancy?: { tokens: number; percent: number; contextWindow: number; state: string; radius?: number };
+	occupancy?: { tokens: number; percent?: number; contextWindow?: number; state: string; radius?: number };
+	meter: Pick<Reading, "signedTokens" | "foreignSteps" | "reported" | "accepted" | "gain" | "lastReview" |
+		"imageBudget" | "possibleReasoningDrop" | "material" | "fixed"> & ReturnType<Reading["composition"]> & {
+		text: string;
+		removed?: { items: number; partial: number; tail: number };
+	};
+	changes: {
+		blocks: number; pairs: number; protectedPairs: number;
+		readyReasoning: number; appliedReasoning: number;
+		key?: string; preview?: number; exposed?: number; hold?: boolean; last?: string;
+	};
 	/** Committed blocks and the step the cursor has compressed through. */
 	blocks: { count: number; throughStep: number };
 	/** Reduce targets still waiting for a trigger. */
-	queue: { count: number; tokens: number };
+	queue: { count: number; tokens: number; ready: number; waiting: Partial<Record<Waiting, number>> };
 	compression: "idle" | "in flight";
 	/** Most recent compression run, when the ledger holds one. */
 	lastRun?: {
@@ -168,8 +176,8 @@ export type DynamiteStatus = {
 		input: number;
 		output: number;
 	};
-	/** Reason the most recent failed run gave, when the ledger holds one. */
-	lastFailure?: string;
+	/** Details stay in the explicit full report. */
+	lastFailure: boolean;
 };
 
 const NOTIFY_THROTTLE_MS = 60_000;
@@ -246,13 +254,18 @@ export class DynamiteRuntime {
 		return this.journal;
 	}
 
+	private inspectionJournal(session: SessionIdentityInput) {
+		if (this.journal || this.shutDown || this.base.storage !== "sqlite") return this.storage(session);
+		return previewJournal({ agentDir: this.agentDir, ...session });
+	}
+
 	// An admitted attempt supersedes a stop even if the user later navigates
 	// back above its anchor. A branch-local fold could resurrect a spent grant.
-	lastTransport(view: HostView): Admission | PauseRecord | undefined {
+	lastTransport(view: HostView, inspectOnly = false): Admission | PauseRecord | undefined {
 		const session = view.session();
 		if (!this.journal && (!session.sessionFile ||
 			!existsSync(journalPath(this.agentDir, session.sessionId)))) return;
-		const records = this.storage(session)?.records ?? [];
+		const records = (inspectOnly ? this.inspectionJournal(session) : this.storage(session))?.records ?? [];
 		for (let i = records.length - 1; i >= 0; i--) {
 			const row = records[i];
 			if (row.type === "pause" || row.type === "admission") return row;
@@ -472,12 +485,45 @@ export class DynamiteRuntime {
 		return { legacy, legacyTagsThrough, legacyAppliedCount };
 	}
 
-	private measure(snapshot: Snapshot, view: HostView, config: DynamiteConfig, first?: ProjectionOutcome) {
+	private measure(snapshot: Snapshot, view: HostView, config: DynamiteConfig, first?: ProjectionOutcome,
+		records = this.journal?.records ?? []) {
 		const switched = !!modelTransition(snapshot.state.lastAdmission, view.feedbackModel)?.switched;
 		const projection = first ?? this.projectOnce(snapshot,
 			snapshot.alignmentEntries.flatMap(e => e.messages), this.legacyDisplay(snapshot, switched).legacy);
 		this.sizing = sizingFor(config, view, this.agentDir, this.sizing);
-		return occupancy(view, snapshot, this.sizing, projection, this.journal?.records ?? [], switched);
+		return occupancy(view, snapshot, this.sizing, projection, records, switched);
+	}
+
+	/** Side-effect-free preview shared by the request planner and the workbench. */
+	private readyProjection(snapshot: Snapshot, messages: MessageLike[], legacy: LegacyDisplay, first: ProjectionOutcome) {
+		const survey = surveyFor(snapshot, committedBlocks(snapshot));
+		const blocks = candidateBlocks(snapshot);
+		const targets = selectTriggerTargets(survey.items);
+		const pairs = pairProjection(snapshot);
+		const pairIds = pairs.ready;
+		let after = first;
+		if (blocks.length || targets.length || pairIds.length) {
+			const state = {
+				...snapshot.state,
+				applied: [...snapshot.state.applied, ...targets],
+				appliedPairIds: new Set([...snapshot.state.appliedPairIds, ...pairIds]),
+				committedBlockIds: adopt(snapshot.state, blocks),
+			};
+			after = this.projectOnce({ ...snapshot, state }, messages, legacy);
+		}
+		return { survey, blocks, targets, pairs, pairIds, after };
+	}
+
+	private prefixPolicy(
+		reading: Reading, after: ProjectionOutcome, config: DynamiteConfig, switched: boolean, converting: boolean,
+	) {
+		const route = reading.sizing.route;
+		const limit = config.tokenProfiles?.find(p => route && routeKey(p) === routeKey(route))?.hardInputTokens;
+		const window = plannerWindow(config.threshold, reading.contextWindow);
+		// Only a compatible window or an explicit cap ends a hold early.
+		const review = !switched && !converting ? reading.prefixReview(after,
+			Math.min(limit ?? Infinity, window ?? Infinity)) : undefined;
+		return { window, review };
 	}
 
 	/** Context hook: returns the messages the provider should receive. */
@@ -507,32 +553,13 @@ export class DynamiteRuntime {
 			return messages;
 		}
 
-		const survey = surveyFor(snapshot, committedBlocks(snapshot));
-		const blocks = candidateBlocks(snapshot);
-		const targets = selectTriggerTargets(survey.items);
-		const pairIds = pairProjection(snapshot).ready;
-		let after = first;
-		if (blocks.length || targets.length || pairIds.length) {
-			const state = {
-				...snapshot.state,
-				applied: [...snapshot.state.applied, ...targets],
-				appliedPairIds: new Set([...snapshot.state.appliedPairIds, ...pairIds]),
-				committedBlockIds: adopt(snapshot.state, blocks),
-			};
-			after = this.projectOnce({ ...snapshot, state }, messages, legacy);
-		}
+		const { survey, blocks, targets, pairIds, after } = this.readyProjection(snapshot, messages, legacy, first);
 		const reading = this.measure(snapshot, view, config, first);
 		const { profile, scope } = reading.sizing;
 		if (after !== first) reading.bind(after);
 		const evidence = requestEvidence(reading.entries, reading.verified);
-		const route = view.feedbackModel;
-		const limit = config.tokenProfiles?.find(p => route && routeKey(p) === routeKey(route))?.hardInputTokens;
 		const converting = this.cutAuthorized(snapshot);
-		const window = plannerWindow(config.threshold, reading.contextWindow);
-		// The fixed working target may exceed the catalog's advisory
-		// ceiling. Only a compatible window or an explicit cap ends a hold early.
-		const review = !switched && !converting ? reading.prefixReview(after,
-			Math.min(limit ?? Infinity, window ?? Infinity)) : undefined;
+		const { window, review } = this.prefixPolicy(reading, after, config, switched, converting);
 		const hold = !!review?.held;
 		const decision = this.planner({
 			// On leaving a protected hold, compare pressure afresh. Reusing
@@ -1097,9 +1124,14 @@ export class DynamiteRuntime {
 	 * a pressure trigger or compatible rewrite. It also applies a queued reduce on its
 	 * own; it only refuses when there is nothing at all to apply.
 	 */
-	flush(view: HostView): FlushResult {
+	flush(view: HostView, expected?: string): FlushResult {
 		const config = this.config(view);
-		const snapshot = this.snapshot(view, config);
+		// Acquire the writer and validate any legacy import before rebinding approval.
+		if (expected !== undefined) this.storage(view.session());
+		const inspected = expected === undefined ? undefined : this.inspect(view, config);
+		if (inspected && inspected.status.changes.key !== expected)
+			return { ok: false, message: "Session or queue changed. Review Changes before applying." };
+		const snapshot = inspected?.snapshot ?? this.snapshot(view, config);
 		const ready = candidateBlocks(snapshot);
 		const survey = surveyFor(snapshot, committedBlocks(snapshot));
 		const applicable = survey.items.filter((item) => item.countable).length;
@@ -1129,21 +1161,16 @@ export class DynamiteRuntime {
 	/** `/ctx-info` body. */
 	info(view: HostView): string {
 		const config = this.config(view);
-		const snapshot = this.snapshot(view, config);
-		const committed = committedBlocks(snapshot);
-		const ready = candidateBlocks(snapshot);
-		const survey = surveyFor(snapshot, committed);
+		const { snapshot, committed, ready, survey, meter: m, status, journal } = this.inspect(view, config);
 		const usage = totalUsage(snapshot.state.runs);
 		const lines: string[] = [];
 
 		lines.push(`session ${snapshot.identity.sessionId}`);
 		lines.push("Pi: use one context manager. Later extensions can change a checked request. Prefer Pakka for stronger host controls.");
-		lines.push(`store ${this.journal?.path ?? snapshot.path}`);
+		lines.push(`store ${journal?.path ?? snapshot.path}`);
 		lines.push("working target: " + workingTargetLabel(config.threshold));
 		if (view.feedbackModel) {
-			const profile = feedbackFor(config, view.feedbackModel, this.agentDir);
-			lines.push(`tokenizer: ${profile.status}`);
-			const m = this.measure(snapshot, view, config);
+			lines.push("tokenizer: " + m.sizing.profile.status);
 			const band = m.radius === undefined ? "" : " · recent error band ±" + m.radius;
 			lines.push(`adaptive occupancy: ~${m.tokens} · ${m.state}${band}`);
 			if (m.imageBudget)
@@ -1165,12 +1192,14 @@ export class DynamiteRuntime {
 				const result = m.accepted === undefined ? "excluded" : "accepted " + m.accepted + scale;
 				lines.push(`last input sample: reported ${m.reported} · ${result}`);
 			}
+			const parts = status.meter.components;
+			lines.push(`materials: arguments ~${parts.arguments} · signed reasoning ~${parts.reasoning} (${status.meter.protectedReasoning} protected) · results ~${parts.results} · other ~${parts.other}`);
 			lines.push(`local projection: ${m.material} · system/tools ~${m.fixed} · Pi estimate (diagnostic only) ${view.usage()?.tokens ?? "n/a"}`);
 		}
-		if (this.journal) {
+		if (journal) {
 			const state = snapshot.state;
 			if (view.feedbackModel) lines.push(...capacityReport(
-				this.journal.records, ancestorIds(snapshot.byId, snapshot.leafId), routeKey(view.feedbackModel), view.endpoint,
+				journal.records, ancestorIds(snapshot.byId, snapshot.leafId), routeKey(view.feedbackModel), view.endpoint,
 			));
 			lines.push(
 				`projection: ${state.managed ? "managed" : "awaiting first confirmed response"} · ${state.prefix.size} stable results · ${state.cut?.ids.length ?? 0} entries cut (ctx_search / ctx_expand)`,
@@ -1192,6 +1221,12 @@ export class DynamiteRuntime {
 		lines.push(
 			`raw accounting (diagnostic): prompt ${snapshot.accounting.lastPromptTokens ?? 0} tok · new work ${snapshot.accounting.newWorkTokens} tok · phase resets ${snapshot.accounting.phaseResets} · measured ${snapshot.accounting.measuredEntries}/estimated ${snapshot.accounting.estimatedEntries} entr(ies)`,
 		);
+		lines.push("reduce: " + status.queue.ready + " ready" +
+			Object.entries(status.queue.waiting).map(([reason, n]) => " · " + n + " " + reason).join("") +
+			" · ready pairs " + status.changes.pairs +
+			(status.changes.preview === undefined ? "" : " · estimated after applying ~" + status.changes.preview));
+		if (status.changes.exposed) lines.push("ready prefix: " + (status.changes.hold ? "batching" : "no hold") +
+			" · protected reasoning at risk ~" + status.changes.exposed);
 		const lastTrigger = snapshot.state.cursor?.lastTrigger;
 		if (lastTrigger) {
 			lines.push(
@@ -1207,41 +1242,71 @@ export class DynamiteRuntime {
 		return lines.join("\n");
 	}
 
-	/**
-	 * Structured counterpart of `info()` for the `/dynamite` Status category.
-	 * Both read the same snapshot; this one returns values, not prose.
-	 */
-	status(view: HostView): DynamiteStatus {
-		const config = this.config(view);
-		const snapshot = this.snapshot(view, config);
+	status(view: HostView, config = this.config(view)): DynamiteStatus {
+		// Detach nested evidence (notably the previous prefix review) from the live journal.
+		return structuredClone(this.inspect(view, config).status);
+	}
+
+	private inspect(view: HostView, config: DynamiteConfig) {
+		const journal = this.inspectionJournal(view.session());
+		const snapshot = this.snapshot(view, config, undefined, journal);
+		const switched = !!modelTransition(snapshot.state.lastAdmission, view.feedbackModel)?.switched;
+		const { legacy } = this.legacyDisplay(snapshot, switched);
+		const messages = snapshot.alignmentEntries.flatMap(e => e.messages);
+		const first = this.projectOnce(snapshot, messages, legacy);
+		const { survey, blocks: ready, targets, pairs, pairIds, after } = this.readyProjection(snapshot, messages, legacy, first);
+		const meter = this.measure(snapshot, view, config, first, journal?.records);
 		const committed = committedBlocks(snapshot);
-		const survey = surveyFor(snapshot, committed);
-		const usage = this.measure(snapshot, view, config);
-		const runs = snapshot.state.runs;
+		const { signedTokens, foreignSteps, reported, accepted, gain, lastReview, imageBudget,
+			possibleReasoningDrop, material, fixed, retention, tokens, contextWindow, state, radius } = meter;
+		const waiting: DynamiteStatus["queue"]["waiting"] = {};
+		for (const item of survey.items) {
+			if (item.reason) waiting[item.reason] = (waiting[item.reason] ?? 0) + 1;
+		}
+		const trigger = snapshot.state.cursor?.lastTrigger;
+		const protectedPairs = "receipt" in pairs ? snapshot.state.pairRecords.reduce((count, record) =>
+			count + (pairs.receipt(record.id)?.edits.filter(e => e.state === "queued" && e.reason === "protected").length ?? 0), 0) : 0;
+		const changes: DynamiteStatus["changes"] = {
+			readyReasoning: targets.filter(t => t.kind === "reasoning").length,
+			appliedReasoning: snapshot.state.applied.filter(t => t.kind === "reasoning").length,
+			blocks: ready.length, pairs: pairIds.length, protectedPairs, last: trigger?.policyReason ?? trigger?.cause,
+		};
+		if (config.enabled && first.aligned && after.aligned && after !== first) {
+			meter.bind(after);
+			changes.preview = meter.projectedTokens(after);
+			const { review } = this.prefixPolicy(meter, after, config, switched, this.cutAuthorized(snapshot));
+			changes.exposed = review?.exposed;
+			changes.hold = review?.held;
+			// Approval binds the projection rather than just a count of queued items.
+			changes.key = digest([this.source(snapshot, config), meter.sizing.scope, view.feedbackScope,
+				journal?.version, targets, pairIds, ready.map(b => b.blockId), changes,
+				// Sources above bind original timestamps. Summary carriers may synthesize a fresh clock.
+				after.messages.map(({ timestamp: _time, ...message }) => message)]);
+		}
+		const { runs } = snapshot.state;
 		const last = runs.at(-1);
 		const status: DynamiteStatus = {
-			blocks: {
-				count: committed.length,
-				throughStep: snapshot.state.cursor?.compressedThroughStep ?? 0,
+			meter: {
+				...meter.composition(),
+				text: meter.sizing.profile.issue === "asset missing" ? "Estimate · /ctx-tokenizer" : meter.sizing.profile.status,
+				signedTokens, foreignSteps, reported, accepted, gain, lastReview, imageBudget, possibleReasoningDrop, material, fixed,
+				removed: retention && { items: retention.removed, partial: retention.partial, tail: retention.tail },
 			},
-			queue: { count: snapshot.state.pending.length, tokens: survey.queuedTokens },
+			changes,
+			blocks: { count: committed.length, throughStep: snapshot.state.cursor?.compressedThroughStep ?? 0 },
+			queue: { count: survey.items.length, tokens: survey.queuedTokens, ready: targets.length, waiting },
 			compression: this.inFlight.has(snapshot.path) ? "in flight" : "idle",
+			lastFailure: !!lastFailure(runs),
 		};
-		if (usage.contextWindow && usage.tokens)
-			status.occupancy = {
-				tokens: usage.tokens, percent: usage.tokens * 100 / usage.contextWindow,
-				contextWindow: usage.contextWindow, state: usage.state, radius: usage.radius,
-			};
-		if (last)
-			status.lastRun = {
-				outcome: last.outcome,
-				stepRange: `${last.stepRange.from}-${last.stepRange.to}`,
-				input: last.usage.input,
-				output: last.usage.output,
-			};
-		const failure = lastFailure(runs);
-		if (failure) status.lastFailure = failure;
-		return status;
+		if (config.enabled && first.aligned && tokens > 0) {
+			const window = contextWindow && contextWindow > 0 ? contextWindow : undefined;
+			status.occupancy = { tokens, percent: window ? tokens * 100 / window : undefined, contextWindow: window, state, radius };
+		}
+		if (last) status.lastRun = {
+			outcome: last.outcome, stepRange: `${last.stepRange.from}-${last.stepRange.to}`,
+			input: last.usage.input, output: last.usage.output,
+		};
+		return { snapshot, committed, ready, survey, meter, status, journal };
 	}
 
 	/** Highest step a ready candidate would cover (0 when none). */
@@ -1307,9 +1372,10 @@ export class DynamiteRuntime {
 		}
 	}
 
-	private snapshot(view: HostView, config: DynamiteConfig, staged?: StoreRecord[]): Snapshot {
+	private snapshot(view: HostView, config: DynamiteConfig, staged?: StoreRecord[],
+		preview?: Pick<SessionJournal, "records">): Snapshot {
 		const session = view.session();
-		const journal = this.storage(session);
+		const journal = preview ?? this.storage(session);
 		this.sizing = sizingFor(config, view, this.agentDir, this.sizing);
 		const contextEntries = view.contextEntries();
 		const snapshot = buildSnapshot({

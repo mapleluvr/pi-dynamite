@@ -97,6 +97,55 @@ export function inspectJournal(path: string): StoreRecord[] {
 	}
 }
 
+function sessionScope({ agentDir, sessionId, sessionFile, cwd, parentSession }: SessionIdentity) {
+	return digest([resolve(agentDir), sessionId, sessionFile && resolve(sessionFile), cwd, parentSession]);
+}
+
+function checkMetadata(db: DatabaseSync, scope: string, source: string) {
+	const meta = db.prepare("SELECT * FROM metadata").get();
+	if (meta?.scope !== scope || meta.schema !== 2) throw Error("Incompatible Session identity/schema");
+	if (meta.legacy !== source)
+		throw Error("Legacy sidecar changed after migration; reconcile before continuing");
+}
+
+function checkedState(db: DatabaseSync, sessionId: string) {
+	const { rows: records, version } = read(db);
+	if (records[0]?.type !== "dynamite-header" || records[0].id !== sessionId)
+		throw Error("Missing Session header");
+	return { records, version };
+}
+
+/** Cold inspection never migrates a legacy file, creates an owner or claims
+ * its write transaction. Approval is revalidated under the real writer. */
+export function previewJournal(identity: SessionIdentity) {
+	if (!identity.sessionFile) return { path: ":memory:", records: [], version: 1 };
+	const path = journalPath(identity.agentDir, identity.sessionId);
+	const legacy = storePathFor(identity);
+	const source = existsSync(legacy) ? readFileSync(legacy) : undefined;
+	if (!existsSync(path)) {
+		if (existsSync(path + ".owner")) throw Error("Missing Session database; inspect original identity");
+		return { path: source ? legacy : path, records: source ? importLegacy(source, identity) : [], version: 1 };
+	}
+	if (!existsSync(path + ".owner")) throw Error("Missing Session owner witness; inspect original identity");
+	const scope = sessionScope(identity);
+	const DB = sqlite();
+	const owner = new DB(path + ".owner", { readOnly: true });
+	try {
+		if (owner.prepare("SELECT scope FROM identity").get()?.scope !== scope)
+			throw Error("Rebound Session database; inspect original identity");
+		const db = new DB(path, { readOnly: true });
+		try {
+			db.exec("BEGIN");
+			checkMetadata(db, scope, source ? sha(source) : "");
+			return { path, ...checkedState(db, identity.sessionId) };
+		} finally {
+			db.close();
+		}
+	} finally {
+		owner.close();
+	}
+}
+
 export class SessionJournal {
 	readonly path: string;
 	readonly records: StoreRecord[] = [];
@@ -111,15 +160,9 @@ export class SessionJournal {
 	}
 
 	constructor(identity: SessionIdentity, version: string) {
-		const { agentDir, sessionId, sessionFile, cwd, parentSession } = identity;
+		const { agentDir, sessionId, sessionFile } = identity;
 		this.path = sessionFile ? journalPath(agentDir, sessionId) : ":memory:";
-		const scope = digest([
-			resolve(agentDir),
-			sessionId,
-			sessionFile && resolve(sessionFile),
-			cwd,
-			parentSession,
-		]);
+		const scope = sessionScope(identity);
 		const DB = sqlite();
 		try {
 			if (sessionFile) {
@@ -143,12 +186,7 @@ export class SessionJournal {
 					? importLegacy(legacy, identity)
 					: [makeHeader(identity, version, new Date().toISOString())];
 			const db = (this.#db = new DB(this.path));
-			if (existing) {
-				const meta = db.prepare("SELECT * FROM metadata").get();
-				if (meta?.scope !== scope || meta.schema !== 2) throw Error("Incompatible Session identity/schema");
-				if (meta.legacy !== source)
-					throw Error("Legacy sidecar changed after migration; reconcile before continuing");
-			}
+			if (existing) checkMetadata(db, scope, source);
 			db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
 			if (sessionFile && db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal")
 				throw Error("WAL required");
@@ -168,10 +206,8 @@ export class SessionJournal {
 					throw Error("Migration verification failed");
 				db.exec("COMMIT");
 			}
-			const state = read(db);
-			if (state.rows[0]?.type !== "dynamite-header" || state.rows[0].id !== sessionId)
-				throw Error("Missing Session header");
-			this.records = state.rows;
+			const state = checkedState(db, sessionId);
+			this.records = state.records;
 			this.#version = state.version;
 			// Keep the identity witness outside the business DB. Re-acquire the
 			// write lock before exposing the handle, and recheck the sequence.

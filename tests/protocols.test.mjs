@@ -190,6 +190,16 @@ test("for a small pressured rewrite GPT preserves recent work for three successf
 	writeConfig(f.agentDir, { ...f.cfg, threshold: { mode: "tokens", tokens: 5000 } });
 	assert.equal(f.rt.reduce(parseTags("#3").targets, "user", f.host).accepted.length, 1);
 	for (let n = 3; n <= 6; n++) {
+		const preview = f.rt.status(f.host);
+		assert.equal(preview.changes.hold, n < 6, "projected hold " + n);
+		assert(preview.changes.exposed > 0);
+		for (let visit = 0; visit < 4; visit++) assert.deepEqual(f.rt.status(f.host), preview);
+		if (n > 3) {
+			const detached = f.rt.status(f.host);
+			assert(detached.meter.lastReview);
+			detached.meter.lastReview.waits = 999;
+			assert.deepEqual(f.rt.status(f.host), preview, "a view cannot change the live prefix review");
+		}
 		const { sent, receipt } = await finish(n);
 		assert.equal(receipt.meter.prefixReview?.held, n < 6, "review " + n);
 		// The fixture returns the parallel results in reverse order.
@@ -384,7 +394,12 @@ test("reasoning alone survives a rejected pressure batch, then permits a later p
 	assert(JSON.stringify(send(await wire()).contents).includes(dummy));
 	assert.equal(f.rt.status(f.host).queue.count, 0);
 	assert.equal(pair("after"), "queued");
-	assert(f.rt.flush(f.host).ok);
+	const preview = f.rt.status(f.host);
+	assert.equal(preview.changes.pairs, 1);
+	assert.equal(preview.queue.count, 0);
+	assert(preview.changes.preview < preview.occupancy.tokens);
+	assert(f.rt.flush(f.host, preview.changes.key).ok);
+	assert.equal(f.rt.status(f.host).occupancy.tokens, preview.changes.preview);
 	const result = JSON.stringify(send(await wire()).contents);
 	assert(result.includes("<dynamite-holder>"));
 	assert(result.includes("EVIDENCE_0_0"));

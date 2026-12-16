@@ -39,6 +39,12 @@ export function plannerWindow(threshold: OccupancyThreshold, window: number | un
 	return window;
 }
 
+/** Percentage shown against the current catalog window. Admission has its own limits. */
+export function workingTargetTokens(threshold: OccupancyThreshold, window?: number) {
+	if (threshold.mode === "tokens") return threshold.tokens;
+	if (window && window > 0) return Math.floor(window * Math.min(threshold.percentage, MAX_TRIGGER_PERCENTAGE) / 100);
+}
+
 export function workingTargetLabel(threshold: OccupancyThreshold) {
 	return threshold.mode === "tokens"
 		? threshold.tokens.toLocaleString("en-US") + " tokens"

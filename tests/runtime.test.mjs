@@ -573,8 +573,12 @@ test("flush commits a finished block and later requests use it", () => {
   const resident=query=>runtime.reader(view).search({query,mode:"exact"}).hits[0].resident;
   assert.equal(resident("turn one"),false);
   assert.equal(resident("first question"),true);
-	const result = runtime.flush(view);
+	const preview = runtime.status(view);
+	assert.equal(preview.changes.blocks, 1);
+	assert.equal(preview.queue.count, 0);
+	const result = runtime.flush(view, preview.changes.key);
 	assert.equal(result.ok, true);
+	assert.equal(runtime.status(view).occupancy.tokens, preview.changes.preview);
 	assert.match(result.message, /Compaction:1/);
   assert.equal(resident("turn one"),true);
   assert.equal(resident("first question"),false);

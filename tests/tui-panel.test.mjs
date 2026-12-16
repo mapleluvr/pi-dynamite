@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
 import { DEFAULT_CONFIG } from "../src/config.ts";
-import { panelCategories, statusCategory } from "../src/panel.ts";
+import { workbenchPanel } from "../src/workbench.ts";
 import {
 	DynamitePanel,
 	getVisibleWindow,
@@ -49,12 +49,10 @@ const categories = [
 			},
 			{
 				id: "thresholdTokens",
-				label: "  · absolute tokens",
-				description: "Occupancy trigger in tokens",
-				currentValue: "",
-				kind: "choice",
-				values: ["100000"],
-				inactive: true,
+				label: "Working target",
+				description: "Select a fixed or percentage target",
+				currentValue: "250,000 tokens",
+				kind: "target",
 			},
 		],
 	},
@@ -215,6 +213,13 @@ test("renders a single pane with a breadcrumb below 88 columns", () => {
 	assert.match(text(fields), /> pi-dynamite\s+on/);
 });
 
+test("split terminals keep the movement keys legible instead of clipping a shortcut", () => {
+	const { panel } = makePanel({ width: 52 });
+	panel.render(52);
+	panel.handleInput("OK");
+	assert.match(text(panel.render(52)), /ctrl\+p\/ctrl\+n move/);
+});
+
 test("wide navigation previews categories and activates field semantics", () => {
 	const { panel, results, renderRequests } = makePanel();
 	assert.match(text(panel.render(120)), /> General/);
@@ -257,12 +262,13 @@ test("read-only rows never activate and action rows report an action", () => {
 	assert.equal(results[0]?.fieldId, "triggerNow");
 });
 
-test("renders an explicit marker for the inactive row instead of a blank value", () => {
-	const { panel } = makePanel({
+test("the target row advertises an edit and opens in a single keystroke", () => {
+	const { panel, results } = makePanel({
 		initialState: { categoryId: "trigger", fieldId: "thresholdTokens", focusedPane: "fields" },
 	});
-	assert.match(text(panel.render(120)), /thresholdTokens|absolute tokens/);
-	assert.match(text(panel.render(120)), /\(inactive\)/);
+	assert.match(text(panel.render(120)), /Edit · Select a fixed/);
+	panel.handleInput("OK");
+	assert.equal(results[0].type, "edit");
 });
 
 test("search and configured cancel return complete restorable state", () => {
@@ -321,7 +327,7 @@ test("restores category, field, focus and scroll offsets", () => {
 	};
 	const { panel } = makePanel({ initialState });
 	assert.deepEqual(panel.getState(), initialState);
-	assert.match(text(panel.render(40)), />\s+· absolute tokens/);
+	assert.match(text(panel.render(40)), />\s+Working target/);
 });
 
 test("footer reflects the injected keybindings, not hard-coded keys", () => {
@@ -333,11 +339,14 @@ test("footer reflects the injected keybindings, not hard-coded keys", () => {
 });
 
 test("renders the real settings and status categories without dropping a row", () => {
-	const real = [...panelCategories(DEFAULT_CONFIG), statusCategory({
+	const real = workbenchPanel(DEFAULT_CONFIG, {
 		blocks: { count: 0, throughStep: 0 },
-		queue: { count: 0, tokens: 0 },
+		queue: { count: 0, tokens: 0, ready: 0, waiting: {} },
+		meter: { material: 0, fixed: 0, foreignSteps: 0, signedTokens: 0, protectedReasoning: 0,
+			components: { arguments: 0, reasoning: 0, results: 0, other: 0 } },
+		changes: { blocks: 0, pairs: 0 },
 		compression: "idle",
-	})];
+	}).categories;
 	const expectedRows = real.flatMap((category) => category.rows).length;
 	const { panel } = makePanel({ categories: real });
 	const rendered = panel.render(200).join("\n");

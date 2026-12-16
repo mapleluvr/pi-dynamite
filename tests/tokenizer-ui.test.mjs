@@ -215,12 +215,14 @@ test("No download or success notification for a closed Session", async (t) => {
 test("Quick summary shows work first and leaves raw storage paths for --full", () => {
 	const status = {
 		blocks: { count: 2, throughStep: 31 },
-		queue: { count: 5, tokens: 4192 },
+		queue: { count: 5, tokens: 4192, ready: 5, waiting: {} },
+		changes: { blocks: 0, pairs: 0 },
+		meter: { text: "Estimate" },
 		compression: "idle",
 	};
 	const settings = { enabled: true, autoCompress: false, threshold: { mode: "tokens", tokens: 200000 } };
 	const t = contextSummary(status, settings);
-	assert.match(t, /no usage yet/);
+	assert.match(t, /no usage yet/i);
 	assert.match(t, /200,000/);
 	assert.match(t, /4,192/);
 	assert.match(t, /2 blocks/);
