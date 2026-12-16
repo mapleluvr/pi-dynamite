@@ -4,7 +4,8 @@ import { visibleText, type MessageLike } from "./entries.ts";
 import type { FeedbackModel } from "./feedback.ts";
 import { object, responses } from "./transcript.ts";
 import { geminiImages } from "./gemini-media.ts";
-import { geminiMeter } from "./tokenizer-families.ts";
+import { geminiMeter, modelIdentity } from "./tokenizer-families.ts";
+import { geminiSignature } from "./gemini-wire.ts";
 import { DEFAULT_IMAGE_RESERVE } from "./admission.ts";
 
 type Counter = (text: string) => number | undefined;
@@ -34,12 +35,6 @@ export function dimensions(data: string): [number, number] | undefined {
 	}
 }
 
-function gptGrid(model: string) {
-	return /^(?:openrouter\/)?(?:openai\/)?gpt-(?:5\.6-(?:sol|terra)|6(?:\.\d+)?-(?:astra|sol|terra))(?:-pro)?(?:-\d{4}-\d\d-\d\d)?(?::(?:free|batch|tee|online))?$/i.test(
-		model,
-	);
-}
-
 function image(data: unknown, fallback: number) {
 	if (typeof data !== "string") return fallback;
 	const size = dimensions(data);
@@ -59,7 +54,7 @@ export function outputWitness(m: MessageLike, profile: { countText?: Counter; fa
 		!profile.countText ||
 		profile.family !== "o200k_base" ||
 		!responses(m.api ?? "") ||
-		!gptGrid(m.model ?? "") ||
+		!modelIdentity({ provider: m.provider, model: m.model ?? "" }).grid ||
 		!Array.isArray(m.content) ||
 		!object(m.usage) ||
 		typeof m.usage.reasoning !== "number"
@@ -98,23 +93,13 @@ export function cachedCounter(encode?: Counter) {
 	};
 }
 
-// Match the signature carriers and base64 forms Pi forwards on native Google routes.
-export function googleSignature(m: MessageLike) {
-	if (!Array.isArray(m.content)) return;
-	for (const p of m.content) {
-		const sig = p.type === "toolCall" ? p.thoughtSignature :
-			p.type === "thinking" ? p.thinkingSignature : p.type === "text" ? p.textSignature : undefined;
-		if (sig && sig.length % 4 === 0 && /^[A-Za-z0-9+/_-]+={0,2}$/.test(sig)) return sig;
-	}
-}
-
 /** Assistant-to-input projection, separate from conservative wire admission.
  * Never count the original output on top of serialized visible material. */
 export function materialCounter(route?: FeedbackModel, count?: Counter, reserve = DEFAULT_IMAGE_RESERVE) {
 	const tokens = (s: string) => count?.(s) ?? Math.ceil(s.length / 4);
-	const grid = route && responses(route.api) && gptGrid(route.model);
-	const google = geminiMeter(route) && geminiImages(dimensions);
-	return (m: MessageLike, sample?: Calibration, price = google?.price): number => {
+	const grid = route && modelIdentity(route).grid;
+	const gemini = geminiMeter(route) && geminiImages(dimensions);
+	return (m: MessageLike, sample?: Calibration, price = gemini?.price): number => {
 		if (
 			(m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")) ||
 			(m.role === "bashExecution" && m.excludeFromContext)
@@ -123,7 +108,7 @@ export function materialCounter(route?: FeedbackModel, count?: Counter, reserve 
 		const text = visibleText(m);
 		const assistant = m.role === "assistant";
 		const same = assistant && route && route.model === m.model && route.provider === m.provider && route.api === m.api;
-		if (google && same && sample?.output && googleSignature(m)) return sample.output.total;
+		if (gemini && same && sample?.output && geminiSignature(m)) return sample.output.total;
 		let size = (text ? tokens(text) : 0) + (price?.(m) ?? 0);
 		let frame = m.role === "toolResult" ? 11 : assistant && !text ? 0 : 9;
 		let reasoning = 0;
@@ -137,7 +122,7 @@ export function materialCounter(route?: FeedbackModel, count?: Counter, reserve 
 					frame += 11;
 				}
 				if (p.type === "thinking") {
-					if (!google && same && p.thinkingSignature) opaque = true;
+					if (!gemini && same && p.thinkingSignature) opaque = true;
 					if (p.thinking) reasoning += tokens(p.thinking);
 				}
 			}

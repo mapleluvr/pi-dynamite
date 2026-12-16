@@ -2,8 +2,8 @@ import { counters, observe, predict, type Calibration } from "./calibration.ts";
 import type { MessageLike } from "./entries.ts";
 import { geminiImages, type MediaState } from "./gemini-media.ts";
 import { digest } from "./journal.ts";
-import { dimensions, googleSignature } from "./material.ts";
-import { object } from "./transcript.ts";
+import { dimensions } from "./material.ts";
+import { geminiHistory, geminiSignature, signedAppend } from "./gemini-wire.ts";
 
 export type GeminiCheckpoint = {
 	length: number;
@@ -22,23 +22,8 @@ export function imageMeter(previous?: GeminiCheckpoint, history: Iterable<{ gemi
 	return geminiImages(dimensions, previous?.media, Array.from(history).flatMap(r => r.gemini?.media.charges ?? []), noise);
 }
 
-// Google 3+ can put images inside a functionResponse or in a user part.
-function inlineImages(contents: unknown[]) {
-	let count = 0;
-	for (const row of contents) {
-		if (!object(row) || !Array.isArray(row.parts)) continue;
-		for (const p of row.parts) {
-			if (!object(p)) continue;
-			if (p.inlineData) count++;
-			const response = p.functionResponse;
-			if (object(response) && Array.isArray(response.parts))
-				count += response.parts.filter(part => object(part) && part.inlineData).length;
-		}
-	}
-	return count;
-}
-
 type Preparation = {
+	api: string;
 	payload: unknown;
 	messages: MessageLike[];
 	images: ReturnType<typeof imageMeter>;
@@ -67,13 +52,13 @@ function completedReasoning(messages: MessageLike[], samples: Preparation["sampl
 	for (const m of messages) {
 		if (m.role === "user") completed = total;
 		const n = samples.get(m)?.output?.reasoning;
-		if (n && googleSignature(m)) total += n;
+		if (n && geminiSignature(m)) total += n;
 	}
 	return completed;
 }
 
-function comparePrefix({ payload, messages, previous, prior, samples }: Preparation) {
-	const contents = object(payload) && Array.isArray(payload.contents) ? payload.contents : [];
+function comparePrefix({ api, payload, messages, previous, prior, samples }: Preparation) {
+	const contents = geminiHistory(api, payload);
 	const length = contents.length;
 	const prefix = digest(contents);
 	const last = prior && messages.find(m => samples.get(m) === prior);
@@ -81,11 +66,9 @@ function comparePrefix({ payload, messages, previous, prior, samples }: Preparat
 		(length < previous.length || digest(contents.slice(0, previous.length)) !== previous.prefix);
 	const append = !!previous?.length && !!last && !rewritten && length > previous.length;
 	const added = append ? contents.slice(previous.length) : [];
-	const signed = last && googleSignature(last);
-	const carried = signed && added.some(row => object(row) && row.role === "model" &&
-		Array.isArray(row.parts) && row.parts.some(p => object(p) && p.thoughtSignature === signed));
+	const { carried, images } = signedAppend(api, added, last && geminiSignature(last));
 	const output = append && prior?.raw && carried ? prior.output?.total : undefined;
-	return { prefix, length, rewritten, append, output, images: inlineImages(added) };
+	return { prefix, length, rewritten, append, output, images };
 }
 
 export function prepareGemini(request: Preparation) {

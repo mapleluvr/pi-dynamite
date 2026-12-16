@@ -7,7 +7,7 @@ import { routeKey } from "./feedback.ts";
 import { card, type Palette } from "./prompt.ts";
 import { installVocabulary } from "./install-tokenizer.mjs";
 import { dynamiteRoot } from "./store.ts";
-import { assetFor, geminiMeter } from "./tokenizer-families.ts";
+import { assetFor } from "./tokenizer-families.ts";
 
 type Policy = ReturnType<typeof routePolicy>;
 const widget = "dynamite-tokenizer";
@@ -40,7 +40,7 @@ export function routeDetails(route: Route, p: Policy, theme?: Palette) {
 			"Images",
 			p.images ? p.images.toLocaleString("en-US") + " tokens per image (reserve)" : "Paused · /dynamite route",
 		],
-		...(geminiMeter(route) ? [["Image sizing", "Adaptive · starts at 1,120"] as [string, string]] : []),
+		...(p.imageSizing ? [["Image sizing", p.imageSizing] as [string, string]] : []),
 		["Reasoning", reasoning],
 		["Calibration", "Adaptive · /ctx-info --full"],
 		[

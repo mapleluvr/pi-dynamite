@@ -38,7 +38,7 @@ test("Google native 4 routes offer the shared estimator, never a guessed encoder
 		assert.match(routeDetails(active, p), /ctx-tokenizer/);
 		assert.match(routeDetails(active, p), /1,120/);
 	}
-	for (const other of [{ model: "gemini-4-carbon-clone" }, { model: "other/gemini-4-neon" }, { api: "openai-completions" }])
+	for (const other of [{ model: "gemini-4-carbon-clone" }, { model: "other/gemini-4-neon" }])
 		assert.equal(feedbackFor({}, { ...route, ...other }).family, undefined);
 	assert.equal(feedbackFor({ tokenProfiles: [{ ...route, encoding: "estimate" }] }, route).family, undefined);
 	assert.equal(feedbackFor({}, { ...route, model: "gemini-3.5-flash" }).family, "gemma4");
@@ -106,12 +106,12 @@ if (process.env.DY_TEST_TOKENIZERS) test("search and expand budget the actual es
 
 // Rebuild from serialized receipts on every request, as on reopen. Inject a
 // known text counter so the tests are independent of the optional vocabulary.
-function stream() {
-	const view = { feedbackModel: route, endpoint: "https://test.invalid", usage: () => undefined };
+function stream(active = route, wire = contents => ({ contents })) {
+	const view = { feedbackModel: active, endpoint: "https://test.invalid", usage: () => undefined };
 	const sizing = sizingFor({}, view, import.meta.dirname);
 	sizing.profile = { countText: s => s.length, family: "gemma4", status: "fixture" };
 	sizing.count = s => s.length;
-	sizing.weight = materialCounter(route, sizing.count);
+	sizing.weight = materialCounter(active, sizing.count);
 	const records = [], messages = [], owners = [], contents = [], visible = [], byId = new Map();
 	function add(m) {
 		const id = String(messages.length);
@@ -127,8 +127,8 @@ function stream() {
 	const read = () => occupancy(view, { visible, byId, state: {}, ordinals: new Map(visible.map(e => [e.entryId, e.ordinal])) }, sizing,
 		{ messages, owners, omittedEntries: [], toolSlots: new Map() }, records, true);
 	function finish(input, extra = {}) {
-		const m = { ...response(input, messages.length), ...extra };
-		const meter = read().prepare(messages)({ contents })(m);
+		const m = { ...response(input, messages.length), ...active, ...extra };
+		const meter = read().prepare(messages)(wire(contents, messages))(m);
 		if (!meter) return;
 		records.push({ type: "admission", outcome: "sent", atHostEntryId: owners.at(-1)[0],
 			meter: JSON.parse(JSON.stringify(meter)) });
@@ -144,6 +144,62 @@ function stream() {
 	add(user("x".repeat(19991)));
 	return { read, finish, batch, records, contents, messages, view, add };
 }
+
+test("Anthropic signed thinking and nested images survive a moving cache marker, never a changed payload", () => {
+	const active = { ...route, api: "anthropic-messages" };
+	for (const event of ["cache", "missing", "different", "wrong-slot", "tool-input", "rewrite"]) {
+		const s = stream(active, (_, messages) => {
+			const prefix = { role: "user", content: "task" };
+			if (messages.length === 1) return { messages: [{ ...prefix, content: [
+				{ type: "text", text: "task", cache_control: { type: "ephemeral" } },
+			] }] };
+			const thinking = { type: "thinking", thinking: "notes", signature };
+			if (event === "missing") delete thinking.signature;
+			if (event === "different") thinking.thinking = "other";
+			if (event === "rewrite") prefix.content = "changed";
+			const pictures = messages[2].content.slice(1).map(p => ({ type: "image", source: { type: "base64", data: p.data } }));
+			const tool = { type: "tool_use", input: { content: pictures, thinking } };
+			return { messages: [prefix, { role: "assistant", content: event === "wrong-slot" ? [tool] : [thinking, tool] },
+				{ role: "user", content: [{ type: "tool_result", content: event === "tool-input" ? [] : pictures,
+					cache_control: { type: "ephemeral" } }] }] };
+		});
+		s.finish(20000, { content: [{ type: "thinking", thinking: "notes", thinkingSignature: signature },
+			{ ...call, thoughtSignature: undefined }] });
+		assert.equal(s.read().tokens, 20100);
+		s.batch(3);
+		const receipt = s.finish(21792);
+		assert.equal(receipt.gemini.media.recent.length, event === "cache" ? 1 : 0, event);
+		assert.equal(s.batch(), event === "cache" ? 560 : 1120, event);
+	}
+});
+
+test("a partial replay of encrypted Responses reasoning cannot teach an image tier", () => {
+	const active = { ...route, api: "openai-responses" };
+	const reasoning = ["first", "second"].map(id => ({ type: "reasoning", id, encrypted_content: "cipher-" + id }));
+	for (const keep of [1, 2]) {
+		const s = stream(active, (_, messages) => {
+			const input = [{ role: "user", content: "task" }];
+			if (messages.length > 1) input.push(...reasoning.slice(0, keep),
+				{ type: "function_call_output", output: messages[2].content.slice(1).map(() => ({ type: "input_image" })) });
+			return { input };
+		});
+		s.finish(20000, { content: reasoning.map(item => ({ type: "thinking", thinkingSignature: JSON.stringify(item) })) });
+		assert.equal(s.read().tokens, 20100);
+		s.batch(3);
+		s.finish(21792);
+		assert.equal(s.batch(), keep === 2 ? 560 : 1120);
+	}
+});
+
+test("Google-only markers and Chat reasoning field names never carry a signed Gemini output across APIs", () => {
+	for (const api of ["anthropic-messages", "openai-completions", "openai-responses"]) {
+		const active = { ...route, api };
+		const n = materialCounter(active, s => s.length);
+		const parts = api === "openai-completions" ? [{ type: "thinking", thinking: "ok", thinkingSignature: "reasoning_content" }]
+			: [call, { type: "text", text: "done", textSignature: signature }];
+		assert.ok(n({ ...response(1), ...active, content: parts }, { output: { total: 800 } }) < 100);
+	}
+});
 
 test("pending images use a provisional then confirmed budget without repricing the prefix", () => {
 	const s = stream();

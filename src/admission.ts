@@ -3,7 +3,7 @@
 import type { MessageLike } from "./entries.ts";
 import type { DynamiteConfig } from "./config.ts";
 import { feedbackFor, type FeedbackModel } from "./feedback.ts";
-import { geminiMeter } from "./tokenizer-families.ts";
+import { geminiMeter, modelIdentity } from "./tokenizer-families.ts";
 import type { ProjectionOutcome } from "./projection.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { digest } from "./journal.ts";
@@ -37,6 +37,11 @@ export class AdmissionError extends Error {
 		this.code = code;
 		this.estimate = estimate;
 	}
+}
+
+function imageSizing(route: Route) {
+	if (modelIdentity(route).grid) return "32 px grid · PNG/JPEG";
+	if (geminiMeter(route)) return route.api === chat ? "Large images ~1,120" : "Adaptive · starts at 1,120";
 }
 
 // Admission allowance per inline image, independent of working occupancy.
@@ -74,6 +79,7 @@ export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: str
 		// Chat has no signed reserve control. Only an explicit pause is false.
 		output: supported && route.api !== chat ? profile?.trustReasoningOutput !== false : undefined,
 		images: supported && image !== "pause" ? (image ?? DEFAULT_IMAGE_RESERVE) : undefined,
+		imageSizing: imageSizing(route),
 	};
 }
 
@@ -91,7 +97,7 @@ export function describeRoute(config: DynamiteConfig, route: Route, agentDir: st
 		`[${state}] ${label} · ${p.status}`,
 		`signed output: ${p.output === undefined ? "n/a" : p.output ? "bound to signature" : "off"} · inline image reserve: ${p.images ?? "paused"}`,
 		`Calibration: adaptive · automatic cut: ${p.countText && p.profile?.hardInputTokens ? "explicit ceiling" : "off"}`,
-		...(geminiMeter(route) ? ["image sizing: adaptive · starts at 1,120"] : []),
+		...(p.imageSizing ? ["image sizing: " + p.imageSizing] : []),
 		"input limit: " + ceiling,
 		...conditions,
 	].join(" · ");

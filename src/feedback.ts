@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { extname, join } from "node:path";
 import type { DynamiteConfig, TokenProfile } from "./config.ts";
 import { dynamiteRoot } from "./store.ts";
-import { assetFor, familyForId, geminiMeter, providerAlias, type TokenizerFamily } from "./tokenizer-families.ts";
+import { assetFor, modelIdentity, type TokenizerFamily } from "./tokenizer-families.ts";
 import type { FeedbackOptions } from "./vendor/step-feedback.js";
 
 export type FeedbackModel = Pick<TokenProfile, "provider" | "model" | "api">;
@@ -107,20 +107,29 @@ export function feedbackFor(config: DynamiteConfig, active?: FeedbackModel, agen
 	const profiles = config.tokenProfiles?.filter(matches);
 	if (profiles && profiles.length > 1) return { status: "ambiguous profiles" };
 	const profile = profiles?.[0];
-	const alias = providerAlias(active.provider, active.model);
-	const empirical = !profile?.encoding && geminiMeter(active) === 4;
-	const family = profile?.encoding ?? alias ?? familyForId(active.model) ?? (empirical ? "gemma4" : undefined);
+	const identity = modelIdentity(active);
+	const empirical = !profile?.encoding && (identity.gemini4 || identity.floating);
+	const family = profile?.encoding ?? identity.family;
 	if (!family || family === "estimate")
 		return { status: family ? "estimate (explicit)" : "estimate (unmapped ID)" };
 	try {
 		const countText = counter(family, agentDir);
-		if (empirical)
+		if (empirical && identity.gemini4)
 			return { countText: geminiProxy(countText), family, empirical, status: "gemma4 × 0.97 (estimate)" };
-		const source = profile?.encoding ? "explicit" : alias ? "provider alias" : "model ID";
+		if (empirical) return { countText, family, empirical, status: family + " (floating Flash estimate)" };
+		const source = profile?.encoding ? "explicit" : identity.source;
 		return { countText, family, status: family + " (" + source + ")" };
 	} catch (error) {
 		const why = error instanceof Error && error.message === "checksum" ? "checksum mismatch" :
 			(error as NodeJS.ErrnoException)?.code === "ENOENT" ? "asset missing" : "encoder unavailable";
+		// V4 and V4.1 share ordinary text but differ on special tokens.
+		// Only a floating name may reuse V4, and only if V4.1 is absent.
+		if (empirical && identity.floating && why === "asset missing") {
+			try {
+				const countText = counter("deepseek_v4", agentDir);
+				return { countText, family: "deepseek_v4", empirical, status: "deepseek_v4 (floating Flash estimate)" };
+			} catch { /* Offer the preferred V4.1 asset. */ }
+		}
 		return { family, empirical, issue: why, status: "estimate (" + family + ": " + why + ")" };
 	}
 }
