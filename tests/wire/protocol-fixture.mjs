@@ -19,10 +19,10 @@ function google(res, n, action, usage) {
 	};
 	res.end("data: " + JSON.stringify(chunk) + "\n\n");
 }
-function anthropic(res, n, action) {
+function anthropic(res, n, action, sample) {
 	const emit = (type, data = {}) =>
 		res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n");
-	const usage = { input_tokens: 1200, output_tokens: 64 };
+	const usage = { input_tokens: sample?.total ?? 1200, output_tokens: 64 };
 	emit("message_start", {
 		message: { id: "msg_" + n, type: "message", role: "assistant", model: "claude-local", content: [], usage },
 	});

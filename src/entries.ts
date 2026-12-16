@@ -24,6 +24,7 @@ type MessagePart = {
 	thinking?: string;
 	thoughtSignature?: string;
 	thinkingSignature?: string;
+	redacted?: boolean;
 	textSignature?: string;
 	namespace?: string;
 };

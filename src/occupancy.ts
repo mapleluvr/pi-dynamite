@@ -1,17 +1,18 @@
 import { observe, predict, uncertainty, type Calibration } from "./calibration.ts";
 import { billedPromptTokens } from "./accounting.ts";
 import type { DynamiteConfig } from "./config.ts";
-import { geminiMeter } from "./tokenizer-families.ts";
+import { geminiMeter, modelIdentity } from "./tokenizer-families.ts";
+import { geminiSignature } from "./gemini-wire.ts";
 import { imageMeter, prepareGemini, type GeminiCheckpoint } from "./gemini-meter.ts";
 import { assistantTail, type EntryLike, type MessageLike, tagVisibleText, visibleText } from "./entries.ts";
 import { feedbackFor, routeKey, type FeedbackModel } from "./feedback.ts";
 import { digest } from "./journal.ts";
-import { cachedCounter, googleSignature, materialCounter, outputWitness } from "./material.ts";
+import { cachedCounter, materialCounter, outputWitness } from "./material.ts";
 import type { ProjectionOutcome } from "./projection.ts";
 import type { HostView } from "./runtime.ts";
 import type { Snapshot } from "./snapshot.ts";
 import type { StoreRecord } from "./store.ts";
-import { object } from "./transcript.ts";
+import { object, responses } from "./transcript.ts";
 import { stableHints } from "./vendor/step-feedback.js";
 
 export type MeterReceipt = {
@@ -35,16 +36,21 @@ export function sizingFor(config: DynamiteConfig, view: HostView, dir: string, p
 	const route = view.feedbackModel;
 	const profile = feedbackFor(config, route, dir);
 	const image = config.tokenProfiles?.find((p) => route && routeKey(p) === routeKey(route))?.imageReserveTokens;
-	const google = geminiMeter(route);
-	const scope = digest([route && routeKey(route), view.endpoint ?? "", profile.status, google ? "gemini-v1" : image]);
+	const gemini = geminiMeter(route);
+	// A previously unrecognized alias or non-Responses GPT route priced
+	// images at the reserve, even with a manually selected tokenizer.
+	const identity = route && modelIdentity(route);
+	const changedGrid = route && identity?.grid && (!responses(route.api) || identity.source === "provider alias");
+	const media = gemini ? "gemini-v1" : changedGrid ? ["grid-v1", image] : image;
+	const scope = digest([route && routeKey(route), view.endpoint ?? "", profile.status, media]);
 	if (previous?.scope === scope && previous.profile.countText === profile.countText) return previous;
 	const count = cachedCounter(profile.countText);
 	const weight = materialCounter(route, count, typeof image === "number" ? image : undefined);
-	return { scope, weight, count, profile, route, google };
+	return { scope, weight, count, profile, route, gemini };
 }
 type Sizing = {
 	scope: string;
-	google?: number;
+	gemini?: number;
 	profile: ReturnType<typeof feedbackFor>;
 	route?: FeedbackModel;
 	count: (s: string) => number;
@@ -99,14 +105,14 @@ export function retentionWeight(sizing: Sizing, records: readonly StoreRecord[],
 	const lookup = receiptLookup(records, sizing.scope);
 	const matched: MeterReceipt[] = [];
 	let latest: MeterReceipt | undefined;
-	if (sizing.google) for (const e of path) {
+	if (sizing.gemini) for (const e of path) {
 		const m = e.message;
 		if (m?.role !== "assistant" || m.stopReason === "error" || m.stopReason === "aborted") continue;
 		latest = lookup(m, e.parentId);
 		if (latest) matched.push(latest);
 	}
 	const prior = loadout === undefined || latest?.loadout === digest(loadout) ? latest?.gemini : undefined;
-	const images = sizing.google ? imageMeter(prior, matched) : undefined;
+	const images = sizing.gemini ? imageMeter(prior, matched) : undefined;
 	return (m: MessageLike, parent?: string | null) => sizing.weight(m, lookup(m, parent)?.calibration, images?.price);
 }
 
@@ -147,7 +153,7 @@ export function occupancy(
 	const loadout = view.feedbackScope === undefined ? undefined : digest(view.feedbackScope);
 	const { latest, entries, bound, reported } = history(snapshot, records, sizing.scope, loadout);
 	const prior = latest?.calibration;
-	const images = sizing.google ? imageMeter(latest?.gemini, bound.values()) : undefined;
+	const images = sizing.gemini ? imageMeter(latest?.gemini, bound.values()) : undefined;
 	const fixed = latest?.fixed ?? sizing.count(view.feedbackScope ?? "");
 	const hints = switched
 		? undefined
@@ -165,7 +171,7 @@ export function occupancy(
 				// projection exactly before borrowing its original signed output.
 				const source = snapshot.byId.get(id)?.message;
 				const ordinal = snapshot.ordinals.get(id);
-				if (!source || ordinal === undefined || !googleSignature(m) || !receipt.calibration.output ||
+				if (!source || ordinal === undefined || !geminiSignature(m) || !receipt.calibration.output ||
 					signature(assistantTail(source, ordinal)) !== signature(m)) return;
 				labels.set(m, sizing.count(visibleText(m)) - sizing.count(visibleText(source)));
 			}
@@ -216,8 +222,8 @@ export function occupancy(
 			return (payload: unknown) => {
 				const { tokens: actual, hash: wire } = overhead(payload, sizing.count);
 				const baseline = latest?.wire === wire ? prior : undefined;
-				const google = images && prepareGemini({
-					payload, messages, images, previous: baseline ? latest?.gemini : undefined, prior: baseline,
+				const gemini = images && sizing.route && prepareGemini({
+					api: sizing.route.api, payload, messages, images, previous: baseline ? latest?.gemini : undefined, prior: baseline,
 					local: body + actual, count: sizing.profile.countText && sizing.count, samples,
 				});
 				return (reply: MessageLike): MeterReceipt | undefined => {
@@ -243,7 +249,7 @@ export function occupancy(
 						wire,
 						fixed: actual,
 						reply: signature(reply),
-						...(google ? google(reply) : { calibration: observe(baseline, body + actual, reply.usage, witness, actual) }),
+						...(gemini ? gemini(reply) : { calibration: observe(baseline, body + actual, reply.usage, witness, actual) }),
 					};
 				};
 			};

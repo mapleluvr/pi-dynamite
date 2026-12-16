@@ -67,17 +67,32 @@ const aliases = new Map<string, Map<string, TokenizerFamily>>([
 	])],
 ]);
 
-export function providerAlias(provider: string, model: string): TokenizerFamily | undefined {
-	return aliases.get(provider)?.get(model.toLowerCase());
+// Only reviewed deployments can redirect an ID. Never rewrite the transport
+// model, lookup key for user overrides, or calibration scope.
+const anyRouter = new Map([
+	["gemini-4-neon-cc-format", "gemini-4-neon"],
+	["gpt-6-astra-cc-format", "gpt-6-astra"],
+]);
+
+type Model = { provider?: string; model: string };
+export function modelIdentity({ provider, model }: Model) {
+	const raw = model.toLowerCase();
+	const alias = provider?.toLowerCase() === "anyrouter" ? anyRouter.get(raw) : undefined;
+	const id = alias ?? raw;
+	const pinned = aliases.get(provider ?? "")?.get(raw);
+	const gemini4 = /^(?:openrouter\/)?(?:google\/)?gemini-4-(?:argon|carbon|neon)(?::(?:free|batch|tee|online))?$/.test(id);
+	const grid = /^(?:openrouter\/)?(?:openai\/)?gpt-(?:5\.6-(?:sol|terra)|6(?:\.\d+)?-(?:astra|sol|terra))(?:-pro)?(?:-\d{4}-\d\d-\d\d)?(?::(?:free|batch|tee|online))?$/.test(id);
+	const floating = !pinned && id === "deepseek-flash";
+	const family: TokenizerFamily | undefined = pinned ?? (floating ? "deepseek_v4_1" : gemini4 ? "gemma4" : familyForId(id));
+	return { family, gemini4, grid, floating, source: pinned || alias ? "provider alias" : "model ID" };
 }
 
-// A native Google working meter is independent of the exact encoder table.
-// Limit the proxy to reviewed deployments, never arbitrary Gemini-like IDs.
-export function geminiMeter(route?: { api: string; model: string }) {
-	if (route?.api !== "google-generative-ai") return;
-	if (/^(?:openrouter\/)?(?:google\/)?gemini-4-(?:argon|carbon|neon)(?::(?:free|batch|tee|online))?$/i.test(route.model))
-		return 4;
-	if (familyForId(route.model) === "gemma4") return 3;
+export function geminiMeter(route?: Model & { api: string }) {
+	if (!route) return;
+	const identity = modelIdentity(route);
+	if (identity.gemini4) return 4;
+	// Keep the three older SDK mappings on their original media policy.
+	if (route.api === "google-generative-ai" && identity.family === "gemma4") return 3;
 }
 
 export function familyForId(model: string): TokenizerFamily | undefined {
