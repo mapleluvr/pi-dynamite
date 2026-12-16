@@ -230,7 +230,7 @@ export function occupancy(
 	const tokens = predict(prior, material + fixed);
 	const contextWindow = view.contextWindow ?? view.usage()?.contextWindow;
 	const reasoning = (m: MessageLike) => Math.max(0, weight(m) - measure(m, true));
-	// Attribute effective material only on inspection. One signed output receipt
+	// Attribute effective material for review and inspection. One signed output receipt
 	// can price an entire step: reserve its measured reasoning first, then
 	// attribute at most the remaining weight to arguments. Never add it twice.
 	const signed = (m: MessageLike) => {
@@ -238,20 +238,24 @@ export function occupancy(
 		return units && !withheld(owners.get(m) ?? "") && Array.isArray(m.content) &&
 			(images ? geminiSignature(m) : m.content.some(p => p.type === "thinking" && p.thinkingSignature)) ? units : 0;
 	};
+	function stepCost(m: MessageLike) {
+		const total = weight(m);
+		const reasoning = Math.min(total, signed(m));
+		let body = 0;
+		if (Array.isArray(m.content)) for (const part of m.content) {
+			if (part.type === "toolCall") body += sizing.count(argumentBody(part, m, sizing.route));
+		}
+		return { arguments: Math.min(body, total - reasoning), reasoning };
+	}
 	function composition() {
 		let args = 0, results = 0, reasoning = 0, protectedReasoning = 0;
 		for (const m of projection.messages) {
 			if (m.role === "toolResult") results += weight(m);
 			if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
-			const total = weight(m);
-			const units = Math.min(total, signed(m));
-			reasoning += units;
-			if (snapshot.protectedIds.has(owners.get(m) ?? "")) protectedReasoning += units;
-			let body = 0;
-			for (const part of m.content) {
-				if (part.type === "toolCall") body += sizing.count(argumentBody(part, m, sizing.route));
-			}
-			args += Math.min(body, total - units);
+			const cost = stepCost(m);
+			reasoning += cost.reasoning;
+			if (snapshot.protectedIds.has(owners.get(m) ?? "")) protectedReasoning += cost.reasoning;
+			args += cost.arguments;
 		}
 		// Stable tool labels are accounted for by materialTokens after message sizing.
 		results += material - bodyTokens(projection.messages);
@@ -304,6 +308,7 @@ export function occupancy(
 		foreignSteps,
 		signedTokens,
 		composition,
+		stepCost,
 		retentionKey: digest([sizing.replay, [...completed], [...removed]]),
 		prefixReview,
 		lastReview: latest?.prefixReview,

@@ -83,10 +83,14 @@ export function replacement(
 		throw Error("Select a contiguous current range");
 	const ids = ordered.map((e) => e.entryId);
 	const paired = pairProjection(snapshot).occupied;
+	// A direct replacement supplies its entire body. A result mask remains
+	// on the original and still applies if the block ever stops covering it.
+	const results = new Set(ordered.filter(e => e.messages.length === 1 &&
+		e.messages[0].role === "toolResult").map(e => e.entryId));
 	if (
 		ids.some((id) => paired.has(id)) ||
-		state.pending.some(x => x.kind !== "block" && selected.has(x.entryId)) ||
-		state.applied.some(x => x.kind === "message" && selected.has(x.entryId))
+		state.pending.some(x => x.kind !== "block" && selected.has(x.entryId) && !results.has(x.entryId)) ||
+		state.applied.some(x => x.kind === "message" && selected.has(x.entryId) && !results.has(x.entryId))
 	)
 		throw Error("Range overlaps a Pair or reduction");
 	for (const b of state.blocks.values()) {

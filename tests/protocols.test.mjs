@@ -373,6 +373,47 @@ test("identical call IDs reused on separate steps bind independently, including 
 	assert.deepEqual(saved.contents.flatMap(row => row.parts.flatMap(p => p.thoughtSignature ?? [])), [dummy, dummy]);
 });
 
+test("a small step only gets a reasoning-backed approval while the evidence is current", async t => {
+	const { f, m, wire, send } = signedStep(t);
+	Object.assign(m.usage, { input: 2000, cacheRead: 0, cacheWrite: 0 });
+	m.content[2].thoughtSignature = "QUJD".repeat(1250);
+	f.add("user", "next");
+	f.add("assistant", "done");
+	send(await wire());
+	const item = f.rt.status(f.host).materials.find(x => x.tag === 2);
+	assert(item.selective);
+	const switched = { ...f.host, feedbackModel: { ...f.host.feedbackModel, model: "gemini-4-carbon" } };
+	assert.deepEqual(f.rt.status(switched).materials, []);
+	assert.throws(() => f.rt.queueMaterial(switched, item.key, "group"), /changed/);
+	const q = f.rt.queueMaterial(f.host, item.key, "reasoning");
+	assert.deepEqual(q.accepted.map(i => i.label), ["Reasoning:2"]);
+	assert.deepEqual(f.rt.status(f.host).materials, []);
+	assert(f.rt.flush(f.host).ok);
+	assert.deepEqual(f.rt.status(f.host).materials, []);
+	const sent = JSON.stringify(send(await wire()).contents);
+	assert.match(sent, /functionCall/);
+	assert.match(sent, /skip_thought_signature_validator/);
+});
+
+test("an attested small signed step can be selected and folded after its results", async t => {
+	const { f, wire, send, m } = signedStep(t);
+	Object.assign(m.usage, { input: 2000, cacheRead: 0, cacheWrite: 0 });
+	m.content[2].thoughtSignature = "QUJD".repeat(1250);
+	f.add("user", "next");
+	f.add("assistant", "done");
+	send(await wire());
+	assert.equal(f.rt.reduce([3, 4].map(ordinal => ({ kind: "message", ordinal })), "model", f.host).accepted.length, 2);
+	assert(f.rt.flush(f.host).ok);
+	const item = f.rt.status(f.host).materials.find(x => x.tag === 2);
+	assert(item.reasoning > 0);
+	assert(item.selective);
+	assert.equal(f.rt.queueMaterial(f.host, item.key, "group").accepted.length, 1);
+	assert(f.rt.flush(f.host).ok);
+	const raw = JSON.stringify(send(await wire()).contents);
+	assert.match(raw, /completed tools #2/);
+	assert.doesNotMatch(raw, /functionCall|functionResponse/);
+});
+
 test("reasoning alone survives a rejected pressure batch, then permits a later pair replacement", async t => {
 	const { f, m, send, wire, config } = signedStep(t);
 	m.content[2].arguments.body = "data ".repeat(500);

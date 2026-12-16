@@ -238,14 +238,15 @@ export function pairView(snapshot) {
 function foldPairs(snapshot, wanted) {
     const { state, protectedIds } = snapshot;
     const blocked = new Set(), occupied = new Set();
-    for (const t of [...state.pending, ...state.applied])
-        if (t.kind === "message")
-            blocked.add(t.entryId);
+    const marks = (targets) => targets.flatMap((t) => t.kind === "message" ? [t.entryId] : []);
+    const omitted = new Set(marks(state.applied));
+    const reserved = new Set([...omitted, ...marks(state.pending)]);
     for (const [id, b] of state.blocks)
         if (!state.retiredBlockIds?.has(id) && (b.change || state.committedBlockIds.has(id)))
             for (const source of b.originalBlockIds)
                 blocked.add(source);
-    const groups = [...interactions(snapshot.alignmentEntries, wanted)].filter((g) => g.ids.every((id) => snapshot.visibleIds.has(id) && !blocked.has(id)));
+    const groups = [...interactions(snapshot.alignmentEntries, wanted)].filter((g) => g.ids.every((id, i) => snapshot.visibleIds.has(id) && !blocked.has(id) &&
+        (!reserved.has(id) || (i > 0 && snapshot.composeResults))));
     const byTag = new Map();
     for (const g of groups)
         for (const p of g.pairs)
@@ -300,10 +301,13 @@ function foldPairs(snapshot, wanted) {
     for (const g of groups) {
         if (g.ids.some((id) => protectedIds.has(id)) || !g.pairs.some((p) => current.has(p.resultTag)))
             continue;
-        const pairs = g.pairs.map(({ original, ...p }) => ({
+        // Overlay in result order, independent of the order in which operations
+        // were submitted. Keep the underlying Pair version stable for replay.
+        const pairs = g.pairs.map(({ original, ...p }, i) => ({
             ...p,
             edited: current.has(p.resultTag),
             ...(current.get(p.resultTag) ?? original),
+            ...(omitted.has(g.ids[i + 1]) ? { result: holder, omitted: true } : {}),
         }));
         ranges.push({
             sourceEntryIds: g.ids,
@@ -339,9 +343,15 @@ function foldPairs(snapshot, wanted) {
                     throw Error("unavailable, conflicting or unsupported interaction");
                 if (Buffer.byteLength(JSON.stringify(edit)) > 65536)
                     throw Error("edit budget exceeded");
-                const original = g.pairs.find((p) => p.resultTag === resultTag).original;
+                const index = g.pairs.findIndex((p) => p.resultTag === resultTag);
+                const original = g.pairs[index].original;
                 const basis = current.get(resultTag) ?? original;
                 const after = project(basis, edit);
+                if (reserved.has(g.ids[index + 1])) {
+                    if (edit.changes.some((c) => c.key === "/result" && "value" in c))
+                        throw Error("result already marked");
+                    after.result = basis.result;
+                }
                 if (hash(basis) === hash(after))
                     throw Error("no change");
                 const projection = JSON.stringify(compact(original, after));

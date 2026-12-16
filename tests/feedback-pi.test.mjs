@@ -21,6 +21,9 @@ test("Pi: eligible old evidence and current pressure share one review in the out
 test("Pi: pair replacement, restart, search-to-expand and direct field read preserve the plugin result", () =>
   run(true, false, true));
 
+test("Pi: a spent result still leads to a Pair edit reminder and remains omitted on replay", () =>
+  run(true, false, "remaining"));
+
 test("Pi: an explicit Dynamite profile owns configuration and sidecars without moving Pi's agent directory", () =>
   run(false, false, false, true));
 
@@ -38,7 +41,18 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
     for await (const chunk of request) data += chunk;
     requests.push(JSON.parse(data));
     const n = requests.length;
-    const extensionCalls = edit
+    const extensionCalls = edit === "remaining"
+      ? [
+          ["graph_form", { nested: { chunks: [script] } }],
+          ["ctx_reduce", { tags: "#3" }],
+          ["read", { path: "short.txt" }],
+          ["ctx_compress", { id: "trim", edits: [
+            { resultTag: 3, mode: "patch", changes: [{ key: "/call/nested/chunks/0", value: "completed" }] },
+          ] }],
+          undefined,
+          ["ctx_expand", { tag: 3, key: "/result" }],
+        ]
+      : edit
       ? [
           ["graph_form", { nested: { chunks: [script] } }],
           [
@@ -203,7 +217,8 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
     `,
       );
     const file = (path) => fileURLToPath(new URL("../" + path, import.meta.url));
-    let entry = file("index.ts");
+    let entry = process.env.DY_TEST_PACKAGE && edit === "remaining"
+      ? join(process.env.DY_TEST_PACKAGE, "index.ts") : file("index.ts");
     if (scoped) {
       const wrapper = join(cwd, "scoped.ts");
       await writeFile(
@@ -281,6 +296,24 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
       assert.match(sent[3].at(-1), /review target:.*12500.*ready.*higher target.*second/);
       assert.doesNotMatch(sent[3].at(-1), /minimum|ctx_reduce/);
       assert.doesNotMatch(await readFile(session, "utf8"), /higher target/);
+      return;
+    }
+    if (edit === "remaining") {
+      assert.equal(requests.length, 5, output.slice(-800));
+      const lastTool = i => requests[i].messages.filter(m => m.role === "tool").at(-1).content;
+      assert.match(lastTool(3), /review group #2:.*args.*all results marked.*ctx_compress edits \(resultTag 3\)/);
+      assert.doesNotMatch(JSON.stringify(requests[3].messages), /graph-id/);
+      await invoke();
+      assert.equal(requests.length, 7);
+      for (const n of [4, 5]) {
+        const sent = JSON.stringify(requests[n].messages);
+        assert.match(sent, /completed/);
+        assert.match(sent, /dynamite-holder/);
+        assert.doesNotMatch(sent, /unique-plugin-input|graph-id/);
+      }
+      assert.match(lastTool(6), /graph-id/);
+      assert.equal(await readFile(join(cwd, "runs.txt"), "utf8"), "1");
+      assert.doesNotMatch(await readFile(session, "utf8"), /all results marked/);
       return;
     }
     assert.equal(requests.length, 4, output.slice(-800));

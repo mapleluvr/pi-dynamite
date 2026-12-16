@@ -63,7 +63,7 @@ export function registerContextTools(
 		name: "ctx_compress",
 		label: "Replace history or edit completed tools",
 		description:
-			"Use id + tags + replacementText to replace a contiguous range of complete messages (#2-3) or rewrite or merge current P1 blocks (Compaction:1,Compaction:2). Preserve decisions, corrections and IDs. Alternatively use id + edits for completed tool pairs. Pass id alone to inspect the receipt. Each resultTag is atomic. Set string value or keep:true by JSON Pointer under /call or whole /result. patch preserves other fields. replace masks unspecified strings with <dynamite-holder>. Read originals via ctx_expand.",
+			"Use id + tags + replacementText to replace a contiguous range of complete messages (#2-3) or rewrite or merge current P1 blocks (Compaction:1,Compaction:2). Preserve decisions, corrections and IDs. Alternatively use id + edits for completed tool pairs. Pass id alone to inspect the receipt. Each resultTag is atomic. Set string value or keep:true by JSON Pointer under /call or whole /result. patch preserves other fields. replace masks unspecified strings with <dynamite-holder>. You can still edit /call after ctx_reduce on results; marked results stay omitted when applied. Read originals via ctx_expand.",
 		parameters: Type.Object(
 			{
 				id: Type.String(),

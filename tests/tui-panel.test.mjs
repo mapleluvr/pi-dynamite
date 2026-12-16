@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
 import { DEFAULT_CONFIG } from "../src/config.ts";
+import { chooseMaterial } from "../src/material-dialog.ts";
 import { workbenchPanel } from "../src/workbench.ts";
 import {
 	DynamitePanel,
@@ -340,6 +341,7 @@ test("footer reflects the injected keybindings, not hard-coded keys", () => {
 
 test("renders the real settings and status categories without dropping a row", () => {
 	const real = workbenchPanel(DEFAULT_CONFIG, {
+		materials: [],
 		blocks: { count: 0, throughStep: 0 },
 		queue: { count: 0, tokens: 0, ready: 0, waiting: {} },
 		meter: { material: 0, fixed: 0, foreignSteps: 0, signedTokens: 0, protectedReasoning: 0,
@@ -353,6 +355,44 @@ test("renders the real settings and status categories without dropping a row", (
 	// Every category is listed, and the footer is the only non-row line after them.
 	for (const category of real) assert.match(rendered, new RegExp(category.label.replace(/[&]/g, "\\&")));
 	assert.ok(expectedRows >= 20, `expected the full row set, got ${expectedRows}`);
+});
+
+test("material review distinguishes sibling masks and opens originals only on request", async () => {
+	const step = { tag: 8, tools: "edit + write", commentary: true, arguments: 2048, reasoning: 1100,
+		selective: true, results: [9, 10], resultStates: ["omitted", "open"], remaining: [8, 10], omitted: 1, queued: 0 };
+	const choices = ["Read original #9 · result · omitted", "Queue reasoning only", "Queue remaining results only",
+		"Queue whole step including assistant text", "Cancel"];
+	const reads = [];
+	const ctx = { ui: {
+		select: (title, menu) => {
+			assert.equal(menu[0], "Cancel");
+			assert.match(title, /remove assistant text/);
+			assert(menu.includes("Read original #10 · result · open"));
+			assert(!title.includes("sample"));
+			const pick = choices.shift();
+			assert(menu.includes(pick));
+			return pick;
+		},
+		custom: factory => new Promise(resolve => {
+			const screen = factory({ requestRender() {}, terminal: { rows: 18 } }, plainTheme, bindings, resolve);
+			assert.match(screen.render(52).join("\n"), /Original #9.*sample/s);
+			screen.handleInput("\x1b[6~");
+			assert.match(screen.render(52)[0], /10–18/);
+			screen.handleInput("\x1b[F");
+			assert.match(screen.render(52).join("\n"), /end-of-body/);
+			screen.invalidate();
+			assert(screen.render(35).every(l => visibleWidth(l) <= 35));
+			screen.handleInput("CANCEL");
+		}),
+	} };
+	for (const action of ["reasoning", "results", "group", undefined]) {
+		const next = await chooseMaterial(ctx, step, tag => {
+			reads.push(tag);
+			return "sample\n".repeat(40) + "end-of-body";
+		});
+		assert.equal(next, action);
+	}
+	assert.deepEqual(reads, [9]);
 });
 
 test("openDynamitePanel uses the sole non-overlay custom wrapper", async () => {

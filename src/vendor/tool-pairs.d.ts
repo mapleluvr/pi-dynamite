@@ -48,6 +48,8 @@ type Target = {
     blockId: number;
 };
 type PairSnapshot = {
+    /** Opt in only if applied result reductions remain authoritative over the entire edited history. */
+    composeResults?: boolean;
     leafId: string | null;
     alignmentEntries: readonly ToolEntry[];
     visibleIds: ReadonlySet<string>;
