@@ -3,7 +3,7 @@
  *
  * Two numbering spaces:
  *   `#N`              raw message blocks, N = host entry ordinal (see entries.ts)
- *   `Reasoning:N`     reasoning only, on a signed Google call step at #N
+ *   `Reasoning:N`     reasoning only, on an eligible signed call step at #N
  *   `Compaction:N`    finished compaction blocks, N = blockId
  *
  * Ranges expand over the numbering space (`3-5` = 3,4,5); a compaction block is

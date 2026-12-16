@@ -60,7 +60,7 @@ Use Pi's `/model` normally, including when switching providers for the same mode
 
 For the final request check, Dynamite reserves matching signed replies using their reported output usage and allows 8,192 tokens per inline image by default. Chat Completions needs no signed reserve. Your explicit choices, including **Pause**, apply only to the matching provider, model and API.
 
-A model change lets ready edits take effect and refreshes sizing. Your existing call results stay in the Session even when the new API needs different call IDs, image layout or reasoning history. Switching API does not grant access to a different Session.
+A model change lets ready edits take effect and refreshes sizing. Switching provider, API or model drops foreign Thinking and signatures from the request and the working estimate. Switching back can reuse the original signed steps. On native Gemini 3/4, Dynamite fills a missing first signature on verified foreign calls in the active turn with Google's migration placeholder. Your existing call results stay in the Session even when the new API needs different call IDs, image layout or reasoning history. Switching API does not grant access to a different Session.
 
 If a switch reports `MAPPING`, try the original route first. For example, a target without call IDs can make two parallel reads indistinguishable when results came back in reverse order. Inspect `/ctx-check`; use `/ctx-continue` only with a confirmed pending task. For history managed by another plugin, prefer a new Session and `/ctx-dig [topic]`.
 
@@ -96,7 +96,7 @@ A saved Session can be reopened with the same profile. If an older version showe
 - `/dynamite route` opens the current provider/model/API settings. Calibration is automatic. Saving a reserve leaves History Cut policy unchanged. Switching back reuses your choice; use separate provider names for unrelated endpoints.
 - `/ctx-dig [topic]` starts a one-run, same-directory history investigation in a fresh session.
 - `/ctx-info` shows session usage, target setting, queued work, summaries and the current text counter. `/ctx-info --full` adds projection details, storage paths and the model ledger. `/ctx-info <sessionId>` reads the stored report for that Session.
-- `/ctx-reduce <tags>` queues raw messages (`#4`, `#2,5-7`), completed blocks (`Compaction:2-3`) or just the reasoning from a signed Google Gemini tool step (`Reasoning:4`).
+- `/ctx-reduce <tags>` queues raw messages (`#4`, `#2,5-7`), completed blocks (`Compaction:2-3`) or just the reasoning from an eligible tool step (`Reasoning:4`, native Gemini or opt-in GPT Selective).
 - `/ctx-flush` applies ready blocks, pair edits and queued reductions immediately.
 - `/ctx-check` shows the current provider, model and API, text sizing, reasoning, image and usage policies, and any confirmed stop.
 - `/ctx-tokenizer` checks the current text counter. In interactive Pi you can install a missing vocabulary for this profile.
@@ -110,6 +110,20 @@ The model-side `ctx_reduce` tool shares the `/ctx-reduce` queue. Queueing does n
 The model can use `ctx_search` and `ctx_expand` to read original material from this session path, even after a reduction, and `ctx_compress` to replace contiguous ranges, rewrite or merge active summaries, or edit completed tool pairs. For example, keep result #25 and omit large string arguments with `{"id":"trim-7","edits":[{"resultTag":25,"mode":"replace","changes":[{"key":"/result","keep":true}]}]}`. See [reading and editing](docs/ctx-runtime-model.md#reading-evidence-and-editing-tool-pairs). These tools need exclusive names: do not load another context manager that registers them in the same Pi process.
 
 Large text results and serialized call arguments carry separate sizes, including calls to other plugins. Comparable, validated usage can add immediate assistant output and the previous step’s input growth on the next batch. To release a completed group's arguments, mark the assistant and **all** results only when none is needed. [How whole interactions are projected](docs/ctx-runtime-model.md#2-request-projection). Review reminders and numbers can be disabled independently. See [feedback, optional tokenizers and route configuration](docs/ctx-runtime-model.md#request-only-feedback-for-the-model).
+
+### GPT reasoning replay
+
+On supported GPT-5.6 and GPT-6 Responses routes, open `/dynamite route` → **Reasoning replay**. Check the selection with `/ctx-check`.
+
+| Choice | Effect |
+| --- | --- |
+| **Default** | Keep the host's replay policy and paired reasoning. Use this when compatibility is unknown. |
+| **Current turn** | Send `reasoning.context: "current_turn"` with intact history. Ask the server to use only this user turn's reasoning. |
+| **Selective (experimental)** | Allow `/ctx-reduce Reasoning:44` on a signed GPT tool step. Applied marks remove that step’s reasoning from requests while keeping its prose, calls and results. |
+
+A provider may ignore or reject Current turn, or require a reasoning item alongside a call or message. Restore **Default** on that route before retrying a refused request. This suspends selective removal, including previously applied marks. Re-enabling Selective reactivates them. There is no automatic resend.
+
+`/ctx-info --full` shows the signed reasoning counted, foreign steps excluded and the latest reported removals. A prefix edit can make a provider drop reasoning even inside the protected tail. GPT-6.2+ can defer small automatic edits for up to three successful replies to batch them. `/ctx-flush` still applies ready work directly.
 
 ## Tokenizers and switching models
 

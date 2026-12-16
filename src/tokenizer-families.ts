@@ -82,9 +82,14 @@ export function modelIdentity({ provider, model }: Model) {
 	const pinned = aliases.get(provider ?? "")?.get(raw);
 	const gemini4 = /^(?:openrouter\/)?(?:google\/)?gemini-4-(?:argon|carbon|neon)(?::(?:free|batch|tee|online))?$/.test(id);
 	const grid = /^(?:openrouter\/)?(?:openai\/)?gpt-(?:5\.6-(?:sol|terra)|6(?:\.\d+)?-(?:astra|sol|terra))(?:-pro)?(?:-\d{4}-\d\d-\d\d)?(?::(?:free|batch|tee|online))?$/.test(id);
+	// Scope of the Responses replay adapters. Keep transport capability
+	// separate from the image estimator, even where the ID sets overlap.
+	const gptReplay = familyForId(id) === "o200k_base" &&
+		/^(?:openrouter\/)?(?:openai\/)?gpt-(?:5\.6|6)(?:[.:-]|$)/.test(id);
+	const prefixSensitive = gptReplay && /(?:^|\/)gpt-6\.(?:[2-9]|\d{2,})(?:[-:]|$)/.test(id);
 	const floating = !pinned && id === "deepseek-flash";
 	const family: TokenizerFamily | undefined = pinned ?? (floating ? "deepseek_v4_1" : gemini4 ? "gemma4" : familyForId(id));
-	return { family, gemini4, grid, floating, source: pinned || alias ? "provider alias" : "model ID" };
+	return { family, gemini4, grid, gptReplay, prefixSensitive, floating, source: pinned || alias ? "provider alias" : "model ID" };
 }
 
 export function geminiMeter(route?: Model & { api: string }) {

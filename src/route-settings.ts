@@ -3,7 +3,10 @@ import { DEFAULT_IMAGE_RESERVE, routePolicy, type Route } from "./admission.ts";
 import { readConfig, writeConfig, type DynamiteConfig, type TokenProfile } from "./config.ts";
 import { routeKey } from "./feedback.ts";
 import type { PanelCategory, PanelRow } from "./panel.ts";
+import { gptResponses } from "./reasoning.ts";
 
+const currentTurn = "Current turn";
+const selective = "Selective (experimental)";
 const allow = "Use output reserve";
 const pause = "Pause on signed reasoning";
 const pauseImages = "Pause on inline images";
@@ -49,6 +52,13 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 				])],
 			},
 		);
+		if (gptResponses(route)) rows.push({
+			id: "reasoningReplay", label: "Reasoning replay", kind: "choice",
+			currentValue: p.profile?.reasoningReplay === "selective" ? selective :
+				p.profile?.reasoningReplay === "current_turn" ? currentTurn : reset,
+			description: "Current turn asks the server to skip older turns. Selective allows per-step removal; providers may reject it.",
+			values: [reset, currentTurn, selective],
+		});
 	}
 	rows.push(
 		readonly("routeProvider", "Provider", route.provider),
@@ -74,11 +84,13 @@ export function changeRouteSetting(
 	const index = profiles.findIndex((p) => routeKey(p) === routeKey(route));
 	const next: TokenProfile = { ...(profiles[index] ?? { provider, model, api }) };
 	if (field === "trustReasoningOutput") next.trustReasoningOutput = value === reset ? undefined : value === allow;
+	else if (field === "reasoningReplay")
+		next.reasoningReplay = value === reset ? undefined : value === currentTurn ? "current_turn" : "selective";
 	else if (field === "imageReserveTokens")
 		next.imageReserveTokens = value === reset ? undefined : value === pauseImages ? "pause" : Number(value);
 	else throw Error("Unknown route setting.");
 	if (
-		next.trustReasoningOutput === undefined &&
+		next.trustReasoningOutput === undefined && next.reasoningReplay === undefined &&
 		next.imageReserveTokens === undefined &&
 		next.encoding === undefined &&
 		next.hardInputTokens === undefined
@@ -102,7 +114,7 @@ export async function editRouteSetting(
 	const title = [
 		clean(`${route.provider} / ${route.model}`),
 		clean(route.api) + " · this route only",
-		row.id === "trustReasoningOutput"
+		row.id === "reasoningReplay" ? row.description + "\nIf rejected, restore Default and retry." : row.id === "trustReasoningOutput"
 			? "Default: reserve matching signed replies.\nPause if output counts are unreliable."
 			: `Default: ${DEFAULT_IMAGE_RESERVE} tokens per inline image.\nThis is a local estimate.`,
 	].join("\n");

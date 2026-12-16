@@ -52,6 +52,63 @@ async function build(route, messages, compat = {}) {
 	return payload;
 }
 const history = (p) => p.messages ?? p.input ?? p.contents;
+
+for (const api of [responses, codex]) {
+	test(api + ": a reversible opt-in edits only one native step; restoring defaults restores the items", async t => {
+		const { f, send, wire, append, route } = run(t, api, "gpt-6.3-astra");
+		const policy = reasoningReplay => writeConfig(f.agentDir, {
+			...f.cfg, protectedTail: { steps: 1, tokens: 1 },
+			tokenProfiles: [{ ...route, reasoningReplay }],
+		});
+		policy();
+		for (let i = 0; i < 4; i++) {
+			append(i, { same: true });
+			const m = f.entries.at(-3).message;
+			m.content.unshift({ type: "thinking", thinking: "work", thinkingSignature: JSON.stringify({
+				type: "reasoning", id: "rs_" + i, encrypted_content: "secret_" + i, summary: [],
+			}) });
+		}
+		const mark = ordinal => f.rt.reduce([{ kind: "reasoning", ordinal }], "user", f.host);
+		assert.equal(mark(2).accepted.length, 0);
+		const before = send(await wire());
+		policy("selective");
+		assert.equal(mark(2).accepted.length, 1);
+		assert.equal(mark(11).protectedLabels.length, 1);
+		assert(f.rt.flush(f.host).ok);
+		const after = send(await wire());
+		assert.deepEqual(after.input, before.input.filter(b => b.id !== "rs_0"));
+		policy();
+		assert.deepEqual(send(await wire()).input, before.input);
+		policy("current_turn");
+		const current = send(await wire());
+		assert.equal(current.reasoning.context, "current_turn");
+		assert.deepEqual(current.input, before.input);
+		policy();
+		assert.equal(f.rt.reduce([{ kind: "message", ordinal: 5 }], "user", f.host).accepted.length, 1);
+		assert(f.rt.flush(f.host).ok);
+		assert(send(await wire()).input.some(b => b.id === "rs_1"));
+
+		// A message mark leaves the required reasoning paired. Selective
+		// removal is a separate intent, regardless of the order of the marks.
+		policy("selective");
+		assert.equal(mark(5).accepted.length, 1);
+		assert.equal(mark(8).protectedLabels.length, 1);
+		append(4, { same: true }); // #8 is now outside the two-step floor.
+		policy();
+		assert.equal(f.rt.flush(f.host).ok, false);
+		assert(send(await wire()).input.some(b => b.id === "rs_1"));
+		assert.equal(f.rt.reduce([{ kind: "message", ordinal: 8 }], "user", f.host).accepted.length, 1);
+		assert(f.rt.flush(f.host).ok);
+		assert.equal(f.rt.status(f.host).queue.count, 3); // #5, #8 suspended; #11 protected.
+		policy("selective");
+		assert(f.rt.flush(f.host).ok);
+		assert.equal(f.rt.status(f.host).queue.count, 1);
+		const combined = send(await wire()).input;
+		assert.deepEqual(combined.filter(b => b.type === "reasoning").map(b => b.id), ["rs_3"]);
+		policy();
+		assert.equal(send(await wire()).input.filter(b => b.type === "reasoning").length, 4);
+	});
+}
 function run(t, api, id) {
 	const f = fixture(),
 		route = model(api, id);
@@ -113,6 +170,34 @@ function run(t, api, id) {
 	};
 	return { f, route, wire, send, append, config };
 }
+test("for a small pressured rewrite GPT preserves recent work for three successful replies, then applies", async t => {
+	const { f, append, route, wire } = run(t, responses, "gpt-6.3-astra");
+	writeConfig(f.agentDir, { ...f.cfg, threshold: { mode: "tokens", tokens: 50000 } });
+	const finish = async n => {
+		const payload = await wire();
+		const total = f.rt.status(f.host).occupancy.tokens;
+		const sent = f.rt.admit(f.host, payload, route);
+		append(n, { same: true });
+		const m = f.entries.at(-3).message;
+		m.content.unshift({ type: "thinking", thinking: "", thinkingSignature: JSON.stringify({
+			type: "reasoning", id: "rs_" + n, encrypted_content: "x".repeat(14000), summary: [],
+		}) });
+		m.usage = { input: total, output: 3045, cacheRead: 0, cacheWrite: 0, reasoning: 3000 };
+		const receipt = f.rt.requestFinished(true, total, undefined, m);
+		return { sent, receipt };
+	};
+	for (let n = 0; n < 3; n++) await finish(n);
+	writeConfig(f.agentDir, { ...f.cfg, threshold: { mode: "tokens", tokens: 5000 } });
+	assert.equal(f.rt.reduce(parseTags("#3").targets, "user", f.host).accepted.length, 1);
+	for (let n = 3; n <= 6; n++) {
+		const { sent, receipt } = await finish(n);
+		assert.equal(receipt.meter.prefixReview?.held, n < 6, "review " + n);
+		// The fixture returns the parallel results in reverse order.
+		assert.equal(JSON.stringify(sent.input).includes("EVIDENCE_0_1"), n < 6, "wire " + n);
+		assert(JSON.stringify(sent.input).includes("EVIDENCE_0_0"));
+	}
+});
+
 const dummy = "skip_thought_signature_validator";
 function signedStep(t, id = "gemini-4-neon") {
 	const env = run(t, google, id);
@@ -186,6 +271,44 @@ test("whole Gemini reduction uses the first call only; admission binds the dummy
 		tamper(body.contents.find(x => x.role === "model").parts);
 		assert.throws(() => send(body), e => e.code === "REASONING");
 	}
+});
+
+test("Google fills a missing first signature on current foreign steps and restores native evidence on return", async t => {
+	const { f, append, send, route, wire, m, config } = signedStep(t);
+	config(29000);
+	append(1, { same: true });
+	f.entries.at(-3).message.content[1].thoughtSignature = "REVG";
+	const original = structuredClone(m);
+	const source = send(await wire());
+	const other = model(google, "gemini-4-carbon");
+	const change = async () => {
+		f.host.feedbackModel = other;
+		return build(other, f.project());
+	};
+	const bare = await change();
+	const calls = p => p.contents.flatMap(row => row.parts.filter(p => p.functionCall));
+	assert(calls(bare).every(c => c.thoughtSignature === undefined));
+	const switched = f.rt.admit(f.host, bare, other);
+	assert.deepEqual(calls(switched).map(c => c.thoughtSignature), [dummy, undefined, dummy, undefined]);
+	assert(!JSON.stringify(switched).includes("QUJD"));
+	assert(calls(bare).every(c => c.thoughtSignature === undefined));
+	assert.deepEqual(m, original);
+	f.rt.requestFinished(true);
+	f.host.feedbackModel = route;
+	assert.deepEqual(send(await wire()).contents, source.contents);
+	const edited = await change();
+	const second = calls(edited)[1].functionCall;
+	second.args = { ...second.args, path: "different" };
+	assert.throws(() => f.rt.admit(f.host, edited, other), /mapping|argument|call/i);
+});
+
+test("Google binds migrated parallel calls by the normalized IDs produced by Pi", async t => {
+	const { append, wire, send } = run(t, google, "gemini-4-carbon");
+	append(0);
+	const p = send(await wire());
+	const calls = p.contents.flatMap(row => row.parts.filter(p => p.functionCall));
+	assert.deepEqual(calls.map(c => c.thoughtSignature), [dummy, undefined]);
+	assert(!JSON.stringify(p).includes("PRIVATE_FOREIGN"));
 });
 
 test("Google binds the first surviving dummy after a History Cut and strips it on a foreign route", async t => {

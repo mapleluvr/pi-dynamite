@@ -36,6 +36,7 @@ export type MessageLike = {
 	role: string;
 	content?: string | MessagePart[];
 	usage?: unknown;
+	diagnostics?: unknown;
 	provider?: string;
 	api?: string;
 	model?: string;

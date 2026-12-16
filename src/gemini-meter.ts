@@ -31,7 +31,7 @@ type Preparation = {
 	prior?: Calibration;
 	local: number;
 	count?: (text: string) => number;
-	samples: WeakMap<MessageLike, Calibration>;
+	samples: WeakMap<MessageLike, Pick<Calibration, "output">>;
 };
 
 // JSON argument serialization and provider framing differ. This is only a
@@ -75,9 +75,11 @@ export function prepareGemini(request: Preparation) {
 	const { messages, images, previous, prior, local, count, samples } = request;
 	const wire = comparePrefix(request);
 	const { prefix, length, append } = wire;
-	// Old unmeasured material may have accounted for the whole learned
-	// offset. After a projection change compare against the new body.
-	const baseline = wire.rewritten ? undefined : prior;
+	// A small edit can preserve a corroborated template/proxy offset.
+	// Large rewrites may remove the entire source of that offset. Never
+	// carry an unconfirmed candidate, or treat an edit as an image sample.
+	const carry = count && prior?.origin !== undefined && Math.abs(local - prior.local) <= prior.local * 0.05;
+	const baseline = wire.rewritten && !carry ? undefined : prior;
 	const pending = images.pending(messages);
 	const comparable = prior && wire.output && wire.images === pending.count ? prior.input + wire.output : undefined;
 	const policy = { append, fallback: !count, mediaAllowance: comparable ? pending.allowance : 0 };

@@ -94,7 +94,7 @@ export type ReduceOperation = "queue" | "unqueue" | "apply";
 
 export type ReduceTargetRecord =
 	| { kind: "message"; entryId: string; callGroup?: string }
-	| { kind: "reasoning"; entryId: string }
+	| { kind: "reasoning"; entryId: string; selective?: true }
 	| { kind: "block"; blockId: number };
 
 export type ReduceRecord = {
@@ -325,7 +325,8 @@ function parseTarget(value: unknown): ReduceTargetRecord | undefined {
 	if (!raw) return undefined;
 	if (raw.kind === "reasoning") {
 		const entryId = asString(raw.entryId);
-		return entryId ? { kind: "reasoning", entryId } : undefined;
+		if (raw.selective !== undefined && raw.selective !== true) return undefined;
+		return entryId ? { kind: "reasoning", entryId, ...(raw.selective ? { selective: true } : {}) } : undefined;
 	}
 	if (raw.kind === "message") {
 		const entryId = asString(raw.entryId);
@@ -721,9 +722,10 @@ export function foldRecords(
 		if (record.type === "reduce") {
 			for (const target of record.targets) {
 				if (record.op === "queue") {
-					// A later whole-message mark subsumes a waiting reasoning mark.
+					// A whole Gemini mark subsumes a waiting reasoning mark.
+					// GPT keeps both: a message mark retains paired reasoning.
 					if (target.kind === "message")
-						state.pending = state.pending.filter(t => t.kind !== "reasoning" || t.entryId !== target.entryId);
+						state.pending = state.pending.filter(t => t.kind !== "reasoning" || t.selective || t.entryId !== target.entryId);
 					if (!state.pending.some((candidate) => sameTarget(candidate, target)))
 						state.pending.push(target);
 					continue;

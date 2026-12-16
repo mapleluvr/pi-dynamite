@@ -23,6 +23,8 @@ import {
 import { spentCallRanges, toolGroups, type SpentCallRange } from "./vendor/step-feedback.js";
 import type { ReduceTargetRecord } from "./store.ts";
 import { releaseReasoning } from "./google-reasoning.ts";
+import { native, signedGptStep } from "./reasoning.ts";
+import type { FeedbackModel } from "./feedback.ts";
 import { intersectsProtected } from "./protected-tail.ts";
 
 export type ProjectionBlock = {
@@ -47,6 +49,7 @@ export type ProjectionState = {
 	/** Only new assistant marks may carry a proof for a complete interaction. */
 	callMarks?: readonly Exclude<ReduceTargetRecord, { kind: "reasoning" }>[];
 	reducedReasoning?: ReadonlySet<string>;
+	selective?: FeedbackModel;
 };
 
 export type VisibleEntry = {
@@ -467,11 +470,24 @@ export function project(input: LegacyDisplay & {
 			const omittedMarker = `[#${ordinal} omitted]${link}`;
 			// Real commentary can equal the marker. Always reduce from the source;
 			// text equality alone says nothing about other parts or signatures.
-			out.push(blankVisibleText(message, omittedMarker, input.legacyCallMarkers?.has(entryId)));
+			// A retained native call may still require its original reasoning.
+			// A whole group fold earlier in this loop removes both together.
+			const blank = blankVisibleText(message, omittedMarker, input.legacyCallMarkers?.has(entryId));
+			if (signedGptStep(message) && Array.isArray(message.content) &&
+				!(state.selective && native(message, state.selective) && state.reducedReasoning?.has(entryId))) {
+				const paired = message.content.filter(p => p.type === "thinking" || p.type === "toolCall");
+				const marker = Array.isArray(blank.content) ? blank.content.filter(p => p.type === "text") : [];
+				blank.content = [...marker, ...paired];
+			}
+			out.push(blank);
 			continue;
 		}
 
-		if (state.reducedReasoning?.has(entryId)) message = releaseReasoning(message);
+		if (state.reducedReasoning?.has(entryId)) {
+			if (state.selective && native(message, state.selective) && signedGptStep(message) && Array.isArray(message.content))
+				message = { ...message, content: message.content.filter(p => p.type !== "thinking") };
+			else message = releaseReasoning(message);
+		}
 		if (message.role === "assistant" && !input.legacyTags?.has(entryId)) {
 			const displayed = assistantTail(message, ordinal);
 			if (displayed !== message) tagged++;

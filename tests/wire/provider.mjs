@@ -45,7 +45,8 @@ export function respond(res, n, call, t, encrypted) {
 	});
 	emit("response.output_item.done", { item, output_index: reason ? 1 : 0 });
 	emit("response.completed", {
-		response: { id, object: "response", status: "completed", output: reason ? [reason, item] : [item], usage },
+		response: { id, object: "response", status: "completed", output: reason ? [reason, item] : [item], usage,
+			input_transformations: t.transformations },
 	});
 	res.end();
 }

@@ -22,6 +22,7 @@ import { PiReader } from "./reader.ts";
 import type { PairSubmission } from "./vendor/tool-pairs.js";
 import { pairView, pairProjection, planMarks, entryTarget, type QueueResult } from "./reduction.ts";
 import { signedGoogleStep } from "./google-reasoning.ts";
+import { signedGptStep } from "./reasoning.ts";
 import { createRequestPlanner } from "./vendor/application-policy.js";
 import { occupancy, retentionWeight, sizingFor, type MeterReceipt } from "./occupancy.ts";
 import {
@@ -208,6 +209,7 @@ export class DynamiteRuntime {
 		snapshot: Snapshot;
 		projected: ProjectionOutcome;
 		prepareMeter: ReturnType<ReturnType<typeof occupancy>["prepare"]>;
+		replay?: ReturnType<typeof sizingFor>["replay"];
 		legacyTagsThrough: string | null;
 		legacyAppliedCount: number;
 		route?: string;
@@ -301,10 +303,18 @@ export class DynamiteRuntime {
 		const authorized = this.cutAuthorized(snapshot);
 		const cutTarget = authorized ? this.authorization?.target : undefined;
 		this.authorization = undefined;
+		const config = this.config(view);
+		const replay = sizingFor(config, view, this.agentDir, this.sizing).replay;
+		if (replay !== delivery.replay) throw Error("Reasoning replay changed. Retry on the selected route.");
+		if (replay === "current_turn" && object(payload)) {
+			if (payload.reasoning != null && !object(payload.reasoning))
+				throw Error("Cannot apply current_turn to this request. Restore Default replay in /dynamite route.");
+			payload = { ...payload, reasoning: { ...(payload.reasoning ?? {}), context: "current_turn" } };
+		}
 		const result = admitRequest({
 			payload,
 			route,
-			config: this.config(view),
+			config,
 			projected,
 			snapshot,
 			authorized,
@@ -515,19 +525,30 @@ export class DynamiteRuntime {
 		const { profile, scope } = reading.sizing;
 		if (after !== first) reading.bind(after);
 		const evidence = requestEvidence(reading.entries, reading.verified);
+		const route = view.feedbackModel;
+		const limit = config.tokenProfiles?.find(p => route && routeKey(p) === routeKey(route))?.hardInputTokens;
+		const converting = this.cutAuthorized(snapshot);
+		const window = plannerWindow(config.threshold, reading.contextWindow);
+		// The fixed working target may exceed the catalog's advisory
+		// ceiling. Only a compatible window or an explicit cap ends a hold early.
+		const review = !switched && !converting ? reading.prefixReview(after,
+			Math.min(limit ?? Infinity, window ?? Infinity)) : undefined;
+		const hold = !!review?.held;
 		const decision = this.planner({
-			scope: digest([snapshot.path, scope, view.feedbackScope]),
+			// On leaving a protected hold, compare pressure afresh. Reusing
+			// the held planner's empty ready set could restart the wait forever.
+			scope: digest([snapshot.path, scope, view.feedbackScope, reading.retentionKey, hold]),
 			prefixInvalidated: switched,
 			entries: snapshot.visible,
 			evidence,
 			current: first.messages,
-			after: after.messages,
+			after: hold ? first.messages : after.messages,
 			weight: reading.weight,
-			usage: { tokens: reading.tokens, contextWindow: plannerWindow(config.threshold, reading.contextWindow) },
+			usage: { tokens: reading.tokens, contextWindow: window },
 			config,
-			blocks,
-			targets: targets.map(entryTarget),
-			pairIds,
+			blocks: hold ? [] : blocks,
+			targets: hold ? [] : targets.map(entryTarget),
+			pairIds: hold ? [] : pairIds,
 			queued: survey.queuedTokens,
 		});
 
@@ -536,7 +557,6 @@ export class DynamiteRuntime {
 		const staged: StoreRecord[] = [];
 		// An authorized conversion can use the normal projection machinery
 		// before the provider generates its native call and reasoning records.
-		const converting = this.cutAuthorized(snapshot);
 		if (decision.apply || converting) {
 			// The final payload may still be refused. Stage the trigger with its
 			// prefix and optional History Cut for one Session transaction.
@@ -636,7 +656,8 @@ export class DynamiteRuntime {
 		this.delivery = {
 			snapshot: current,
 			projected,
-			prepareMeter: reading.prepare(projected.messages),
+			replay: reading.sizing.replay,
+			prepareMeter: reading.prepare(projected.messages, review),
 			legacyTagsThrough,
 			legacyAppliedCount,
 			route: view.feedbackModel && routeKey(view.feedbackModel),
@@ -713,9 +734,9 @@ export class DynamiteRuntime {
 					const m = entry?.messages.length === 1 && entry.messages[0];
 					const route = view.feedbackModel;
 					if (!m || !route || m.provider !== route.provider || m.api !== route.api ||
-						m.model !== route.model || !signedGoogleStep(m))
-						rejected.push({ label, reason: "requires a signed Gemini 3/4 call on the current Google route" });
-					else candidates.push({ label, target: { kind: "reasoning", entryId } });
+						m.model !== route.model || !(signedGoogleStep(m) || (snapshot.selective && signedGptStep(m))))
+						rejected.push({ label, reason: "requires a signed Gemini 3/4 call or GPT Selective replay on the current route" });
+					else candidates.push({ label, target: { kind: "reasoning", entryId, ...(snapshot.selective ? { selective: true } : {}) } });
 				} else candidates.push({ label, target: { kind: "message", entryId } });
 				continue;
 			}
@@ -1127,6 +1148,16 @@ export class DynamiteRuntime {
 			lines.push(`adaptive occupancy: ~${m.tokens} · ${m.state}${band}`);
 			if (m.imageBudget)
 				lines.push(`new image estimate: ~${m.imageBudget.tier} tokens each${m.imageBudget.clip ? " · tile limited" : ""} · small images ~258`);
+			if (m.signedTokens || m.foreignSteps) lines.push("reasoning: ~" + m.signedTokens +
+				" signed tokens counted · " + m.foreignSteps + " foreign steps excluded");
+			if (m.retention) lines.push("GPT replay: " + (m.sizing.replay ?? "default") +
+				" · last request reported removed " + m.retention.removed + " items (" + m.retention.prefix +
+				" prefix mismatch, " + m.retention.tail + " in protected tail) · " + m.retention.excluded.length +
+				" whole steps · " + m.retention.partial + " partial");
+			if (m.retention?.removed) lines.push("removals: " +
+				Object.entries(m.retention.reasons).map(([why, n]) => why + ": " + n).join(" · "));
+			if (m.lastReview) lines.push("last prefix review: " + (m.lastReview.held ? "batched" : "eligible") +
+				" · protected reasoning at risk ~" + m.lastReview.exposed + " · ready savings ~" + m.lastReview.net);
 			if (m.possibleReasoningDrop)
 				lines.push(`possible prior-turn reasoning drop: ~${m.possibleReasoningDrop} · excluded from calibration`);
 			if (m.reported !== undefined) {
@@ -1281,7 +1312,7 @@ export class DynamiteRuntime {
 		const journal = this.storage(session);
 		this.sizing = sizingFor(config, view, this.agentDir, this.sizing);
 		const contextEntries = view.contextEntries();
-		return buildSnapshot({
+		const snapshot = buildSnapshot({
 			weight: retentionWeight(this.sizing, journal?.records ?? [], contextEntries, view.feedbackScope),
 			records: staged?.length ? journal?.records.concat(staged) : journal?.records,
 			agentDir: this.base.agentDir,
@@ -1293,6 +1324,8 @@ export class DynamiteRuntime {
 			toContextMessages: view.toContextMessages,
 			protectedTail: config.protectedTail,
 		});
+		if (this.sizing.replay === "selective") snapshot.selective = view.feedbackModel;
+		return snapshot;
 	}
 
 	private restoreCompressionPlans(
