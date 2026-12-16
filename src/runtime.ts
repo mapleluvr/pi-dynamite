@@ -604,6 +604,11 @@ export class DynamiteRuntime {
 			]),
 			remind: config.reviewTools !== false && view.canReduce !== false,
 		}));
+		// The shared feedback formatter treats any supplied encoder as exact.
+		// Mark only newly proposed proxy counts; keep the frozen prefix intact.
+		if (profile.empirical) for (const [id, hint] of proposed) {
+			proposed.set(id, hint.replace(/\[(text|args #\d+\/\d+) (\d+) tok\]/g, "[$1 ~$2 tok]"));
+		}
 		// Freeze the entire result header, including a missing link. A later
 		// call can reuse an ID and change what can be inferred from history.
 		for (const [entryId, { call }] of projected.toolSlots) {
@@ -1120,6 +1125,10 @@ export class DynamiteRuntime {
 			const m = this.measure(snapshot, view, config);
 			const band = m.radius === undefined ? "" : " · recent error band ±" + m.radius;
 			lines.push(`adaptive occupancy: ~${m.tokens} · ${m.state}${band}`);
+			if (m.imageBudget)
+				lines.push(`new image estimate: ~${m.imageBudget.tier} tokens each${m.imageBudget.clip ? " · tile limited" : ""} · small images ~258`);
+			if (m.possibleReasoningDrop)
+				lines.push(`possible prior-turn reasoning drop: ~${m.possibleReasoningDrop} · excluded from calibration`);
 			if (m.reported !== undefined) {
 				const scale = m.gain === 1 ? "" : " · gain " + Number(m.gain.toFixed(4)) + "×";
 				const result = m.accepted === undefined ? "excluded" : "accepted " + m.accepted + scale;
@@ -1271,14 +1280,15 @@ export class DynamiteRuntime {
 		const session = view.session();
 		const journal = this.storage(session);
 		this.sizing = sizingFor(config, view, this.agentDir, this.sizing);
+		const contextEntries = view.contextEntries();
 		return buildSnapshot({
-			weight: retentionWeight(this.sizing, journal?.records ?? []),
+			weight: retentionWeight(this.sizing, journal?.records ?? [], contextEntries, view.feedbackScope),
 			records: staged?.length ? journal?.records.concat(staged) : journal?.records,
 			agentDir: this.base.agentDir,
 			session,
 			leafId: view.leafId(),
 			fileEntries: view.fileEntries(),
-			contextEntries: view.contextEntries(),
+			contextEntries,
 			toMessages: view.toMessages,
 			toContextMessages: view.toContextMessages,
 			protectedTail: config.protectedTail,

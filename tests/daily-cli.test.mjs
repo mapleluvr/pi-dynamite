@@ -44,7 +44,7 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 				model: body.model,
 				maxOutput: body.max_output_tokens ?? body.max_tokens ?? body.max_completion_tokens,
 				inputHash: createHash("sha256").update(history).digest("hex"),
-				resultSize: history.match(/\[text (\d+) tok\]/)?.[1],
+				resultSizes: Array.from(history.matchAll(/\[text (~?\d+) tok\]/g), match => match[1]),
 				layout: body.contents ? "contents" : body.input ? "input" : body.messages ? "messages" : undefined,
 				readResults: history.split("SOURCE_572").length - 1,
 				callAddresses: (history.match(/\[#\d+\] \[call #\d+\]/g) ?? []).length,
@@ -308,7 +308,9 @@ test("Kimi: byte estimates allow ordinary work; installing the asset improves re
 			assert(row.maxOutput > 0 && row.maxOutput < window);
 			assert.equal(row.copies, 1);
 		}
-		assert.equal(f.rows[3].resultSize, "2801");
+		// The earlier estimate stays frozen when the vocabulary becomes available.
+		assert.deepEqual(f.rows[1].resultSizes, ["~1500"]);
+		assert.deepEqual(f.rows[3].resultSizes, ["~1500", "2801"]);
 	}
 	await pi.close();
 });
@@ -324,12 +326,45 @@ function installFixture(f, family) {
 }
 
 if (process.env.DY_TEST_TOKENIZERS) {
+	test("Gemini 4: learn a new image budget from signed Pi requests and reopen with it", async t => {
+		// 64 output + short result wrapper + one MEDIUM image per step.
+		const f = await setup(t, "google-generative-ai", Array(5).fill(image), false, [],
+			n => ({ googleInput: 21500 + (n - 1) * 660 }));
+		const model = "gemini-4-carbon";
+		const path = join(f.cwd, "agent", "models.json");
+		const catalog = JSON.parse(readFileSync(path, "utf8"));
+		catalog.providers.localtest.models.push({
+			id: model, input: ["text", "image"], reasoning: true, contextWindow: 1048576, maxTokens: 32768,
+		});
+		writeFileSync(path, JSON.stringify(catalog));
+		// 640 × 480 monochrome PNG
+		writeFileSync(join(f.cwd, "shot.png"), Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAoAAAAHgAQAAAAAdquFJAAAAPUlEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgzwCX4AABS8wbSgAAAABJRU5ErkJggg==", "base64"));
+		installFixture(f, "gemma4");
+		const pi = await f.open();
+		await pi.select(model);
+		await pi.prompt("TASK_572" + " test".repeat(20000));
+		await pi.close();
+		assert.equal(f.rows.length, 6, JSON.stringify(pi.notices));
+		assert.ok(f.rows.slice(1).every(r => r.image && r.signed));
+		const meters = f.journal().filter(r => r.type === "admission" && r.outcome === "sent").map(r => r.meter);
+		assert.equal(meters.at(-1).gemini.media.tier, 560, JSON.stringify(meters));
+		assert.ok(meters.every(m => m.calibration.raw));
+		const again = await f.open();
+		await again.select(model);
+		await again.prompt("/ctx-info --full", "adaptive occupancy");
+		assert.match(again.notices.at(-1), /new image estimate: ~560/);
+		await again.close();
+		assert.equal(f.rows.length, 6);
+	});
+
 	for (const [provider, model, family, tokens] of [
 		["deepseek", "deepseek-v4-flash", "deepseek_v4_1", 3201],
 		["openrouter", "deepseek/deepseek-v4-flash", "deepseek_v4", 3214],
 		["google", "gemini-3.5-flash", "gemma4", 4000],
+		["google", "gemini-4-neon", "gemma4", "~3880"],
 		["moonshotai", "kimi-k3.1-pro", "kimi_k3", 2801],
-	]) test(provider + ": verified optional tokenizer appears in the actual tool result", async (t) => {
+	]) test(model + ": verified optional tokenizer appears in the actual tool result", async (t) => {
 		const f = await setup(t, provider === "google" ? "google-generative-ai" : chat, [read]);
 		const path = join(f.cwd, "agent", "models.json");
 		const { providers } = JSON.parse(readFileSync(path, "utf8"));
@@ -345,10 +380,13 @@ if (process.env.DY_TEST_TOKENIZERS) {
 		const pi = await f.open();
 		await pi.select(model, provider);
 		await pi.prompt("/ctx-check", "Calibration");
-		assert(pi.notices.at(-1).includes(" · " + family + " ("));
+		if (model === "gemini-4-neon") {
+			assert.match(pi.notices.at(-1), /0\.97/);
+			assert.match(pi.notices.at(-1), /1,120/);
+		} else assert(pi.notices.at(-1).includes(" · " + family + " ("));
 		await pi.prompt("TASK_572");
 		assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
-		assert.equal(f.rows[1].resultSize, String(tokens));
+		assert.deepEqual(f.rows[1].resultSizes, [String(tokens)]);
 		await pi.close();
 	});
 }

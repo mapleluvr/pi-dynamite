@@ -19,7 +19,7 @@ export type Calibration = {
 
 const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
-function counters(usage: unknown) {
+export function counters(usage: unknown) {
 	if (!usage || typeof usage !== "object") return;
 	const { input, cacheRead, cacheWrite, totalTokens, output, reasoning } = usage as Record<string, unknown>;
 	if (!count(input) || !count(cacheRead) || !count(cacheWrite) || !count(output) || !output) return;
@@ -82,6 +82,40 @@ function templateOffset(prior: Calibration | undefined, delta: number, fixed: nu
 	return { pending, confirmed: pending.length === 3 && Math.max(...pending) - Math.min(...pending) <= 768 };
 }
 
+// Proxy text and unmeasured legacy thinking can leave a sizeable initial gap.
+// Require a bounded level AND consistent growth over distinct append-only
+// prompts. Once anchored, never bootstrap again on a mid-stream jump.
+type Approximation = { append: boolean; fallback: boolean; mediaAllowance: number };
+
+function approximateOffset(
+	prior: Calibration | undefined, local: number, value: number, policy: Approximation,
+) {
+	const delta = value - local;
+	const bound = policy.fallback ? local * 0.8 : Math.min(24576, local * 0.25);
+	if (prior?.origin !== undefined || Math.abs(delta) > bound) return;
+	const growth = prior && local - prior.local;
+	const pending = prior && policy.append && growth && growth > 0 ? prior.pending ?? [] : [];
+	const recent = [...pending.slice(-2), delta];
+	const tolerance = policy.fallback ? 2048 : 768;
+	return { pending: recent, confirmed: recent.length === 3 && Math.max(...recent) - Math.min(...recent) <= tolerance };
+}
+
+function approximateReading(
+	prior: Calibration | undefined, local: number, value: number, policy: Approximation,
+	forecast: number, tolerance: number, matches: boolean,
+) {
+	// A proxy's scale error cannot establish a provider gain. Evaluate
+	// growth only after establishing the initial level independently.
+	const growth = prior ? local - prior.local : 0;
+	const allowance = Math.max(tolerance, policy.mediaAllowance,
+		policy.fallback ? Math.min(16384, growth * 0.8) : 0);
+	const aligned = prior?.origin !== undefined && policy.append
+		? Math.abs(value - forecast) <= allowance && value >= prior.input
+		: matches && !prior?.pending?.length;
+	const candidate = aligned ? undefined : approximateOffset(prior, local, value, policy);
+	return { value, gain: 1, valid: aligned || !!candidate?.confirmed, pending: candidate?.pending };
+}
+
 function reading(
 	prior: Calibration | undefined,
 	local: number,
@@ -89,12 +123,14 @@ function reading(
 	visible: number | undefined,
 	fixed: number,
 	observations: Calibration["observations"],
-) {
+	approximate?: Approximation,
+): { value: number; gain: number; valid: boolean; pending?: number[]; joint?: boolean } | undefined {
 	if (!u) return;
 	const forecast = predict(prior, local);
 	const tolerance = Math.min(4096, Math.max(1024, Math.round(forecast * 0.02), 2 * uncertainty(prior)));
 	const matches = (n: number) =>
 		Math.abs(n - forecast) <= tolerance && Math.abs(n - local - (prior?.origin ?? 0)) <= Math.max(2048, tolerance);
+	if (approximate) return approximateReading(prior, local, u.prompt, approximate, forecast, tolerance, matches(u.prompt));
 	const witness = visible === undefined ? undefined : scaled(u, visible);
 	const corrected =
 		witness?.input !== undefined &&
@@ -133,12 +169,13 @@ export function observe(
 	usage: unknown,
 	visible?: number,
 	fixed = 0,
+	approximate?: Approximation,
 ): Calibration {
 	const forecast = predict(previous, local);
 	const errors = previous?.errors ?? [];
 	const observations = previous?.observations.slice(-15) ?? [];
 	const u = counters(usage);
-	const sample = reading(previous, local, u, visible, fixed, observations);
+	const sample = reading(previous, local, u, visible, fixed, observations, approximate);
 	const good = sample?.valid ? (previous?.good ?? 0) + 1 : 0;
 	const collecting = sample?.pending && sample.pending.length < 3;
 	const faults = (previous?.faults ?? 0) + (sample?.valid || collecting ? 0 : 1);

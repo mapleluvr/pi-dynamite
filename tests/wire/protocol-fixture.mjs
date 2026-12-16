@@ -3,17 +3,18 @@
 import { respond } from "./provider.mjs";
 
 const signature = "Zml4dHVyZQ==";
-function google(res, n, action) {
+function google(res, n, action, usage) {
+	const prompt = usage?.googleInput ?? 1200;
 	const part = action
 		? { functionCall: { id: "call_" + n, name: action[0], args: action[1] }, thoughtSignature: signature }
 		: { text: "done" };
 	const chunk = {
 		candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }],
 		usageMetadata: {
-			promptTokenCount: 1200,
+			promptTokenCount: prompt,
 			candidatesTokenCount: 50,
 			thoughtsTokenCount: 14,
-			totalTokenCount: 1264,
+			totalTokenCount: prompt + 64,
 		},
 	};
 	res.end("data: " + JSON.stringify(chunk) + "\n\n");
