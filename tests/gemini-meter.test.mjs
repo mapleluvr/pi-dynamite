@@ -327,6 +327,40 @@ test("a verified prefix rewrite permits a fresh comparison after old unmetered m
 	assert.equal(s.read().tokens, s.read().material + 100);
 });
 
+test("after a rewrite, a forecast above reality cannot block recovery on small appends", () => {
+	const s = stream();
+	s.finish(20000);
+	s.batch(0);
+	s.finish(20112);
+	s.batch(0);
+	s.finish(7000);
+	s.messages[0].content[0].text += ".";
+	s.contents[0].parts[0].text += ".";
+	for (let i = 0; i < 5; i++) {
+		s.batch(0);
+		s.finish(s.read().material - 800);
+	}
+	assert.equal(s.read().state, "aligned");
+	assert.equal(s.read().tokens, s.read().material - 800);
+});
+
+test("small rewrites can carry a corroborated offset but a large drop cannot rebase it", () => {
+	const s = stream();
+	for (let i = 0; i < 5; i++) {
+		if (i) s.batch(0);
+		s.finish(24000 + i * 112);
+	}
+	for (let i = 0; i < 5; i++) {
+		s.messages[0].content[0].text += ".";
+		s.contents[0].parts[0].text += ".";
+		s.batch(0);
+		const input = s.read().material + 4000;
+		const meter = s.finish(i === 1 ? input - 12000 : input);
+		if (i === 1) assert.equal(meter.calibration.raw, false);
+		assert.ok(Math.abs(meter.calibration.input - input) < 100);
+	}
+});
+
 test("all four budgets track controlled changes without repricing a previous batch", () => {
 	const s = stream();
 	let input = 20000;

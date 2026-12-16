@@ -51,8 +51,10 @@ import { currentSource } from "./replacement.ts";
 import type { StoreRecord } from "./store.ts";
 import { pairProjection, wholeMarks } from "./reduction.ts";
 import { releaseReasoning } from "./google-reasoning.ts";
+import { native, signedGptStep } from "./reasoning.ts";
 
 export type Snapshot = {
+	selective?: ProjectionState["selective"];
 	identity: SessionIdentity;
 	path: string;
 	byId: Map<string, EntryLike>;
@@ -259,6 +261,7 @@ function appliedEntryIds(snapshot: Snapshot): Set<string> {
 
 export function projectionState(snapshot: Snapshot): ProjectionState {
 	return {
+		selective: snapshot.selective,
 		cut: snapshot.state.cut,
 		committedBlocks: projectionBlocks(committedBlocks(snapshot)),
 		reducedBlocks: appliedBlockIds(snapshot),
@@ -308,16 +311,24 @@ export function candidates(snapshot: Snapshot): BlockRecord[] {
 
 function queueWeights(s: Snapshot, covered: ReadonlySet<string>) {
 	const weights = new Map(s.tokensByEntry);
+	const reasoningByEntry = new Map<string, number>();
 	const reasoning = new Set(s.state.pending.flatMap(t => t.kind === "reasoning" ? [t.entryId] : []));
 	const released = new Set(s.state.applied.flatMap(t => t.kind === "reasoning" ? [t.entryId] : []));
 	if (reasoning.size || released.size) for (const { entryId, messages } of s.visible) {
 		if (!reasoning.has(entryId) && !released.has(entryId)) continue;
 		const m = messages[0];
-		const retained = s.retentionWeight(releaseReasoning(m), s.byId.get(entryId)?.parentId);
+		const step = s.selective && native(m, s.selective) && signedGptStep(m) && Array.isArray(m.content)
+			? { ...m, content: m.content.filter(p => p.type !== "thinking") } : releaseReasoning(m);
+		if (step === m) continue;
+		const retained = s.retentionWeight(step, s.byId.get(entryId)?.parentId);
 		// A subsequent group fold can only free what remains.
-		weights.set(entryId, released.has(entryId) ? retained : Math.max(0, (weights.get(entryId) ?? 0) - retained));
+		reasoningByEntry.set(entryId, Math.max(0, (weights.get(entryId) ?? 0) - retained));
+		weights.set(entryId, retained);
 	}
-	return queueTokenWeights(s.alignmentEntries, wholeMarks(s.state), s.protectedIds, covered, weights);
+	return {
+		tokensByEntry: queueTokenWeights(s.alignmentEntries, wholeMarks(s.state), s.protectedIds, covered, weights),
+		reasoningByEntry,
+	};
 }
 
 export function surveyFor(
@@ -335,7 +346,7 @@ export function surveyFor(
 		protectedIds: snapshot.protectedIds,
 		boundaryIds: snapshot.boundaryIds,
 		coveredIds: covered,
-		tokensByEntry: queueWeights(snapshot, covered),
+		...queueWeights(snapshot, covered),
 		availableBlockIds: available,
 		reducedBlockIds: appliedBlockIds(snapshot),
 	});

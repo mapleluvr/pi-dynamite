@@ -23,6 +23,7 @@ import {
 	codexEfforts,
 	object,
 	hasGoogleId,
+	migratedCalls,
 	sanitizeSurrogates,
 	type Item,
 	type Part,
@@ -443,7 +444,22 @@ export function admitRequest(input: {
 	const count: Counter = encoder ?? ((text) => Buffer.byteLength(text));
 	const budget = allowances(snapshot, projected, route, output, images);
 	const placeholders = googlePlaceholders(projected, route, input.payload);
-	const { payload, field, parts, total, uncertain, weigh } = frames(input.payload, route.api, count, budget, placeholders);
+	let body = input.payload;
+	if (route.api === google && /^(?:openrouter\/)?(?:google\/)?gemini-[34](?:[.:-]|$)/i.test(route.model) &&
+		object(body) && Array.isArray(body.contents)) {
+		const rows = body.contents;
+		const patches = mapped(() => migratedCalls(rows, projected, route));
+		if (patches.size) body = { ...body, contents: rows.map((row, index) => {
+			const first = patches.get(index);
+			if (first === undefined) return row;
+			const parts = row.parts.slice();
+			const dummy = { ...parts[first], thoughtSignature: GOOGLE_DUMMY };
+			placeholders.add(dummy);
+			parts[first] = dummy;
+			return { ...row, parts };
+		}) };
+	}
+	const { payload, field, parts, total, uncertain, weigh } = frames(body, route.api, count, budget, placeholders);
 	const explicit =
 		route.api === google && object(payload.config)
 			? payload.config.maxOutputTokens

@@ -271,6 +271,38 @@ function imageTurn(m: Item | undefined, api: string) {
 	);
 }
 
+/** Pi discards all foreign carriers. Identify the first call in each
+ * migrated step still in Google's active turn, using the same ID and
+ * argument checks as History Cut. Receipt rows and image captions are
+ * continuations, not new instructions. Return positions, never edit inputs. */
+export function migratedCalls(rows: unknown[], projected: ProjectionOutcome, route: FeedbackModel) {
+	const steps = projected.messages.filter(m =>
+		m.role === "assistant" && m.stopReason !== "error" && m.stopReason !== "aborted" &&
+		Array.isArray(m.content) && m.content.some(b => b.type === "toolCall"));
+	const active = rows.reduce<number>((last, row, i) => object(row) && row.role === "user" && !imageTurn(row, google) &&
+		content(row).some(p => typeof p.text === "string" && p.text.trim()) ? i : last, -1);
+	const patches = new Map<number, number>();
+	let group = 0;
+	for (const [i, row] of rows.entries()) {
+		if (!object(row) || row.role !== "model" || !Array.isArray(row.parts)) continue;
+		const at = row.parts.findIndex(p => object(p) && object(p.functionCall));
+		if (at < 0) continue;
+		const step = steps[group++];
+		if (i < active || !step?.api || !step.provider || !step.model || same(step, route) ||
+			!Array.isArray(step.content) || row.parts.some(p => object(p) && p.thoughtSignature)) continue;
+		const declared = step.content.filter(p => p.type === "toolCall");
+		const rendered = calls(row, google);
+		if (declared.length !== rendered.length) throw Error("Migrated tool call count mismatch");
+		for (const [n, b] of declared.entries()) {
+			if (!b.id) throw Error("Missing source call ID");
+			verifyCall(rendered[n], b, wireId(b.id, route, false), route);
+		}
+		patches.set(i, at);
+	}
+	if (patches.size && group !== steps.length) throw Error("Migrated call group mismatch");
+	return patches;
+}
+
 type Fallback = Map<number, { position: number; suffix: string }>;
 function bindAssistant(msg: MessageLike, route: FeedbackModel, pop: () => Part, fallback: Fallback) {
 	const api = route.api,

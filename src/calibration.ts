@@ -12,7 +12,7 @@ export type Calibration = {
 	faults: number;
 	origin?: number;
 	pending?: number[];
-	/** In local units. Present only for an accepted raw or jointly corrected reply. */
+	/** Local output units. May be independently corroborated while input is isolated. */
 	output?: { total: number; reasoning?: number };
 	observations: [number, number][];
 };
@@ -110,7 +110,9 @@ function approximateReading(
 	const allowance = Math.max(tolerance, policy.mediaAllowance,
 		policy.fallback ? Math.min(16384, growth * 0.8) : 0);
 	const aligned = prior?.origin !== undefined && policy.append
-		? Math.abs(value - forecast) <= allowance && value >= prior.input
+		// Only an observed value establishes an append floor. During
+		// quarantine prior.input is a forecast, possibly above reality.
+		? Math.abs(value - forecast) <= allowance && (!prior.raw || value >= prior.input)
 		: matches && !prior?.pending?.length;
 	const candidate = aligned ? undefined : approximateOffset(prior, local, value, policy);
 	return { value, gain: 1, valid: aligned || !!candidate?.confirmed, pending: candidate?.pending };

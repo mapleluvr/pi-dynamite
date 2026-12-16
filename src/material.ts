@@ -6,6 +6,7 @@ import { object, responses } from "./transcript.ts";
 import { geminiImages } from "./gemini-media.ts";
 import { geminiMeter, modelIdentity } from "./tokenizer-families.ts";
 import { geminiSignature } from "./gemini-wire.ts";
+import { native } from "./reasoning.ts";
 import { DEFAULT_IMAGE_RESERVE } from "./admission.ts";
 
 type Counter = (text: string) => number | undefined;
@@ -99,7 +100,7 @@ export function materialCounter(route?: FeedbackModel, count?: Counter, reserve 
 	const tokens = (s: string) => count?.(s) ?? Math.ceil(s.length / 4);
 	const grid = route && modelIdentity(route).grid;
 	const gemini = geminiMeter(route) && geminiImages(dimensions);
-	return (m: MessageLike, sample?: Calibration, price = gemini?.price): number => {
+	return (m: MessageLike, sample?: Pick<Calibration, "output">, price = gemini?.price, withheld = false): number => {
 		if (
 			(m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")) ||
 			(m.role === "bashExecution" && m.excludeFromContext)
@@ -107,8 +108,8 @@ export function materialCounter(route?: FeedbackModel, count?: Counter, reserve 
 			return 0;
 		const text = visibleText(m);
 		const assistant = m.role === "assistant";
-		const same = assistant && route && route.model === m.model && route.provider === m.provider && route.api === m.api;
-		if (gemini && same && sample?.output && geminiSignature(m)) return sample.output.total;
+		const same = route && native(m, route);
+		if (!withheld && gemini && same && sample?.output && geminiSignature(m)) return sample.output.total;
 		let size = (text ? tokens(text) : 0) + (price?.(m) ?? 0);
 		let frame = m.role === "toolResult" ? 11 : assistant && !text ? 0 : 9;
 		let reasoning = 0;
@@ -121,7 +122,7 @@ export function materialCounter(route?: FeedbackModel, count?: Counter, reserve 
 					size += tokens(code ?? JSON.stringify(p.arguments ?? {}));
 					frame += 11;
 				}
-				if (p.type === "thinking") {
+				if (p.type === "thinking" && !withheld && (!route || same)) {
 					if (!gemini && same && p.thinkingSignature) opaque = true;
 					if (p.thinking) reasoning += tokens(p.thinking);
 				}

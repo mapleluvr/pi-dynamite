@@ -52,6 +52,8 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 				copies: history.split("TASK_572").length - 1,
 				retryText: history.includes("Retrying."),
 				reasoning: history.includes("opaque-"),
+				replay: body.reasoning?.context,
+				items: body.input?.filter?.(p => p.type === "reasoning").map(p => p.id),
 				image: history.includes("data:image/") || history.includes("iVBORw0KGgoAAA"),
 				signed: history.includes("Zml4dHVyZQ==") || history.includes("opaque-"),
 				googleCalls: body.contents?.flatMap(row => row.parts.filter(p => p.functionCall)
@@ -1133,6 +1135,53 @@ for (const api of [responses, chat, "anthropic-messages", "google-generative-ai"
 		await again.close();
 	});
 }
+test("Pi forwards removal diagnostics to the journal and the next reply replaces them", async t => {
+	const f = await setup(t, responses, [read, undefined, undefined], false, [], n => ({
+		total: 20000, hit: 0, output: 64, reasoning: 43,
+		transformations: n === 2 ? [{ id: "rs_1", type: "reasoning", action: "removed", reason: "organization_mismatch" }] : [],
+	}));
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	await pi.prompt("/ctx-info --full", "GPT replay");
+	assert.match(pi.notices.at(-1), /reported removed 1 items.*1 whole steps/);
+	assert.match(pi.notices.at(-1), /organization_mismatch: 1/);
+	await pi.close();
+	const reopened = await f.open();
+	await reopened.prompt("/ctx-info --full", "GPT replay");
+	assert.match(reopened.notices.at(-1), /reported removed 1 items/);
+	await reopened.prompt("again");
+	await reopened.prompt("/ctx-info --full", "GPT replay");
+	assert.match(reopened.notices.at(-1), /reported removed 0 items/);
+	assert(f.rows[2].items.includes("rs_1"));
+	await reopened.close();
+});
+
+test("GPT replay over loopback: current turn, selective reduction, then recovery with Default", async t => {
+	const f = await setup(t, responses, [read, read, undefined, undefined, undefined]);
+	const policy = reasoningReplay => f.profile({ reasoningReplay }, { protectedTail: { steps: 2, tokens: 1 } });
+	policy("current_turn");
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	assert.equal(f.rows.length, 3, JSON.stringify(pi.notices));
+	assert(f.rows.every(r => r.replay === "current_turn"));
+	assert.deepEqual(f.rows[2].items, ["rs_1", "rs_2"]);
+	await pi.close();
+	policy("selective");
+	const selective = await f.open();
+	await selective.prompt("/ctx-reduce Reasoning:2", "queued");
+	await selective.prompt("/ctx-flush", "applied");
+	await selective.prompt("NEXT");
+	assert.equal(f.rows[3].replay, undefined);
+	assert.deepEqual(f.rows[3].items, ["rs_2", "rs_3"]);
+	await selective.close();
+	policy();
+	const reset = await f.open();
+	await reset.prompt("NEXT");
+	assert.deepEqual(f.rows[4].items, ["rs_1", "rs_2", "rs_3", "rs_4"]);
+	assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 2);
+	await reset.close();
+});
+
 test("Google: a queued Reasoning mark changes one call signature on the actual Pi transport after restart", async t => {
 	const f = await setup(t, "google-generative-ai", [read, read, undefined, undefined]);
 	f.profile({}, { protectedTail: { steps: 2, tokens: 1 } });

@@ -25,6 +25,8 @@ export type TokenProfile = {
 	api: string;
 	/** Reserve matching signed replies independently of occupancy calibration. */
 	trustReasoningOutput?: boolean;
+	/** GPT Responses only. Omitted leaves the host's replay policy intact. */
+	reasoningReplay?: "current_turn" | "selective";
 	/** Operator-defined input cap measured in the configured wire metric, independent of max output. */
 	hardInputTokens?: number;
 	/** Conservative local allowance per inline image. Never evidence for an automatic cut. */
@@ -215,16 +217,18 @@ export function normalizeConfig(raw: unknown): {
 					invalid(field + " (provider, model and api required)");
 					continue;
 				}
-				const { provider, model, api, trustReasoningOutput, encoding, hardInputTokens, imageReserveTokens } = p;
+				const { provider, model, api, trustReasoningOutput, reasoningReplay, encoding, hardInputTokens, imageReserveTokens } = p;
 				const route = { provider, model, api };
 				if ((trustReasoningOutput !== undefined && typeof trustReasoningOutput !== "boolean") ||
+					(reasoningReplay !== undefined && reasoningReplay !== "current_turn" && reasoningReplay !== "selective") ||
 					(imageReserveTokens !== undefined && imageReserveTokens !== "pause" && asPositiveInt(imageReserveTokens) === undefined) ||
 					(hardInputTokens !== undefined && (asPositiveInt(hardInputTokens) === undefined || !isFamily(encoding))) ||
 					(encoding !== undefined && encoding !== "estimate" && !isFamily(encoding))) {
 					invalid(field, route);
 					continue;
 				}
-				config.tokenProfiles.push({ ...route, trustReasoningOutput, encoding, hardInputTokens, imageReserveTokens });
+				config.tokenProfiles.push({ ...route, trustReasoningOutput, encoding, hardInputTokens, imageReserveTokens,
+					...(reasoningReplay ? { reasoningReplay } : {}) });
 			}
 		}
 	}

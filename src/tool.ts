@@ -23,7 +23,7 @@ export const CTX_REDUCE_PARAMETERS = {
 		tags: {
 			type: "string",
 			description:
-				'Comma-separated targets: messages (#12,15-17), finished summaries (Compaction:2), or just spent reasoning from a signed Google Gemini 3/4 tool step (Reasoning:12, using the assistant number; keeps prose, calls and results).',
+				'Comma-separated targets: messages (#12,15-17), finished summaries (Compaction:2), or just spent reasoning from a signed native Gemini or opt-in GPT Selective tool step (Reasoning:12, using the assistant number; keeps prose, calls and results).',
 		},
 		reason: {
 			type: "string",
@@ -35,7 +35,7 @@ export const CTX_REDUCE_PARAMETERS = {
 } as const;
 
 export const CTX_REDUCE_DESCRIPTION =
-	"Queue messages or Compaction:N blocks for removal. On native Gemini 3/4, use Reasoning:N for spent reasoning alone on signed tool step #N. " + REDUCE_GUIDANCE;
+	"Queue messages or Compaction:N blocks for removal. On native Gemini 3/4 or GPT with Selective replay enabled, use Reasoning:N for spent reasoning alone on signed tool step #N. " + REDUCE_GUIDANCE;
 
 export type ReduceToolDeps = {
 	runtime: DynamiteRuntime;
@@ -61,7 +61,7 @@ export function createReduceTool(deps: ReduceToolDeps) {
 			const parsed = parseTags(params?.tags ?? "");
 			if (parsed.targets.length === 0) {
 				throw new Error(
-					`No usable tags in "${params?.tags ?? ""}". Use #N for raw messages (ranges like 3-5) or Compaction:N for a compaction block, Reasoning:N for signed Gemini calls.`,
+					`No usable tags in "${params?.tags ?? ""}". Use #N for raw messages (ranges like 3-5) or Compaction:N for a compaction block, Reasoning:N for signed Gemini or GPT Selective calls.`,
 				);
 			}
 

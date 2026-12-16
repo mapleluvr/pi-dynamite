@@ -38,7 +38,10 @@ export function planMarks(items: Item[], rejected: QueueResult["rejected"], snap
 	const full = items.flatMap(({ label, target }) => target.kind === "reasoning" ? [] : [{ label, target }]);
 	const receipt: QueueResult = planReduction(full, rejected, wholeMarks(state), protectedIds, alignmentEntries);
 	if (full.length === items.length) return receipt;
-	const ids = (targets: ReduceTargetRecord[]) => new Set(targets.flatMap(t => t.kind === "block" ? [] : [t.entryId]));
+	// On a GPT Selective route, #N can leave the native reasoning in
+	// place. Only an explicit Reasoning:N consumes the removal intent.
+	const ids = (targets: ReduceTargetRecord[]) => new Set(targets.flatMap(t =>
+		t.kind === "block" || (snapshot.selective && t.kind === "message") ? [] : [t.entryId]));
 	const queued = ids([...state.pending, ...full.map(i => i.target)]);
 	const applied = ids(state.applied);
 	for (const item of items) {

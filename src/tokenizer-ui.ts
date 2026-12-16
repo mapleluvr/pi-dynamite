@@ -7,6 +7,7 @@ import { routeKey } from "./feedback.ts";
 import { card, type Palette } from "./prompt.ts";
 import { installVocabulary } from "./install-tokenizer.mjs";
 import { dynamiteRoot } from "./store.ts";
+import { gptResponses } from "./reasoning.ts";
 import { assetFor } from "./tokenizer-families.ts";
 
 type Policy = ReturnType<typeof routePolicy>;
@@ -42,6 +43,8 @@ export function routeDetails(route: Route, p: Policy, theme?: Palette) {
 		],
 		...(p.imageSizing ? [["Image sizing", p.imageSizing] as [string, string]] : []),
 		["Reasoning", reasoning],
+		...(gptResponses(route) ? [["Replay", p.profile?.reasoningReplay === "selective" ? "Selective · experimental" :
+			p.profile?.reasoningReplay === "current_turn" ? "Current turn · requested" : "Default · provider"] as [string, string]] : []),
 		["Calibration", "Adaptive · /ctx-info --full"],
 		[
 			"History Cut",

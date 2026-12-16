@@ -1,6 +1,8 @@
 import { observe, predict, uncertainty, type Calibration } from "./calibration.ts";
 import { billedPromptTokens } from "./accounting.ts";
-import type { DynamiteConfig } from "./config.ts";
+import type { DynamiteConfig, TokenProfile } from "./config.ts";
+import { bindRetention, encryptedStep, gptResponses, native, outputEvidence, releasedCost, signedOutput,
+	type PrefixReview, type Retention } from "./reasoning.ts";
 import { geminiMeter, modelIdentity } from "./tokenizer-families.ts";
 import { geminiSignature } from "./gemini-wire.ts";
 import { imageMeter, prepareGemini, type GeminiCheckpoint } from "./gemini-meter.ts";
@@ -12,7 +14,7 @@ import type { ProjectionOutcome } from "./projection.ts";
 import type { HostView } from "./runtime.ts";
 import type { Snapshot } from "./snapshot.ts";
 import type { StoreRecord } from "./store.ts";
-import { object, responses } from "./transcript.ts";
+import { google, object, responses } from "./transcript.ts";
 import { stableHints } from "./vendor/step-feedback.js";
 
 export type MeterReceipt = {
@@ -24,6 +26,11 @@ export type MeterReceipt = {
 	fixed: number;
 	calibration: Calibration;
 	gemini?: GeminiCheckpoint;
+	/** Old offsets were learned with a different cost for signed history. */
+	basis?: 2;
+	replay?: TokenProfile["reasoningReplay"];
+	retention?: Retention;
+	prefixReview?: PrefixReview;
 };
 
 // Keep only the signature of the observed reply; the host writes its entry ID
@@ -35,7 +42,9 @@ function signature(m: MessageLike) {
 export function sizingFor(config: DynamiteConfig, view: HostView, dir: string, previous?: Sizing) {
 	const route = view.feedbackModel;
 	const profile = feedbackFor(config, route, dir);
-	const image = config.tokenProfiles?.find((p) => route && routeKey(p) === routeKey(route))?.imageReserveTokens;
+	const setting = config.tokenProfiles?.find((p) => route && routeKey(p) === routeKey(route));
+	const image = setting?.imageReserveTokens;
+	const replay = route && gptResponses(route) ? setting?.reasoningReplay : undefined;
 	const gemini = geminiMeter(route);
 	// A previously unrecognized alias or non-Responses GPT route priced
 	// images at the reserve, even with a manually selected tokenizer.
@@ -43,12 +52,13 @@ export function sizingFor(config: DynamiteConfig, view: HostView, dir: string, p
 	const changedGrid = route && identity?.grid && (!responses(route.api) || identity.source === "provider alias");
 	const media = gemini ? "gemini-v1" : changedGrid ? ["grid-v1", image] : image;
 	const scope = digest([route && routeKey(route), view.endpoint ?? "", profile.status, media]);
-	if (previous?.scope === scope && previous.profile.countText === profile.countText) return previous;
+	if (previous?.scope === scope && previous.replay === replay && previous.profile.countText === profile.countText) return previous;
 	const count = cachedCounter(profile.countText);
 	const weight = materialCounter(route, count, typeof image === "number" ? image : undefined);
-	return { scope, weight, count, profile, route, gemini };
+	return { scope, weight, count, profile, route, gemini, replay };
 }
 type Sizing = {
+	replay?: TokenProfile["reasoningReplay"];
 	scope: string;
 	gemini?: number;
 	profile: ReturnType<typeof feedbackFor>;
@@ -101,45 +111,48 @@ function receiptLookup(records: readonly StoreRecord[], scope: string) {
 		m.role === "assistant" && receipts.size ? receipts.get(JSON.stringify([parent ?? null, signature(m)])) : undefined;
 }
 
-export function retentionWeight(sizing: Sizing, records: readonly StoreRecord[], path: EntryLike[] = [], loadout?: string) {
+// One view of signed history for protection, queue weights and occupancy.
+// Lookup individual outputs across route switches. Only the immediately
+// preceding successful reply can describe the current input and removals.
+function history(sizing: Sizing, records: readonly StoreRecord[], path: EntryLike[], loadout?: string) {
 	const lookup = receiptLookup(records, sizing.scope);
-	const matched: MeterReceipt[] = [];
-	let latest: MeterReceipt | undefined;
-	if (sizing.gemini) for (const e of path) {
-		const m = e.message;
-		if (m?.role !== "assistant" || m.stopReason === "error" || m.stopReason === "aborted") continue;
-		latest = lookup(m, e.parentId);
-		if (latest) matched.push(latest);
-	}
-	const prior = loadout === undefined || latest?.loadout === digest(loadout) ? latest?.gemini : undefined;
-	const images = sizing.gemini ? imageMeter(prior, matched) : undefined;
-	return (m: MessageLike, parent?: string | null) => sizing.weight(m, lookup(m, parent)?.calibration, images?.price);
-}
-
-function history(snapshot: Snapshot, records: readonly StoreRecord[], scope: string, loadout?: string) {
-	const lookup = receiptLookup(records, scope);
 	const bound = new Map<string, MeterReceipt>();
+	const samples = new Map<string, Pick<Calibration, "output">>();
+	const parents = new Map<string | null | undefined, EntryLike>();
+	const completed = new Set<string>();
 	let latest: MeterReceipt | undefined;
 	let reported: number | undefined;
-	for (const e of snapshot.visible) {
-		if (e.messages.length !== 1 || e.messages[0].role !== "assistant") continue;
-		const m = e.messages[0];
-		const match = lookup(m, snapshot.byId.get(e.entryId)?.parentId);
-		if (match) bound.set(e.entryId, match);
-		if (m.stopReason !== "aborted" && m.stopReason !== "error") {
-			latest = loadout === undefined || match?.loadout === loadout ? match : undefined;
-			reported = latest && billedPromptTokens(m.usage);
+	const boundary = sizing.replay === "current_turn"
+		? path.reduce((last, e, i) => e.message?.role === "user" ? i : last, -1) : -1;
+	for (const [i, e] of path.entries()) {
+		const m = e.message;
+		if (m?.role !== "assistant" || m.stopReason === "error" || m.stopReason === "aborted") continue;
+		parents.set(e.parentId, e);
+		if (i < boundary) completed.add(e.id);
+		const match = lookup(m, e.parentId);
+		if (match) bound.set(e.id, match);
+		latest = match?.replay === sizing.replay && (loadout === undefined || match?.loadout === loadout) ? match : undefined;
+		reported = latest && billedPromptTokens(m.usage);
+		if (match) samples.set(e.id, match.calibration);
+		if (!match?.calibration.output && match?.basis !== 2 && sizing.route) {
+			const output = signedOutput(m, sizing.route, sizing.count, !!match);
+			if (output) samples.set(e.id, { output });
 		}
 	}
-	// The pinned feedback export only accepts unmodified complete counters.
-	// A changed system/tool template interrupts adjacent growth samples.
-	const entries = snapshot.visible.map((e) => {
-		if (e.messages.length !== 1 || e.messages[0].role !== "assistant") return e;
-		const match = bound.get(e.entryId);
-		if (match?.calibration.raw && match.wire === latest?.wire && match.loadout === latest.loadout) return e;
-		return { ...e, messages: [{ ...e.messages[0], usage: undefined }] };
-	});
-	return { latest, entries, bound, reported };
+	const removed = new Set(latest?.retention?.excluded);
+	const withheld = (id: string) => completed.has(id) || removed.has(id);
+	const images = sizing.gemini ? imageMeter(latest?.gemini, bound.values()) : undefined;
+	return { latest, bound, samples, parents, completed, removed, withheld, images, reported };
+}
+
+export function retentionWeight(sizing: Sizing, records: readonly StoreRecord[], path: EntryLike[] = [], loadout?: string) {
+	const { samples, parents, withheld, images } = history(sizing, records, path, loadout === undefined ? undefined : digest(loadout));
+	return (m: MessageLike, parent?: string | null) => {
+		const e = m.role === "assistant" ? parents.get(parent) : undefined;
+		const sample = e && samples.get(e.id);
+		return releasedCost(m, e?.message, sample) ??
+			sizing.weight(m, sample, images?.price, !!e && withheld(e.id));
+	};
 }
 
 export function occupancy(
@@ -151,35 +164,55 @@ export function occupancy(
 	switched: boolean,
 ) {
 	const loadout = view.feedbackScope === undefined ? undefined : digest(view.feedbackScope);
-	const { latest, entries, bound, reported } = history(snapshot, records, sizing.scope, loadout);
-	const prior = latest?.calibration;
-	const images = sizing.gemini ? imageMeter(latest?.gemini, bound.values()) : undefined;
+	const path = snapshot.visible.map(e => ({
+		type: "message", id: e.entryId, parentId: snapshot.byId.get(e.entryId)?.parentId,
+		message: e.messages.length === 1 ? e.messages[0] : undefined,
+	}));
+	const { latest, bound, samples: evidence, completed, removed, withheld, images, reported } =
+		history(sizing, records, path, loadout);
+	const prior = latest?.basis === 2 ? latest.calibration : undefined;
+	const entries = snapshot.visible.map(e => {
+		if (e.messages.length !== 1 || e.messages[0].role !== "assistant") return e;
+		const match = bound.get(e.entryId);
+		if (match?.basis === 2 && match.calibration.raw && match.wire === latest?.wire &&
+			match.loadout === latest.loadout && match.replay === sizing.replay) return e;
+		return { ...e, messages: [{ ...e.messages[0], usage: undefined }] };
+	});
 	const fixed = latest?.fixed ?? sizing.count(view.feedbackScope ?? "");
 	const hints = switched
 		? undefined
 		: stableHints(snapshot.visible, new Map(), new Set(projection.omittedEntries), snapshot.state.prefix).hints;
-	const samples = new WeakMap<MessageLike, Calibration>();
+	const samples = new WeakMap<MessageLike, Pick<Calibration, "output">>();
 	const labels = new WeakMap<MessageLike, number>();
+	const released = new WeakMap<MessageLike, number>();
+	const owners = new WeakMap<MessageLike, string>();
 	function bind(p: ProjectionOutcome) {
 		p.messages.forEach((m, i) => {
-			if (m.role !== "assistant") return;
+			if (m.role !== "assistant" || !sizing.route || !native(m, sizing.route)) return;
 			const id = p.owners[i]?.[0];
-			const receipt = bound.get(id);
-			if (!receipt) return;
-			if (images && signature(m) !== receipt.reply) {
-				// A final answer can have a generated self-tag. Reproduce that
-				// projection exactly before borrowing its original signed output.
-				const source = snapshot.byId.get(id)?.message;
-				const ordinal = snapshot.ordinals.get(id);
-				if (!source || ordinal === undefined || !geminiSignature(m) || !receipt.calibration.output ||
+			if (!id) return;
+			owners.set(m, id);
+			const sample = evidence.get(id);
+			if (!sample) return;
+			const source = snapshot.byId.get(id)?.message;
+			if (images && signature(m) !== (bound.get(id)?.reply ?? (source && signature(source)))) {
+				const cost = releasedCost(m, source, sample);
+				if (cost !== undefined) {
+					released.set(m, cost);
+					return;
+				}
+				const ordinal = snapshot.ordinals?.get(id);
+				if (!source || ordinal === undefined || !geminiSignature(m) ||
 					signature(assistantTail(source, ordinal)) !== signature(m)) return;
 				labels.set(m, sizing.count(visibleText(m)) - sizing.count(visibleText(source)));
 			}
-			samples.set(m, receipt.calibration);
+			samples.set(m, sample);
 		});
 	}
 	bind(projection);
-	const weight = (m: MessageLike) => Math.max(0, sizing.weight(m, samples.get(m), images?.price) + (labels.get(m) ?? 0));
+	const measure = (m: MessageLike, omit: boolean) =>
+		released.get(m) ?? Math.max(0, sizing.weight(m, samples.get(m), images?.price, omit) + (labels.get(m) ?? 0));
+	const weight = (m: MessageLike) => measure(m, withheld(owners.get(m) ?? ""));
 	const bodyTokens = (messages: MessageLike[]) => messages.reduce((n, m) => n + weight(m), 0);
 	// Include previously delivered labels in the effective prompt. Score a new
 	// label only when it is actually emitted below, after the planner runs.
@@ -196,6 +229,43 @@ export function occupancy(
 	const material = materialTokens(projection);
 	const tokens = predict(prior, material + fixed);
 	const contextWindow = view.contextWindow ?? view.usage()?.contextWindow;
+	const reasoning = (m: MessageLike) => Math.max(0, weight(m) - measure(m, true));
+	let foreignSteps = 0, signedTokens = 0;
+	for (const m of projection.messages) {
+		if (!sizing.route || m.role !== "assistant" || !Array.isArray(m.content) ||
+			m.stopReason === "error" || m.stopReason === "aborted") continue;
+		if (!native(m, sizing.route)) {
+			if (m.content.some(p => p.type === "thinking") || (m.api === google && geminiSignature(m))) foreignSteps++;
+			continue;
+		}
+		const units = samples.get(m)?.output?.reasoning;
+		if (units && !withheld(owners.get(m) ?? "") &&
+			(images ? geminiSignature(m) : m.content.some(p => p.type === "thinking" && p.thinkingSignature)))
+			signedTokens += units;
+	}
+	function prefixReview(after: ProjectionOutcome, limit = contextWindow): PrefixReview | undefined {
+		const route = sizing.route;
+		if (!route || !gptResponses(route) || !modelIdentity(route).prefixSensitive || after === projection) return;
+		const first = projection.messages.findIndex((m, i) => {
+			const other = after.messages[i];
+			return !other || (m !== other && (m.role !== other.role ||
+				digest([m.content, m.output, m.command, m.summary]) !== digest([other.content, other.output, other.command, other.summary])));
+		});
+		if (first < 0) return;
+		let exposed = 0;
+		for (const m of projection.messages.slice(first)) {
+			const id = owners.get(m);
+			if (id && snapshot.protectedIds.has(id) && encryptedStep(m)) exposed += reasoning(m);
+		}
+		if (!exposed) return;
+		const net = material - materialTokens(after);
+		const last = latest?.prefixReview;
+		const waits = last?.held ? last.waits + 1 : 0;
+		// This is a veto on a speculative rewrite, never a trigger. Let the
+		// normal planner decide after three confirmed replies or near capacity.
+		const held = waits < 3 && net < Math.min(8192, exposed) && !!limit && tokens < limit * 0.9;
+		return { first, exposed, net, waits, held };
+	}
 	const accepted = prior && (prior.raw || prior.state === "calibrated") ? prior.input : undefined;
 	return {
 		tokens,
@@ -203,6 +273,12 @@ export function occupancy(
 		state: prior?.state ?? "learning",
 		imageBudget: images?.prediction,
 		possibleReasoningDrop: latest?.gemini?.possibleReasoningDrop,
+		retention: latest?.retention,
+		foreignSteps,
+		signedTokens,
+		retentionKey: digest([sizing.replay, [...completed], [...removed]]),
+		prefixReview,
+		lastReview: latest?.prefixReview,
 		reported,
 		accepted,
 		radius: accepted !== undefined && prior && prior.errors.length >= 8 ? uncertainty(prior) : undefined,
@@ -217,9 +293,14 @@ export function occupancy(
 		// Compatibility callback for the pinned export. Only verified entries
 		// have any usage in this private view. Never pass it to the transport.
 		verified: (route: FeedbackModel) => !!sizing.route && routeKey(route) === routeKey(sizing.route),
-		prepare(messages: MessageLike[]) {
+		prepare(messages: MessageLike[], prefixReview?: PrefixReview) {
 			const body = bodyTokens(messages);
+			const steps = sizing.route && gptResponses(sizing.route) ? messages.flatMap(message => {
+				const id = owners.get(message);
+				return id ? [{ id, message, protected: !!snapshot.protectedIds?.has(id) }] : [];
+			}) : undefined;
 			return (payload: unknown) => {
+				const observeRetention = steps && bindRetention(payload, steps);
 				const { tokens: actual, hash: wire } = overhead(payload, sizing.count);
 				const baseline = latest?.wire === wire ? prior : undefined;
 				const gemini = images && sizing.route && prepareGemini({
@@ -242,14 +323,30 @@ export function occupancy(
 					} catch {
 						/* Optional tokenizer unavailable; keep the transport receipt. */
 					}
+					const retention = observeRetention?.(reply);
+					let local = body + actual;
+					if (steps && retention) {
+						// Replace the forecast with this request's observed exclusions.
+						// Repeated reports are idempotent; restored steps count again.
+						const now = new Set(retention.excluded);
+						for (const { id, message } of steps)
+							if (!completed.has(id) && removed.has(id) !== now.has(id))
+								local += measure(message, now.has(id)) - weight(message);
+					}
+					const result = gemini ? gemini(reply) : { calibration: observe(baseline, local, reply.usage, witness, actual) };
+					result.calibration.output = outputEvidence(result.calibration, reply, r, sizing.count);
 					return {
 						version: 1,
+						basis: 2,
+						replay: sizing.replay,
+						retention,
+						prefixReview,
 						scope: sizing.scope,
 						loadout: loadout ?? digest(""),
 						wire,
 						fixed: actual,
 						reply: signature(reply),
-						...(gemini ? gemini(reply) : { calibration: observe(baseline, body + actual, reply.usage, witness, actual) }),
+						...result,
 					};
 				};
 			};

@@ -62,6 +62,8 @@ export function surveyQueue(input: {
 	coveredIds: ReadonlySet<string>;
 	/** Estimated tokens per visible raw entry id. */
 	tokensByEntry: ReadonlyMap<string, number>;
+	/** Separate from message credit. Missing means replay is suspended on this route. */
+	reasoningByEntry?: ReadonlyMap<string, number>;
 	/** Blocks that exist and passed verification. */
 	availableBlockIds: ReadonlySet<number>;
 	reducedBlockIds: ReadonlySet<number>;
@@ -99,7 +101,12 @@ export function surveyQueue(input: {
 			items.push({ target, tokens: 0, countable: false, reason: "covered" });
 			continue;
 		}
-		const tokens = input.tokensByEntry.get(entryId) ?? 0;
+		const partial = target.kind === "reasoning" && input.reasoningByEntry;
+		if (partial && !partial.has(entryId)) {
+			items.push({ target, tokens: 0, countable: false, reason: "not-ready" });
+			continue;
+		}
+		const tokens = (partial || input.tokensByEntry).get(entryId) ?? 0;
 		queuedTokens += tokens;
 		items.push({ target, tokens, countable: true });
 	}
