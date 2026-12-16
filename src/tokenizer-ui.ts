@@ -7,7 +7,7 @@ import { routeKey } from "./feedback.ts";
 import { card, type Palette } from "./prompt.ts";
 import { installVocabulary } from "./install-tokenizer.mjs";
 import { dynamiteRoot } from "./store.ts";
-import { assetFor } from "./tokenizer-families.ts";
+import { assetFor, geminiMeter } from "./tokenizer-families.ts";
 
 type Policy = ReturnType<typeof routePolicy>;
 const widget = "dynamite-tokenizer";
@@ -19,6 +19,7 @@ function missing(p: Policy) {
 }
 
 function textStatus(p: Policy) {
+	if (p.empirical && !p.issue) return p.status;
 	if (p.countText) return "Local counts · " + p.status;
 	if (missing(p)) return "Estimate · /ctx-tokenizer";
 	if (p.issue === "checksum mismatch") return `${p.family} failed verification. Check /ctx-tokenizer.`;
@@ -39,12 +40,13 @@ export function routeDetails(route: Route, p: Policy, theme?: Palette) {
 			"Images",
 			p.images ? p.images.toLocaleString("en-US") + " tokens per image (reserve)" : "Paused · /dynamite route",
 		],
+		...(geminiMeter(route) ? [["Image sizing", "Adaptive · starts at 1,120"] as [string, string]] : []),
 		["Reasoning", reasoning],
 		["Calibration", "Adaptive · /ctx-info --full"],
 		[
 			"History Cut",
 			!p.countText
-				? "Needs a local tokenizer"
+				? p.empirical ? "Needs explicit encoding" : "Needs a local tokenizer"
 				: p.profile?.hardInputTokens
 					? "Auto for verified excess"
 					: "Manual",
@@ -68,6 +70,7 @@ export function pauseNotice(
 	let next = reason;
 	if (code === "ENCODER") {
 		if (p?.countText) next = "Local counts available. Resume to check the input limit.";
+		else if (p?.empirical) next = "History Cut needs an explicit encoding. Check /ctx-check or switch via /model.";
 		else if (p && missing(p)) next = "Get local counts with /ctx-tokenizer.";
 		else if (p?.issue) next = "Check /ctx-tokenizer to restore local counts.";
 		else next = "Use /ctx-check or switch via /model.";
@@ -194,7 +197,7 @@ export function registerTokenizerUI(
 				const download = "Download & verify";
 				const hide = "Hide this offer for this vocabulary";
 				const title = [
-					ctx.ui.theme.fg("accent", `Local counts  ·  ${p.family}  ·  ${mb(asset.size)}`),
+					ctx.ui.theme.fg("accent", `${p.empirical ? "Working estimate" : "Local counts"}  ·  ${p.family}  ·  ${mb(asset.size)}`),
 					`huggingface.co/${asset.repo}`,
 					asset.license === "other"
 						? "License: see repository terms"
@@ -223,11 +226,12 @@ export function registerTokenizerUI(
 				await install(dir, asset, { signal: job.signal });
 				if (job.signal.aborted) return;
 				if (!matches()) return ctx.ui.notify(`${p.family} saved. Check the current model with /ctx-check.`);
-				if (!routePolicy(current(ctx).config, route, agentDir).countText)
+				const loaded = routePolicy(current(ctx).config, route, agentDir);
+				if (loaded.issue || (!loaded.empirical && !loaded.countText))
 					return ctx.ui.notify("Local counts unavailable. Check /ctx-tokenizer for details.", "warning");
 				ctx.ui.notify(
-					ctx.ui.theme.fg("success", `Local counts are active · ${p.family}`) +
-						(canContinue(ctx) ? "\nUse /ctx-continue to resume the paused task." : ""),
+					ctx.ui.theme.fg("success", loaded.empirical ? "Working estimate · " + loaded.status : `Local counts are active · ${p.family}`) +
+						(!loaded.empirical && canContinue(ctx) ? "\nUse /ctx-continue to resume the paused task." : ""),
 				);
 			} catch (error) {
 				if (!job.signal.aborted) ctx.ui.notify(`Could not install ${p.family}. ${failure(error)}`, "warning");

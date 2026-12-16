@@ -71,6 +71,15 @@ export function providerAlias(provider: string, model: string): TokenizerFamily 
 	return aliases.get(provider)?.get(model.toLowerCase());
 }
 
+// A native Google working meter is independent of the exact encoder table.
+// Limit the proxy to reviewed deployments, never arbitrary Gemini-like IDs.
+export function geminiMeter(route?: { api: string; model: string }) {
+	if (route?.api !== "google-generative-ai") return;
+	if (/^(?:openrouter\/)?(?:google\/)?gemini-4-(?:argon|carbon|neon)(?::(?:free|batch|tee|online))?$/i.test(route.model))
+		return 4;
+	if (familyForId(route.model) === "gemma4") return 3;
+}
+
 export function familyForId(model: string): TokenizerFamily | undefined {
 	const id = model.toLowerCase().replace(/^openrouter\//, "").replace(/:(?:free|batch|tee|online)$/, "");
 	const exact = ids.get(id);

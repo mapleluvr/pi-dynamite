@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { extname, join } from "node:path";
 import type { DynamiteConfig, TokenProfile } from "./config.ts";
 import { dynamiteRoot } from "./store.ts";
-import { assetFor, familyForId, providerAlias, type TokenizerFamily } from "./tokenizer-families.ts";
+import { assetFor, familyForId, geminiMeter, providerAlias, type TokenizerFamily } from "./tokenizer-families.ts";
 import type { FeedbackOptions } from "./vendor/step-feedback.js";
 
 export type FeedbackModel = Pick<TokenProfile, "provider" | "model" | "api">;
@@ -12,10 +12,21 @@ type Counter = (text: string) => number;
 type Selection = Pick<FeedbackOptions, "countText"> & {
 	status: string;
 	family?: TokenizerFamily;
+	empirical?: boolean;
 	issue?: "checksum mismatch" | "asset missing" | "encoder unavailable";
 };
 const load = createRequire(import.meta.url);
 const builtins = new Map<string, Counter>();
+const proxies = new WeakMap<Counter, Counter>();
+
+function geminiProxy(raw: Counter) {
+	let proxy = proxies.get(raw);
+	if (!proxy) {
+		proxy = text => Math.round(raw(text) * 0.97);
+		proxies.set(raw, proxy);
+	}
+	return proxy;
+}
 // A parsed vocabulary may take much more memory than the asset on disk.
 // Retain just the last optional vocabulary, and verify anew on profile changes.
 let recent: { file: string; stamp: string; count: Counter } | undefined;
@@ -97,16 +108,19 @@ export function feedbackFor(config: DynamiteConfig, active?: FeedbackModel, agen
 	if (profiles && profiles.length > 1) return { status: "ambiguous profiles" };
 	const profile = profiles?.[0];
 	const alias = providerAlias(active.provider, active.model);
-	const family = profile?.encoding ?? alias ?? familyForId(active.model);
+	const empirical = !profile?.encoding && geminiMeter(active) === 4;
+	const family = profile?.encoding ?? alias ?? familyForId(active.model) ?? (empirical ? "gemma4" : undefined);
 	if (!family || family === "estimate")
 		return { status: family ? "estimate (explicit)" : "estimate (unmapped ID)" };
 	try {
 		const countText = counter(family, agentDir);
+		if (empirical)
+			return { countText: geminiProxy(countText), family, empirical, status: "gemma4 × 0.97 (estimate)" };
 		const source = profile?.encoding ? "explicit" : alias ? "provider alias" : "model ID";
 		return { countText, family, status: family + " (" + source + ")" };
 	} catch (error) {
 		const why = error instanceof Error && error.message === "checksum" ? "checksum mismatch" :
 			(error as NodeJS.ErrnoException)?.code === "ENOENT" ? "asset missing" : "encoder unavailable";
-		return { family, issue: why, status: "estimate (" + family + ": " + why + ")" };
+		return { family, empirical, issue: why, status: "estimate (" + family + ": " + why + ")" };
 	}
 }

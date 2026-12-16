@@ -92,11 +92,15 @@ export class PiReader {
 			continuation: !!search?.cursor,
 			filterResident: search?.includeResident === false,
 		});
-		return createContextReader(
-			this.active.index,
-			data,
-			entries,
-			feedbackFor(config, view.feedbackModel, snapshot.identity.agentDir).countText,
-		);
+		const { countText, empirical } = feedbackFor(config, view.feedbackModel, snapshot.identity.agentDir);
+		if (!empirical || !countText) return createContextReader(this.active.index, data, entries, countText);
+		// The shared reader infers "exact" from a supplied encoder. Size the
+		// actual JSON envelope, including the estimate flag, during pagination.
+		const reader = createContextReader(this.active.index, data, entries,
+			json => countText(JSON.stringify({ ...JSON.parse(json), estimated: true })));
+		return {
+			expand: (input: Parameters<typeof reader.expand>[0]) => ({ ...reader.expand(input), estimated: true }),
+			search: (input: Parameters<typeof reader.search>[0]) => ({ ...reader.search(input), estimated: true }),
+		};
 	}
 }

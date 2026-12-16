@@ -113,7 +113,7 @@ Large text results and serialized call arguments carry separate sizes, including
 
 For local counts on the current model, type **`/ctx-tokenizer`** in Pi. When a vocabulary is missing, a single line above the editor offers this shortcut until you start work. Check the source, license and size before choosing **Download & verify**. This fetches only the pinned vocabulary from Hugging Face. No chat text or Pi credentials are sent by the installer.
 
-Press Esc to dismiss the offer or keep estimates for now. **Hide this offer for this vocabulary** silences that file across models in the current Pi profile. `/ctx-tokenizer` stays available. If a task paused for a missing encoder, use `/ctx-continue` after installation. Installation itself never resubmits the task.
+Press Esc to dismiss the offer or keep estimates for now. **Hide this offer for this vocabulary** silences that file across models in the current Pi profile. `/ctx-tokenizer` stays available. For a task paused for a missing encoder, check `/ctx-check` before resuming with `/ctx-continue`. Installation itself never resubmits the task.
 
 Run `/ctx-check` for the active model's counting policy. Recognized OpenAI text encodings work with a normal installation including optional dependencies. GPT-5.x and GPT-6.x IDs with recognized variants, including Sol and Astra, select `o200k_base` automatically. Calibration uses normal requests. Automatic History Cut still requires an explicit local input ceiling. Other supported families share one verified vocabulary per family. For script or offline installation, run one of these commands from the installed package root (append a local vocabulary file path to skip the download):
 
@@ -125,7 +125,11 @@ node scripts/install-tokenizer.mjs gemma4
 node scripts/install-tokenizer.mjs qwen3
 ```
 
-DeepSeek's own `deepseek-flash` and `deepseek-v4-flash` use `deepseek_v4_1`; OpenRouter’s `deepseek/deepseek-v4-flash` uses `deepseek_v4`. Kimi K3 and K3.1 Pro share [one Kimi vocabulary](docs/Kimi-K3-LICENSE.txt). Google's SDK maps Gemini 3.1 Pro Preview, 3.1 Flash Lite and 3.5 Flash to Gemma 4. Check the selected route with `/ctx-check`. If it paused for a missing encoder, install the vocabulary and run `/ctx-continue` once.
+DeepSeek's own `deepseek-flash` and `deepseek-v4-flash` use `deepseek_v4_1`; OpenRouter’s `deepseek/deepseek-v4-flash` uses `deepseek_v4`. Kimi K3 and K3.1 Pro share [one Kimi vocabulary](docs/Kimi-K3-LICENSE.txt). Google's SDK maps Gemini 3.1 Pro Preview, 3.1 Flash Lite and 3.5 Flash to Gemma 4. Check the selected route with `/ctx-check`.
+
+**Gemini 4 (native Google API).** On Argon, Carbon or Neon, use `/ctx-tokenizer` once to install Gemma 4. A verified file already in this Pi profile works immediately. Look for `gemma4 × 0.97 (estimate)` in `/ctx-check`. This improves working occupancy, size hints and reads. Without the file, text starts with a rough character estimate; allow several consistent replies for calibration. Leave the encoding override unset for automatic selection.
+
+`/ctx-info --full` shows the current estimate for new images. Large images start at 1,120 tokens each. With a local counter, comparable signed replies can teach a different budget automatically. The image reserve shown separately in `/ctx-check` applies to sending. Installing the Gemini 4 estimator leaves hard input limits and History Cut permissions unchanged. [Metering details](docs/ctx-runtime-model.md#native-gemini-working-estimates).
 
 Each command explicitly downloads a pinned tokenizer from Hugging Face. For an offline install append the path to the matching local `tokenizer.json` or, for Kimi, `tiktoken.model`. Use the same `PI_CODING_AGENT_DIR` as the Pi profile. Normal requests never fetch tokenizers. Review [available assets and licenses](src/tokenizer-assets.json) and [selection, overrides and limits](docs/ctx-runtime-model.md#tokenizer-families-and-model-switches).
 
