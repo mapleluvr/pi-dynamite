@@ -14,7 +14,6 @@ $relative = [IO.Path]::GetRelativePath($workspacePath,$cwd)
 if ($relative -match '^\.\.([/\\]|$)' -or [IO.Path]::IsPathRooted($relative)) {throw 'Choose a Pakka workspace directory.'}
 $entry = Join-Path $PSScriptRoot 'pakka-trial.ts'
 $skill = Join-Path $PSScriptRoot '../skills/dynamite-memory/SKILL.md'
-$lens = "$HOME/.pi/agent/npm/node_modules/pi-lens/dist/index.js"
 $pretty = "$HOME/.pi/agent/npm/node_modules/pi-pretty-tui/extensions/index.ts"
 $skills = @(
     $skill, 'D:/Projects/alphaworld-swe/skills/alphaworld-swe/SKILL.md',
@@ -23,15 +22,14 @@ $skills = @(
     "$HOME/.pi/agent/git/github.com/mapleluvr/Ockle/skills/systematic-debugging/SKILL.md",
     "$HOME/.pi/agent/git/github.com/mapleluvr/Ockle/skills/receiving-code-review/SKILL.md",
     "$HOME/.pi/agent/skills/ego-browser/SKILL.md",
-    "$HOME/.pi/agent/skills/cu-automation/SKILL.md",
-    "$HOME/.pi/agent/npm/node_modules/pi-lens/skills"
+    "$HOME/.pi/agent/skills/cu-automation/SKILL.md"
 )
 $pi = (Get-Command pi.ps1 -CommandType ExternalScript).Source
 $root = [IO.Path]::GetFullPath($ProfileRoot)
 $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($cwd))).Substring(0,24)
 $sessions = Join-Path $root "sessions/$hash"
 $cfg = Join-Path $root 'dynamite/config.json'
-foreach ($p in @($lens,$pretty,$entry,$skill,$BashExtension,"$workspacePath/AGENTS.md")) {
+foreach ($p in @($pretty,$entry,$skill,$BashExtension,"$workspacePath/AGENTS.md")) {
     if (!(Test-Path -LiteralPath $p -PathType Leaf)) {throw "Missing required resource: $p"}
 }
 if (!(Test-Path -LiteralPath $cfg)) {
@@ -60,7 +58,7 @@ try {
     $env:PI_DYNAMITE_AUDIT = '1'
     $launch = @('--offline','--no-extensions','--no-mcp','--no-prompt-templates','--no-skills',
         '--append-system-prompt',$appendFile,'--session-dir',$sessions,
-        '-e','builtin:codemode','-e','builtin:tool-search','-e',$pretty,'-e',$BashExtension,'-e',$lens,'-e',$entry,
+        '-e','builtin:codemode','-e','builtin:tool-search','-e',$pretty,'-e',$BashExtension,'-e',$entry,
         '--models','openai/gpt-6.3-astra','--model','openai/gpt-6.3-astra:xhigh')
     foreach ($path in $skills) {
         if (!(Test-Path -LiteralPath $path)) {throw "Missing development skill: $path"}
@@ -95,7 +93,7 @@ try {
     if(($report.owners -join ',') -ne $registered -or 'ctx_dig' -in $report.tools -or $report.stray -or
        'ctx-dig' -notin $commands -or 'ctx-check' -notin $commands -or 'ctx-continue' -notin $commands -or
        'ctx-cancel' -notin $commands -or 'ctx-takeover' -notin $commands -or 'dynamite' -notin $commands) {throw 'Unexpected context tools or global prompt. Trial halted.'}
-    foreach ($name in @(($expected -split ',') + @('codemode','bg_run','lens_diagnostics'))) {
+    foreach ($name in @(($expected -split ',') + @('codemode','bg_run'))) {
         if($name -notin $report.tools) {throw "Unavailable tool: $name"}
     }
     if (!$report.workspace) {throw 'Missing workspace AGENTS.md. Check project trust and context files.'}

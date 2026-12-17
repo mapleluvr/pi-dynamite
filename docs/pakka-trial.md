@@ -9,7 +9,7 @@
 在目标目录打开交互式 PowerShell。把第一行改为安装位置；从源码使用时先在该工作树执行 `npm ci`。
 
 ```powershell
-$launch = 'D:\Projects\PiAgent\.worktrees\pi-dynamite-workbench-design\scripts\Start-Pakka.ps1'
+$launch = 'D:\path\to\pi-dynamite\scripts\Start-Pakka.ps1'
 & $launch -Check
 & $launch
 # 上次正常退出后，回到同一目录：
@@ -18,7 +18,7 @@ $launch = 'D:\Projects\PiAgent\.worktrees\pi-dynamite-workbench-design\scripts\S
 
 - 默认工作区 `D:\Projects\pakka-works`，可用 `-Directory` 指明其中的仓库或工作树。每个启动目录有独立的 Session 子目录。需要另设实验位置时，三次都传相同的绝对 `-ProfileRoot`。
 - `-Check` 会在新 profile 初始化配置，执行无持久 Session 的 Pi 预检。它检查信任、工作区规则、固定模型、原生压缩开关、工具和 Skill；不会提交用户任务。已有配置保留。默认 profile 为 `~/.pi/profiles/pakka-dynamite-trial`。Pi 仍使用自己的模型目录和登录。实际发任务会正常调用主模型。
-- 入口显式装配开发工具与 Dynamite，关闭其他扩展自动发现、MCP、自动压缩和 Cache Warming。保留 codemode、工具搜索、后台命令、pi-lens 与所选 Skill。此入口不加载 Magic Context，也不提供跨 Session 的 Memory / Note；需要长期留存的决定按仓库规则写入文档。直接运行 `pi` 不经过这个入口。
+- 入口显式装配开发工具与 Dynamite，关闭其他扩展自动发现、MCP、自动压缩和 Cache Warming。加载 codemode、工具搜索、pi-pretty-tui、pi-bash-bg 与所选 Skill。此入口不加载 Magic Context，也不提供跨 Session 的 Memory / Note；需要长期留存的决定按仓库规则写入文档。直接运行 `pi` 不经过这个入口。
 - 预检失败：先看缺少的是开发扩展、信任、模型、Tokenizer 还是 profile 文件。只对自己确认过的项目完成 Pi 信任设置，核对插件路径与 Pi 版本后重新预检。预检不替代实际登录和服务容量验证。
 
 ## 一次整理和一次找回
