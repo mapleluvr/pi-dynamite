@@ -21,6 +21,8 @@ import { stableHints, type PrefixDecision } from "./vendor/step-feedback.js";
 import { PiReader } from "./reader.ts";
 import type { PairSubmission } from "./vendor/tool-pairs.js";
 import { pairView, pairProjection, planMarks, entryTarget, type QueueResult } from "./reduction.ts";
+import { rawContextText } from "./vendor/context-retrieval.js";
+import { materialEvidence, materialRows, resultIds, type MaterialRow } from "./material-review.ts";
 import { signedGoogleStep } from "./google-reasoning.ts";
 import { signedGptStep } from "./reasoning.ts";
 import { createRequestPlanner } from "./vendor/application-policy.js";
@@ -97,6 +99,7 @@ export type HostView = {
 	contextWindow?: number;
 	endpoint?: string;
 	canReduce?: boolean;
+	canCompress?: boolean;
 	feedbackScope?: string;
 	session: () => SessionIdentityInput;
 	/** Current host leaf entry id (store anchoring). */
@@ -153,6 +156,7 @@ type Waiting = NonNullable<QueueItemState["reason"]>;
 
 /** Read model without messages, provider item IDs or meter callbacks. */
 export type DynamiteStatus = {
+	materials: MaterialRow[];
 	occupancy?: { tokens: number; percent?: number; contextWindow?: number; state: string; radius?: number };
 	meter: Pick<Reading, "signedTokens" | "foreignSteps" | "reported" | "accepted" | "gain" | "lastReview" |
 		"imageBudget" | "possibleReasoningDrop" | "material" | "fixed"> & ReturnType<Reading["composition"]> & {
@@ -206,6 +210,11 @@ function modelTransition(last: Admission | undefined, active?: FeedbackModel) {
 	if (!Array.isArray(prior) || prior.length !== 3 || !prior.every(s => typeof s === "string" && s))
 		throw Error("Invalid stored route; inspect the Session journal");
 	return { switched: last.outcome === "sent" && prior[1] !== active.model };
+}
+
+function activeReplacements(snapshot: Snapshot) {
+	return [...snapshot.state.blocks.values()].flatMap(b =>
+		b.change && !snapshot.state.retiredBlockIds.has(b.blockId) ? b.originalBlockIds : []);
 }
 
 export class DynamiteRuntime {
@@ -624,7 +633,9 @@ export class DynamiteRuntime {
 		const applied = projected.appliedBlockIds.map((id) => current.state.blocks.get(id)!);
 		const hidden = coveredEntryIds(applied);
 		for (const id of projected.omittedEntries) hidden.add(id);
+		const remind = config.reviewTools !== false && view.canReduce !== false;
 		const proposed = new Map(this.feedback({
+			materials: remind ? materialEvidence(current, projected, reading, view) : undefined,
 			...profile,
 			trustUsage: reading.verified,
 			protectedIds: current.protectedIds,
@@ -647,9 +658,10 @@ export class DynamiteRuntime {
 			hidden,
 			pending: new Set([
 				...pairProjection(current).occupied,
-				...current.state.pending.flatMap((t) => (t.kind === "message" ? [t.entryId] : [])),
+				...current.state.pending.flatMap(t => t.kind === "block" ? [] : [t.entryId]),
+				...activeReplacements(current),
 			]),
-			remind: config.reviewTools !== false && view.canReduce !== false,
+			remind,
 		}));
 		// The shared feedback formatter treats any supplied encoder as exact.
 		// Mark only newly proposed proxy counts; keep the frozen prefix intact.
@@ -723,13 +735,50 @@ export class DynamiteRuntime {
 
 	// ------------------------------------------------------------------- reduce
 
+	/** Inspect one approved original on demand. Never migrate or claim a writer,
+	 * and never expose signatures, thinking blocks, private details or terminal escapes. */
+	materialSource(view: HostView, key: string, tag: number) {
+		const { snapshot, status } = this.inspect(view, this.config(view));
+		const row = status.materials.find(item => item.key === key);
+		if (!row || !(row.tag === tag || row.results.includes(tag))) throw Error("Material changed. Reopen Context.");
+		const id = snapshot.entryIdByOrdinal.get(tag);
+		const entry = id && snapshot.byId.get(id);
+		const original = entry && entry.message;
+		if (!original || original.role !== (tag === row.tag ? "assistant" : "toolResult"))
+			throw Error("Source unavailable.");
+		const { role, content } = original;
+		return rawContextText({ role, content }).replaceAll("\r\n", "\n")
+			.replace(/[\p{Cc}\p{Bidi_Control}]/gu, c => c === "\n" ? c : "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+	}
+
+	/** Re-resolve the exact approved item under the writer. No lookup by ordinal alone. */
+	queueMaterial(view: HostView, key: string, action: "group" | "reasoning" | "results") {
+		const config = this.config(view);
+		this.storage(view.session());
+		const { snapshot, status } = this.inspect(view, config);
+		const row = status.materials.find(item => item.key === key);
+		if (!row || (action === "reasoning" && !row.selective)) throw Error("Material changed. Reopen Context.");
+		if (action !== "group" && action !== "results" && action !== "reasoning") throw Error("Unknown material action.");
+		const tags = action === "results" ? row.remaining.slice(1) : row.remaining;
+		const targets: TagTarget[] = action === "reasoning" ? [{ kind: "reasoning", ordinal: row.tag }] :
+			tags.map(ordinal => ({ kind: "message", ordinal }));
+		if (!targets.length) throw Error("No remaining results.");
+		return this.queueTargets(targets, "user", view, config, snapshot);
+	}
+
 	/** Queues reduce targets coming from `/ctx-reduce` or the model-side tool. */
 	reduce(
 		targets: readonly TagTarget[],
 		source: "user" | "model",
 		view: HostView,
 	): QueueResult {
-		const snapshot = this.snapshot(view, this.config(view));
+		const config = this.config(view);
+		return this.queueTargets(targets, source, view, config, this.snapshot(view, config));
+	}
+
+	private queueTargets(targets: readonly TagTarget[], source: "user" | "model", view: HostView,
+		config: DynamiteConfig, snapshot: Snapshot): QueueResult {
+		const results = resultIds(snapshot);
 		const covered = coveredEntryIds(projectionBlocks(committedBlocks(snapshot)));
 		const paired = pairProjection(snapshot).occupied;
 		const reserved = candidateBlocks(snapshot).filter((b) => b.change);
@@ -752,7 +801,7 @@ export class DynamiteRuntime {
 							"host summary boundary (/tree navigation or a compaction entry) is never reduced",
 					});
 				else if (reservedIds.has(entryId)) rejected.push({ label, reason: "pending replacement" });
-				else if (paired.has(entryId))
+				else if (paired.has(entryId) && !results.has(entryId))
 					rejected.push({ label, reason: "owned by a Tool Pair edit; use ctx_compress to edit it" });
 				else if (covered.has(entryId))
 					rejected.push({ label, reason: "already covered by a compaction block" });
@@ -780,7 +829,16 @@ export class DynamiteRuntime {
 			else rejected.push({ label, reason: "unknown compaction block" });
 		}
 
-		const receipt = planMarks(candidates, rejected, snapshot);
+		let reasoningSteps: Set<string> | undefined;
+		if (candidates.some(({ target: t }) => t.kind === "message" &&
+			snapshot.byId.get(t.entryId)?.message?.role === "assistant")) {
+			const switched = !!modelTransition(snapshot.state.lastAdmission, view.feedbackModel)?.switched;
+			const projected = this.projectOnce(snapshot, snapshot.alignmentEntries.flatMap(e => e.messages),
+				this.legacyDisplay(snapshot, switched).legacy);
+			const meter = this.measure(snapshot, view, config, projected);
+			reasoningSteps = materialEvidence(snapshot, projected, meter, view).reasoningSteps;
+		}
+		const receipt = planMarks(candidates, rejected, snapshot, reasoningSteps);
 		const { accepted } = receipt;
 		if (accepted.length > 0) {
 			const record: ReduceRecord = {
@@ -1192,6 +1250,11 @@ export class DynamiteRuntime {
 				const result = m.accepted === undefined ? "excluded" : "accepted " + m.accepted + scale;
 				lines.push(`last input sample: reported ${m.reported} · ${result}`);
 			}
+			for (const row of status.materials.slice(0, 8)) {
+				lines.push(`review #${row.tag} · ${row.tools}: args ~${row.arguments}, reasoning ~${row.reasoning}` +
+					(row.commentary ? ", includes assistant text" : "") +
+					`; results ${row.omitted} omitted, ${row.queued} queued; remaining #${row.remaining.join(",#")}`);
+			}
 			const parts = status.meter.components;
 			lines.push(`materials: arguments ~${parts.arguments} · signed reasoning ~${parts.reasoning} (${status.meter.protectedReasoning} protected) · results ~${parts.results} · other ~${parts.other}`);
 			lines.push(`local projection: ${m.material} · system/tools ~${m.fixed} · Pi estimate (diagnostic only) ${view.usage()?.tokens ?? "n/a"}`);
@@ -1285,7 +1348,14 @@ export class DynamiteRuntime {
 		}
 		const { runs } = snapshot.state;
 		const last = runs.at(-1);
+		const materials = config.enabled && first.aligned
+			? materialRows(snapshot, materialEvidence(snapshot, first, meter, view),
+				new Set([...pairs.occupied, ...activeReplacements(snapshot)]),
+				digest([this.source(snapshot, config), meter.sizing.scope, view.feedbackScope,
+					journal?.version, snapshot.state.pending, snapshot.state.applied]))
+			: [];
 		const status: DynamiteStatus = {
+			materials,
 			meter: {
 				...meter.composition(),
 				text: meter.sizing.profile.issue === "asset missing" ? "Estimate · /ctx-tokenizer" : meter.sizing.profile.status,

@@ -50,7 +50,20 @@ export type FeedbackOptions = {
     /** Trusted local encoder for result text and JSON arguments. Never send these to a service. */
     countText?: (text: string) => number | undefined;
 };
+/** Additional cost attested by the host for the current native projection.
+ * Never infer reasoning from a step's total output. */
+export type StepMaterial = {
+    arguments: number;
+    reasoning: number;
+    pair?: boolean;
+    selective?: boolean;
+};
 export type FeedbackRequest = FeedbackOptions & {
+    /** Only explicit result marks may be subtracted from a group. Other exclusions stay closed. */
+    materials?: {
+        results: ReadonlySet<string>;
+        steps: ReadonlyMap<string, StepMaterial>;
+    };
     /** Change on lifecycle, model, encoder, prompt/loadout or replacement changes. */
     scope: string;
     entries: readonly Entry[];
@@ -128,10 +141,13 @@ export type ReductionReceipt = {
     protectedLabels?: string[];
     argumentsRetained?: string[];
 };
-/** Called after host-specific validation and before appending a queue record. */
+/**
+ * Called after host-specific validation and before appending a queue record.
+ * @param reasoningSteps Host-attested retained reasoning for otherwise small, complete steps.
+ */
 export declare function planReduction(candidates: Item[], rejected: ReductionReceipt["rejected"], state: {
     pending: readonly Target[];
     applied: readonly Target[];
-}, protectedIds: ReadonlySet<string>, entries?: readonly Entry[]): ReductionReceipt;
+}, protectedIds: ReadonlySet<string>, entries?: readonly Entry[], reasoningSteps?: ReadonlySet<string>): ReductionReceipt;
 export declare function reductionText(result: ReductionReceipt, invalid: readonly string[]): string;
 export declare const REDUCE_GUIDANCE = "Batch spent tags with other work, e.g. ctx_reduce({\"tags\":\"#12,15-17\"}). Keep current instructions, open errors and needed evidence. args #N/K measures call K in assistant #N; output covers the whole response. Sizes (~ estimated) guide review. Under pressure, minimum is the remaining gap; sweep includes it. To release arguments, mark #N and ALL paired result tags only when the entire group is spent. Eligible items leave at a trigger; protected ones wait.";

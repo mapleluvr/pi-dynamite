@@ -50,6 +50,7 @@ import {
 	makeSummarizer,
 } from "./src/summarizer.ts";
 import { parseTags } from "./src/tags.ts";
+import { chooseMaterial } from "./src/material-dialog.ts";
 import { openDynamitePanel, type PanelState } from "./src/tui-panel.ts";
 import { searchableMultiSelect, searchableSelect } from "./src/tui-select.ts";
 import { registerContextTools } from "./src/context-tools.ts";
@@ -75,6 +76,7 @@ export function viewFrom(ctx: ExtensionContext, pi?: ExtensionAPI): HostView {
 	if (pi) {
 		const active = pi.getActiveTools();
 		view.canReduce = active.includes("ctx_reduce");
+		view.canCompress = active.includes("ctx_compress");
 		const tools = pi.getAllTools().filter(tool => active.includes(tool.name))
 			.map(({ name, description, parameters }) => ({ name, description, parameters }));
 		view.feedbackScope = JSON.stringify([ctx.getSystemPrompt(), active, tools]);
@@ -236,6 +238,15 @@ async function runPanelAction(
 		if (await ctx.ui.select(details, ["Cancel", yes]) !== yes) return;
 		const result = runtime.flush(viewFrom(ctx, pi), key);
 		notify(ctx, result.message, result.ok ? "info" : "warning");
+		return;
+	}
+	if (rowId.startsWith("material-")) {
+		const row = status.materials.find(item => "material-" + item.tag === rowId);
+		if (!row) return;
+		const action = await chooseMaterial(ctx, row, tag => runtime.materialSource(viewFrom(ctx, pi), row.key, tag));
+		if (!action) return;
+		const receipt = runtime.queueMaterial(viewFrom(ctx, pi), row.key, action);
+		notify(ctx, reductionText(receipt, []), receipt.rejected.length ? "warning" : "info");
 		return;
 	}
 	if (rowId === "reduceMessages") {

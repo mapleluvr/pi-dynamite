@@ -25,18 +25,19 @@ export function reductionText(result: QueueResult, invalid: string[]) {
 }
 
 function pairSnapshot(s: Snapshot) {
-	// A pending mark reserves this step. A completed reasoning edit leaves
-	// the visible fields available for a later pair replacement.
-	return { ...s, state: { ...s.state, pending: s.state.pending.map(entryTarget),
+	// Keep result marks as a separate, authoritative overlay. Pending
+	// reasoning and whole Assistant marks still reserve the interaction.
+	return { ...s, composeResults: true, state: { ...s.state, pending: s.state.pending.map(entryTarget),
 		applied: s.state.applied.filter(t => t.kind !== "reasoning") } };
 }
 export const pairProjection = (s: Snapshot) => projectPairs(pairSnapshot(s));
 export const pairView = (s: Snapshot) => viewPairs(pairSnapshot(s));
 
-export function planMarks(items: Item[], rejected: QueueResult["rejected"], snapshot: Snapshot): QueueResult {
+export function planMarks(items: Item[], rejected: QueueResult["rejected"], snapshot: Snapshot,
+	reasoningSteps?: ReadonlySet<string>): QueueResult {
 	const { state, protectedIds, alignmentEntries } = snapshot;
 	const full = items.flatMap(({ label, target }) => target.kind === "reasoning" ? [] : [{ label, target }]);
-	const receipt: QueueResult = planReduction(full, rejected, wholeMarks(state), protectedIds, alignmentEntries);
+	const receipt: QueueResult = planReduction(full, rejected, wholeMarks(state), protectedIds, alignmentEntries, reasoningSteps);
 	if (full.length === items.length) return receipt;
 	// On a GPT Selective route, #N can leave the native reasoning in
 	// place. Only an explicit Reasoning:N consumes the removal intent.

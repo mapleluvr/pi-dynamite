@@ -163,8 +163,10 @@ function argumentSizes(g, encode) {
 function groupEntries(entries, g) {
     return entries.slice(g.start, g.start + g.calls.length + 1);
 }
-function groupDigest(members) {
+function groupDigest(members, compact = false) {
     const hash = createHash("sha256");
+    if (compact)
+        hash.update("attested-small-step:");
     for (const e of members)
         hash.update(JSON.stringify([e.entryId, e.ordinal, e.contentVersion, e.messages]));
     return hash.digest("hex");
@@ -186,11 +188,14 @@ export function spentCallRanges(entries, applied, protectedIds, covered) {
     const ranges = [];
     for (const g of groups(entries)) {
         const first = entries[g.start], proof = marks.get(first.entryId);
-        if (!proof || !g.foldable || !serializedArguments(g)?.large)
+        if (!proof || !g.foldable)
+            continue;
+        const args = serializedArguments(g);
+        if (!args)
             continue;
         const members = groupEntries(entries, g);
         if (!members.every((e) => marks.has(e.entryId) && !protectedIds.has(e.entryId) && !covered.has(e.entryId)) ||
-            proof !== groupDigest(members))
+            proof !== groupDigest(members, !args.large))
             continue;
         ranges.push({ sourceEntryIds: members.map((e) => e.entryId), summary: spentSummary(members, g) });
     }
@@ -404,16 +409,25 @@ function callHints(request, rows) {
             if (parts.length)
                 hints.set(index, parts);
         }
-        if (!request.remind || !g.foldable || !large || g.calls.some((c) => management.has(c.name)))
+        if (!request.remind || !g.foldable || g.calls.some((c) => management.has(c.name)))
+            continue;
+        const material = request.materials?.steps.get(assistant.entryId);
+        if (!large && !material?.reasoning)
             continue;
         const members = groupEntries(entries, g);
-        if (members.some((e) => hidden?.has(e.entryId) || pending?.has(e.entryId)))
+        const picks = members.flatMap((e, i) => i > 0 && material && request.materials?.results.has(e.entryId) ? [] : [g.start + i]);
+        if (picks.some((i) => hidden?.has(entries[i].entryId) || pending?.has(entries[i].entryId)) ||
+            members.some((e) => request.protectedIds?.has(e.entryId)))
             continue;
-        const picks = members.map((_, i) => g.start + i);
         // Keep recommendations actionable. Never abbreviate a list of targets into a wider range.
-        if (picks.length > 10001 || labelRuns(members.map((e) => "#" + e.ordinal)).length > 12)
+        if (picks.length > 10001 || labelRuns(picks.map((i) => "#" + entries[i].ordinal)).length > 12)
             continue;
-        candidates.set(last, { picks, tokens: weight });
+        const largest = g.order.reduce((a, k, i) => (sizes[k]?.tokens ?? 0) > (sizes[g.order[a]]?.tokens ?? 0) ? i : a, 0);
+        candidates.set(last, {
+            picks, tokens: material ? material.arguments + material.reasoning : weight,
+            group: { material, marked: members.length - picks.length,
+                pairTag: material?.pair && large ? members[largest + 1].ordinal : undefined },
+        });
     }
     return { hints, candidates, batches };
 }
@@ -478,7 +492,7 @@ function inventory(request, rows, calls) {
         stock += body;
         if (group && whole) {
             stock += group.tokens;
-            picks.push({ picks: group.picks, tokens: group.tokens + body - cost });
+            picks.push({ ...group, tokens: group.tokens + body - cost });
         }
     }
     const ratio = stock / Math.max(1, request.residentTokens ?? resident, stock);
@@ -527,7 +541,8 @@ function review(request, rows, calls, at, previous) {
         !hidden?.has(entries[prior.at].entryId) &&
         !pending?.has(entries[prior.at].entryId) &&
         (prior.group
-            ? calls.candidates.has(prior.picks.at(-1)) && prior.picks.every(available)
+            ? picks.some((p) => p.group && p.picks.length === prior.picks.length &&
+                p.picks.every((i, k) => i === prior.picks[k] && available(i)))
             : prior.picks.every((i) => eligible.has(i))) &&
         (prior.pressure ? prior.pressure === JSON.stringify(pressure) : !!level);
     const retained = previous && {
@@ -554,20 +569,27 @@ function review(request, rows, calls, at, previous) {
     const old = picks.find((p) => p.picks[0] >= baseline.nextOld) ?? picks[0];
     const ranked = picks.sort((a, b) => b.tokens - a.tokens);
     const best = ranked[0];
-    const first = old && (old.picks.length > 1 || best.picks.length === 1 || previous?.notice?.group) ? old : best;
-    const group = !!first && first.picks.length > 1;
+    const first = old && (old.group || !best.group || previous?.notice?.group) ? old : best;
+    const group = first?.group;
     const selected = !first
         ? []
         : group
             ? [first]
-            : [first, ...ranked.filter((p) => p !== first && p.picks.length === 1).slice(0, 2)];
+            : [first, ...ranked.filter((p) => p !== first && !p.group).slice(0, 2)];
     const targets = selected.flatMap((p) => p.picks);
     const tags = targets.map((j) => "#" + entries[j].ordinal);
     const subject = group ? "group " + labels(tags) : tags.join(",") || "input";
     const advice = !first
         ? "narrow the next read; keep needed evidence"
         : group
-            ? "ctx_reduce only if assistant and ALL results are spent"
+            ? [
+                group.material && request.showTokenHints !== false &&
+                    `~${group.material.arguments} args, ~${group.material.reasoning} reasoning`,
+                group.marked && (targets.length === 1 ? "all results marked" : `${group.marked} already marked`),
+                "ctx_reduce only if assistant and ALL results are spent",
+                group.pairTag && `or ctx_compress edits (resultTag ${group.pairTag}) to keep selected fields`,
+                group.material?.selective && group.material.reasoning && `or only Reasoning:${entries[targets[0]].ordinal}`,
+            ].filter(Boolean).join("; ")
             : "ctx_reduce spent results; keep needed evidence";
     const severity = ["", "gentle", "firm", "urgent"][level];
     const amounts = request.showTokenHints !== false;
@@ -594,7 +616,7 @@ function review(request, rows, calls, at, previous) {
         notice: {
             at,
             picks: targets,
-            group,
+            group: !!group,
             body: subject + ": " + body,
             pressure: pressure && JSON.stringify(pressure),
         },
@@ -726,8 +748,11 @@ export function createStepFeedback() {
         return hints;
     };
 }
-/** Called after host-specific validation and before appending a queue record. */
-export function planReduction(candidates, rejected, state, protectedIds, entries) {
+/**
+ * Called after host-specific validation and before appending a queue record.
+ * @param reasoningSteps Host-attested retained reasoning for otherwise small, complete steps.
+ */
+export function planReduction(candidates, rejected, state, protectedIds, entries, reasoningSteps) {
     const key = (t) => (t.kind === "message" ? "m:" + t.entryId : "b:" + t.blockId);
     const queued = new Set(state.pending.map(key)), applied = new Set(state.applied.map(key));
     const waiting = [];
@@ -751,10 +776,14 @@ export function planReduction(candidates, rejected, state, protectedIds, entries
         const fresh = new Map(accepted.flatMap(({ target }) => target.kind === "message" ? [[target.entryId, target]] : []));
         for (const g of groups(entries)) {
             const target = fresh.get(entries[g.start].entryId);
-            if (!target || !g.foldable || !serializedArguments(g)?.large)
+            if (!target || !g.foldable)
+                continue;
+            const args = serializedArguments(g);
+            if (!args || (!args.large && (!reasoningSteps?.has(target.entryId) ||
+                g.calls.some((c) => management.has(c.name)))))
                 continue;
             const members = groupEntries(entries, g);
-            target.callGroup = groupDigest(members);
+            target.callGroup = groupDigest(members, !args.large);
             const missing = members
                 .slice(1)
                 .filter((e) => !queued.has("m:" + e.entryId) && !applied.has("m:" + e.entryId));

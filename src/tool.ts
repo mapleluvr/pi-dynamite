@@ -35,7 +35,7 @@ export const CTX_REDUCE_PARAMETERS = {
 } as const;
 
 export const CTX_REDUCE_DESCRIPTION =
-	"Queue messages or Compaction:N blocks for removal. On native Gemini 3/4 or GPT with Selective replay enabled, use Reasoning:N for spent reasoning alone on signed tool step #N. " + REDUCE_GUIDANCE;
+	"Queue messages or Compaction:N blocks for removal. If results are marked, mark the assistant too only when the entire step is spent. On native Gemini 3/4 or GPT with Selective replay enabled, use Reasoning:N for spent reasoning alone on signed tool step #N. " + REDUCE_GUIDANCE;
 
 export type ReduceToolDeps = {
 	runtime: DynamiteRuntime;

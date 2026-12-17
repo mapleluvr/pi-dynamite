@@ -165,6 +165,18 @@ function contextPage(status: DynamiteStatus): PanelCategory {
 	if (m.lastReview) rows.push(info("review", "Last prefix review", m.lastReview.held ? "Batched" : "Eligible",
 		"Then at risk: " + estimate(m.lastReview.exposed) + " reasoning tokens. Past review, not a current hold."));
 	if (m.possibleReasoningDrop) rows.push(info("drop", "Possible drop", estimate(m.possibleReasoningDrop), "Prior-turn reasoning may be missing. Sample excluded."));
+	// Surface the largest three steps alongside the breakdown. Keep the
+	// rest below the diagnostics so a long history cannot bury the meter.
+	const items = status.materials.map(item => ({
+		...action("material-" + item.tag, "#" + item.tag + " " + item.tools,
+			"Arguments " + estimate(item.arguments) + " · signed reasoning " + estimate(item.reasoning) +
+			". Results: " + item.omitted + " omitted, " + item.queued + " queued, " +
+			(item.remaining.length - 1) + " open." + (item.commentary ? " Includes assistant text." : "") +
+			" Enter to read originals or queue."),
+		currentValue: estimate(item.arguments + item.reasoning) + " · review",
+	}));
+	rows.splice(5, 0, ...items.slice(0, 3));
+	rows.push(...items.slice(3));
 	return { id: "context", label: "Context", rows };
 }
 
