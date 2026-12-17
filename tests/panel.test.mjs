@@ -14,8 +14,8 @@ import {
 	panelCategories,
 	panelRows,
 	SESSION_MODEL_CHOICE,
-	statusCategory,
-	statusRows,
+	PANEL_ABSOLUTE_TOKENS,
+	PANEL_PERCENTAGES,
 } from "../src/panel.ts";
 
 test("every row has an id, a label and a description", () => {
@@ -28,12 +28,12 @@ test("every row has an id, a label and a description", () => {
 	}
 });
 
-test("the model row is the only one without cyclable values", () => {
+test("the target and model editors use dedicated choosers", () => {
 	const rows = panelRows(DEFAULT_CONFIG);
 	const withoutValues = rows.filter((row) => !row.values);
 	assert.deepEqual(
 		withoutValues.map((row) => row.id).sort(),
-		[COMPRESSION_MODEL_ROW_ID, COMPRESSION_FALLBACK_MODELS_ROW_ID].sort(),
+		[COMPRESSION_MODEL_ROW_ID, COMPRESSION_FALLBACK_MODELS_ROW_ID, "workingTarget"].sort(),
 	);
 	assert.equal(
 		rows.find((row) => row.id === COMPRESSION_MODEL_ROW_ID).currentValue,
@@ -41,23 +41,12 @@ test("the model row is the only one without cyclable values", () => {
 	);
 });
 
-test("only the active threshold mode shows a value", () => {
-	const percentage = Object.fromEntries(
-		panelRows(DEFAULT_CONFIG).map((row) => [row.id, row.currentValue]),
-	);
-	assert.equal(percentage.thresholdMode, "percentage");
-	assert.equal(percentage.thresholdPercentage, "65");
-	assert.equal(percentage.thresholdTokens, "");
-
-	const tokens = Object.fromEntries(
-		panelRows({
-			...DEFAULT_CONFIG,
-			threshold: { mode: "tokens", tokens: 200000 },
-		}).map((row) => [row.id, row.currentValue]),
-	);
-	assert.equal(tokens.thresholdMode, "tokens");
-	assert.equal(tokens.thresholdPercentage, "");
-	assert.equal(tokens.thresholdTokens, "200000");
+test("one target field shows the effective setting across modes", () => {
+	const target = config => panelRows(config).find(r => r.id === "workingTarget").currentValue;
+	assert.equal(target(DEFAULT_CONFIG), "65% of window");
+	assert.equal(target(applyPanelChange(DEFAULT_CONFIG, "workingTarget", "250k")), "250,000 tokens");
+	for (const p of PANEL_PERCENTAGES)
+		assert.equal(target(applyPanelChange(DEFAULT_CONFIG, "workingTarget", p + "%")), p + "% of window");
 });
 
 test("every advertised value round-trips through applyPanelChange", () => {
@@ -65,38 +54,12 @@ test("every advertised value round-trips through applyPanelChange", () => {
 		if (!row.values) continue;
 		const next = applyPanelChange(DEFAULT_CONFIG, row.id, row.values[0]);
 		const shown = panelRows(next).find((candidate) => candidate.id === row.id);
-		// The inactive threshold row shows no value and ignores edits, so only its
-		// own mode round-trips.
-		if (row.id === "thresholdTokens" || row.id === "thresholdPercentage") {
-			const active =
-				next.threshold.mode === "percentage"
-					? "thresholdPercentage"
-					: "thresholdTokens";
-			assert.equal(shown.currentValue, row.id === active ? row.values[0] : "");
-			continue;
-		}
 		assert.equal(
 			shown.currentValue,
 			row.values[0],
 			`${row.id} = ${row.values[0]}`,
 		);
 	}
-});
-
-test("editing the inactive threshold row is a no-op", () => {
-	// DEFAULT_CONFIG uses percentage; a tokens edit must not switch the mode.
-	assert.deepEqual(
-		applyPanelChange(DEFAULT_CONFIG, "thresholdTokens", "100000"),
-		DEFAULT_CONFIG,
-	);
-	const asTokens = {
-		...DEFAULT_CONFIG,
-		threshold: { mode: "tokens", tokens: 200000 },
-	};
-	assert.deepEqual(
-		applyPanelChange(asTokens, "thresholdPercentage", "70"),
-		asTokens,
-	);
 });
 
 test("the compression cap never drops below the minimum window", () => {
@@ -128,23 +91,10 @@ test("raising the minimum window raises the cap with it", () => {
 	assert.equal(lower.compressionMaxWindowTokens, 60000);
 });
 
-test("switching threshold mode keeps the active side's value", () => {
-	const asTokens = applyPanelChange(DEFAULT_CONFIG, "thresholdMode", "tokens");
-	assert.deepEqual(asTokens.threshold, { mode: "tokens", tokens: 200000 });
-	const back = applyPanelChange(
-		{ ...asTokens, threshold: { mode: "tokens", tokens: 250000 } },
-		"thresholdMode",
-		"percentage",
-	);
-	assert.deepEqual(back.threshold, { mode: "percentage", percentage: 65 });
-	const kept = applyPanelChange(DEFAULT_CONFIG, "thresholdPercentage", "75");
-	assert.deepEqual(kept.threshold, { mode: "percentage", percentage: 75 });
-});
-
 test("fixed working targets offer 200k, 250k and exact custom values", () => {
-	const fixed = applyPanelChange(DEFAULT_CONFIG, "thresholdMode", "tokens");
-	const row = panelRows(fixed).find(r => r.id === "thresholdTokens");
-	for (const value of ["200000", "250000"]) assert.ok(row.values.includes(value), value);
+	const fixed = applyPanelChange(DEFAULT_CONFIG, "workingTarget", "200k");
+	const row = panelRows(fixed).find(r => r.id === "workingTarget");
+	for (const value of ["200000", "250000"]) assert.ok(PANEL_ABSOLUTE_TOKENS.includes(value), value);
 	for (const [input, tokens] of [["250000", 250000], ["225k", 225000], [" 225K ", 225000], ["245760", 245760]]) {
 		const updated = applyPanelChange(fixed, row.id, input);
 		assert.deepEqual(normalizeConfig(updated).config.threshold, { mode: "tokens", tokens });
@@ -323,7 +273,7 @@ test("settings are grouped into ordered categories", () => {
 	const categories = panelCategories(DEFAULT_CONFIG);
 	assert.deepEqual(
 		categories.map((category) => category.id),
-		["general", "trigger", "protected-tail", "compression-window", "compressor"],
+		["settings", "compression"],
 	);
 	for (const category of categories) {
 		assert.ok(category.label.length > 0, `label for ${category.id}`);
@@ -335,20 +285,12 @@ test("settings are grouped into ordered categories", () => {
 			category.rows.map((row) => row.id),
 		]),
 	);
-	assert.deepEqual(ids.general, ["enabled", "autoCompress"]);
-	assert.deepEqual(ids.trigger, [
-		"thresholdMode",
-		"thresholdPercentage",
-		"thresholdTokens",
-		"queueThresholdTokens",
-	]);
-	assert.deepEqual(ids["protected-tail"], ["protectedSteps", "protectedTokens"]);
-	assert.deepEqual(ids["compression-window"], [
+	assert.deepEqual(ids.settings, ["workingTarget", "enabled", "autoCompress", "queueThresholdTokens",
+		"protectedSteps", "protectedTokens"]);
+	assert.deepEqual(ids.compression, [
 		"compressionWindowTokens",
 		"compressionMaxWindowTokens",
 		"compressionContextSteps",
-	]);
-	assert.deepEqual(ids.compressor, [
 		COMPRESSION_MODEL_ROW_ID,
 		"compressionThinkingLevel",
 		"compressionMaxOutputTokens",
@@ -368,96 +310,19 @@ test("panelRows stays the flattened category view", () => {
 	);
 });
 
-test("the inactive threshold row is flagged instead of silently blank", () => {
-	const byId = Object.fromEntries(
-		panelRows(DEFAULT_CONFIG).map((row) => [row.id, row]),
-	);
-	assert.equal(byId.thresholdPercentage.inactive, undefined);
-	assert.equal(byId.thresholdTokens.inactive, true);
-	// The value stays empty so the select-based fallback is unchanged.
-	assert.equal(byId.thresholdTokens.currentValue, "");
-
-	const asTokens = Object.fromEntries(
-		panelRows({
-			...DEFAULT_CONFIG,
-			threshold: { mode: "tokens", tokens: 200000 },
-		}).map((row) => [row.id, row]),
-	);
-	assert.equal(asTokens.thresholdTokens.inactive, undefined);
-	assert.equal(asTokens.thresholdPercentage.inactive, true);
-});
-
 test("every settings row declares how its value is collected", () => {
 	const kinds = Object.fromEntries(
 		panelRows(DEFAULT_CONFIG).map((row) => [row.id, row.kind]),
 	);
 	for (const [id, kind] of Object.entries(kinds)) {
 		assert.ok(
-			["choice", "model", "model-list"].includes(kind),
+			["choice", "model", "model-list", "target"].includes(kind),
 			`${id} kind ${kind}`,
 		);
 	}
 	assert.equal(kinds[COMPRESSION_MODEL_ROW_ID], "model");
 	assert.equal(kinds[COMPRESSION_FALLBACK_MODELS_ROW_ID], "model-list");
 	assert.equal(kinds.enabled, "choice");
-});
-
-test("status rows report runtime state", () => {
-	const byId = Object.fromEntries(
-		statusRows({
-			occupancy: { tokens: 128055, percent: 64, contextWindow: 200000 },
-			blocks: { count: 3, throughStep: 47 },
-			queue: { count: 2, tokens: 4000 },
-			compression: "in flight",
-			lastRun: {
-				outcome: "accepted",
-				stepRange: "12-19",
-				input: 60150,
-				output: 6484,
-			},
-		}).map((row) => [row.id, row]),
-	);
-	assert.equal(byId.occupancy.currentValue, "128,055 / 200,000 (64%)");
-	assert.equal(byId.blocks.currentValue, "3 blocks · through step 47");
-	assert.equal(byId.queue.currentValue, "2 items · 4,000 tok");
-	assert.equal(byId.compression.currentValue, "in flight");
-	assert.equal(
-		byId.lastRun.currentValue,
-		"accepted · steps 12-19 · 60,150 in / 6,484 out",
-	);
-	assert.equal(byId.lastFailure.currentValue, "(none)");
-	assert.equal(byId.occupancy.kind, "readonly");
-});
-
-test("status rows degrade when nothing has happened yet", () => {
-	const rows = Object.fromEntries(
-		statusRows({
-			blocks: { count: 0, throughStep: 0 },
-			queue: { count: 0, tokens: 0 },
-			compression: "idle",
-		}).map((row) => [row.id, row]),
-	);
-	assert.equal(rows.occupancy.currentValue, "(no usage yet)");
-	assert.equal(rows.blocks.currentValue, "0 blocks");
-	assert.equal(rows.lastRun.currentValue, "(none)");
-	assert.equal(rows.lastFailure.currentValue, "(none)");
-});
-
-test("the status category carries the action rows after the read-only ones", () => {
-	const category = statusCategory({
-		blocks: { count: 0, throughStep: 0 },
-		queue: { count: 0, tokens: 0 },
-		compression: "idle",
-	});
-	assert.equal(category.id, "status");
-	assert.ok(category.label.length > 0);
-	assert.deepEqual(
-		category.rows
-			.filter((row) => row.kind === "action")
-			.map((row) => row.id),
-		["triggerNow", "reduceMessages", "resetDefaults"],
-	);
-	assert.equal(category.rows.at(-1).kind, "action");
 });
 
 test("model choices come only from providers with configured auth", () => {

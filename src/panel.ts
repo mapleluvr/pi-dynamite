@@ -8,9 +8,9 @@
  * testable.
  */
 
-import { DEFAULT_CONFIG, type DynamiteConfig } from "./config.ts";
+import type { DynamiteConfig } from "./config.ts";
+import { MAX_TRIGGER_PERCENTAGE, workingTargetLabel } from "./queue.ts";
 import { MIN_PROTECTED_STEPS } from "./protected-tail.ts";
-import type { DynamiteStatus } from "./runtime.ts";
 
 /** How the host collects a value for a row. */
 export type PanelRowKind =
@@ -20,7 +20,11 @@ export type PanelRowKind =
 	| "model"
 	/** An ordered model list, collected through a searchable multi-select. */
 	| "model-list"
-	/** Read-only runtime state; activating the row does nothing. */
+	/** A profile-wide threshold chosen and confirmed in one operation. */
+	| "target"
+	/** Jump to a related workbench page. */
+	| "link"
+	/** Read-only runtime state; show help on selection. */
 	| "readonly"
 	/** Runs a side effect (flush, reduce prompt, reset). */
 	| "action";
@@ -33,11 +37,8 @@ export type PanelRow = {
 	kind: PanelRowKind;
 	/** Cyclable values; a row without them needs a submenu (model choice). */
 	values?: string[];
-	/**
-	 * The row exists but its value is not the active one (the other threshold
-	 * mode). The TUI marks it explicitly instead of showing a blank value.
-	 */
-	inactive?: boolean;
+	page?: string;
+	field?: string;
 };
 
 export type PanelCategory = {
@@ -150,40 +151,23 @@ export function compressorModelChoices(
 	return values;
 }
 
-/** Status category id; the settings categories never reuse it. */
-export const STATUS_CATEGORY_ID = "status";
+export function workingTargetRow(config: DynamiteConfig): PanelRow {
+	return {
+		id: "workingTarget",
+		label: "Working target",
+		kind: "target",
+		currentValue: workingTargetLabel(config.threshold),
+		description: "Across this Pi profile · fixed tokens or a share of each model window",
+	};
+}
 
-/**
- * Settings categories in panel order. `panelRows` is the flattening of this
- * list, so the dialog-based fallback and the two-pane TUI cannot drift apart.
- */
 export function panelCategories(config: DynamiteConfig): PanelCategory[] {
-	const threshold = config.threshold;
-	const percentageRow: PanelRow = {
-		id: "thresholdPercentage",
-		label: "  · percentage",
-		description: "Occupancy trigger (clamped at 80%)",
-		currentValue:
-			threshold.mode === "percentage" ? String(threshold.percentage) : "",
-		kind: "choice",
-		values: PANEL_PERCENTAGES,
-	};
-	const tokensRow: PanelRow = {
-		id: "thresholdTokens",
-		label: "  · absolute tokens",
-		description: "Fixed working target across models. Choose a preset or enter e.g. 225k.",
-		currentValue: threshold.mode === "tokens" ? String(threshold.tokens) : "",
-		kind: "choice",
-		values: PANEL_ABSOLUTE_TOKENS,
-	};
-	// The inactive side is marked, not blanked: an empty value alone reads as unset.
-	if (threshold.mode === "percentage") tokensRow.inactive = true;
-	else percentageRow.inactive = true;
 	return [
 		{
-			id: "general",
-			label: "General",
+			id: "settings",
+			label: "Settings",
 			rows: [
+				workingTargetRow(config),
 				{
 					id: "enabled",
 					label: "pi-dynamite",
@@ -197,28 +181,11 @@ export function panelCategories(config: DynamiteConfig): PanelCategory[] {
 					id: "autoCompress",
 					label: "Async compression",
 					description:
-						"Start compression runs in the background as the raw region grows",
+						"Background summaries make separate, potentially paid model calls",
 					currentValue: config.autoCompress ? "on" : "off",
 					kind: "choice",
 					values: ["on", "off"],
 				},
-			],
-		},
-		{
-			id: "trigger",
-			label: "Trigger",
-			rows: [
-				{
-					id: "thresholdMode",
-					label: "Trigger threshold",
-					description:
-						"Apply ready edits near a percentage of the window or a fixed token target",
-					currentValue: config.threshold.mode,
-					kind: "choice",
-					values: ["percentage", "tokens"],
-				},
-				percentageRow,
-				tokensRow,
 				{
 					id: "queueThresholdTokens",
 					label: "Fallback queue threshold",
@@ -228,12 +195,6 @@ export function panelCategories(config: DynamiteConfig): PanelCategory[] {
 					kind: "choice",
 					values: PANEL_QUEUE_TOKENS,
 				},
-			],
-		},
-		{
-			id: "protected-tail",
-			label: "Protected tail",
-			rows: [
 				{
 					id: "protectedSteps",
 					label: "Protected steps",
@@ -255,8 +216,8 @@ export function panelCategories(config: DynamiteConfig): PanelCategory[] {
 			],
 		},
 		{
-			id: "compression-window",
-			label: "Compression window",
+			id: "compression",
+			label: "Compression policy",
 			rows: [
 				{
 					id: "compressionWindowTokens",
@@ -285,12 +246,6 @@ export function panelCategories(config: DynamiteConfig): PanelCategory[] {
 					kind: "choice",
 					values: PANEL_CONTEXT_STEPS,
 				},
-			],
-		},
-		{
-			id: "compressor",
-			label: "Compressor",
-			rows: [
 				{
 					id: COMPRESSION_MODEL_ROW_ID,
 					label: "Compression model",
@@ -360,124 +315,6 @@ export function panelRows(config: DynamiteConfig): PanelRow[] {
 	return panelCategories(config).flatMap((category) => category.rows);
 }
 
-/** Thousands grouping, without depending on ICU data being present. */
-function group(value: number): string {
-	return String(Math.trunc(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-}
-
-function plural(count: number, noun: string): string {
-	return `${count} ${noun}${count === 1 ? "" : "s"}`;
-}
-
-/**
- * Read-only runtime rows. Values are formatted here, so the TUI and any other
- * host render identical text for identical state.
- */
-export function statusRows(status: DynamiteStatus): PanelRow[] {
-	const occupancy = status.occupancy
-		? `${status.occupancy.state ? "~" : ""}${group(status.occupancy.tokens)} / ${group(status.occupancy.contextWindow)} (${Math.round(status.occupancy.percent)}%)`
-		: "(no usage yet)";
-	const blocks =
-		status.blocks.count === 0
-			? "0 blocks"
-			: `${plural(status.blocks.count, "block")} · through step ${status.blocks.throughStep}`;
-	const queue = `${plural(status.queue.count, "item")} · ${group(status.queue.tokens)} tok`;
-	const lastRun = status.lastRun
-		? [
-				status.lastRun.outcome,
-				status.lastRun.stepRange ? `steps ${status.lastRun.stepRange}` : "",
-				`${group(status.lastRun.input)} in / ${group(status.lastRun.output)} out`,
-			]
-				.filter(Boolean)
-				.join(" · ")
-		: "(none)";
-	return [
-		{
-			id: "occupancy",
-			label: "Occupancy",
-			description: "Adaptive estimate against the context window",
-			currentValue: occupancy,
-			kind: "readonly",
-		},
-		{
-			id: "blocks",
-			label: "Committed blocks",
-			description: "Compaction blocks already applied to the request",
-			currentValue: blocks,
-			kind: "readonly",
-		},
-		{
-			id: "queue",
-			label: "Reduce queue",
-			description: "Reduce targets waiting for the next trigger",
-			currentValue: queue,
-			kind: "readonly",
-		},
-		{
-			id: "compression",
-			label: "Compression",
-			description: "Whether an async compression batch is running right now",
-			currentValue: status.compression,
-			kind: "readonly",
-		},
-		{
-			id: "lastRun",
-			label: "Last run",
-			description: "Outcome of the most recent compression run",
-			currentValue: lastRun,
-			kind: "readonly",
-		},
-		{
-			id: "lastFailure",
-			label: "Last failure",
-			description: "Reason the most recent run failed, when it did",
-			currentValue: status.lastFailure ?? "(none)",
-			kind: "readonly",
-		},
-		{
-			id: "triggerNow",
-			label: "Trigger compression now",
-			description:
-				"Apply every ready candidate and countable reduce item (same as /ctx-flush)",
-			currentValue: "",
-			kind: "action",
-		},
-		{
-			id: "reduceMessages",
-			label: "Reduce messages…",
-			description: "Queue message or block tags for reduction (same as /ctx-reduce)",
-			currentValue: "",
-			kind: "action",
-		},
-		{
-			id: "resetDefaults",
-			label: "Reset to defaults…",
-			description: "Rewrite the config file with the built-in defaults",
-			currentValue: "",
-			kind: "action",
-		},
-	];
-}
-
-/** The read-only status block plus the side-effecting actions. */
-export function statusCategory(status: DynamiteStatus): PanelCategory {
-	return {
-		id: STATUS_CATEGORY_ID,
-		label: "Status & actions",
-		rows: statusRows(status),
-	};
-}
-
-function defaultPercentage(): number {
-	const threshold = DEFAULT_CONFIG.threshold;
-	return threshold.mode === "percentage" ? threshold.percentage : 65;
-}
-
-function defaultTokens(): number {
-	const threshold = DEFAULT_CONFIG.threshold;
-	return threshold.mode === "tokens" ? threshold.tokens : 200000;
-}
-
 function positiveInt(value: string, id: string): number {
 	const parsed = Number(value);
 	if (!Number.isSafeInteger(parsed) || parsed <= 0)
@@ -513,43 +350,13 @@ export function applyPanelChange(
 			return { ...config, enabled: toggle(value, id) };
 		case "autoCompress":
 			return { ...config, autoCompress: toggle(value, id) };
-		case "thresholdMode":
-			if (value === "percentage") {
-				return {
-					...config,
-					threshold: {
-						mode: "percentage",
-						percentage:
-							config.threshold.mode === "percentage"
-								? config.threshold.percentage
-								: defaultPercentage(),
-					},
-				};
-			}
-			if (value === "tokens") {
-				return {
-					...config,
-					threshold: {
-						mode: "tokens",
-						tokens:
-							config.threshold.mode === "tokens"
-								? config.threshold.tokens
-								: defaultTokens(),
-					},
-				};
-			}
-			throw new Error(`${id}: expected percentage/tokens, got "${value}"`);
-		case "thresholdPercentage":
-			// The inactive row shows no value; ignore edits instead of switching the
-			// trigger mode behind the user's back.
-			if (config.threshold.mode !== "percentage") return config;
-			return {
-				...config,
-				threshold: { mode: "percentage", percentage: positiveInt(value, id) },
-			};
-		case "thresholdTokens": {
-			if (config.threshold.mode !== "tokens") return config;
+		case "workingTarget": {
 			const input = value.trim();
+			if (/^\d+%$/.test(input)) {
+				const percentage = positiveInt(input.slice(0, -1), id);
+				if (percentage > MAX_TRIGGER_PERCENTAGE) throw new Error("Target exceeds " + MAX_TRIGGER_PERCENTAGE + "%");
+				return { ...config, threshold: { mode: "percentage", percentage } };
+			}
 			if (!/^\d+k?$/i.test(input)) throw new Error("Enter a positive token count, e.g. 225000 or 225k");
 			const tokens = positiveInt(input.replace(/k$/i, "000"), id);
 			return { ...config, threshold: { mode: "tokens", tokens } };

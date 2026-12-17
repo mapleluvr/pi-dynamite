@@ -9,7 +9,7 @@ import { imageMeter, prepareGemini, type GeminiCheckpoint } from "./gemini-meter
 import { assistantTail, type EntryLike, type MessageLike, tagVisibleText, visibleText } from "./entries.ts";
 import { feedbackFor, routeKey, type FeedbackModel } from "./feedback.ts";
 import { digest } from "./journal.ts";
-import { cachedCounter, materialCounter, outputWitness } from "./material.ts";
+import { argumentBody, cachedCounter, materialCounter, outputWitness } from "./material.ts";
 import type { ProjectionOutcome } from "./projection.ts";
 import type { HostView } from "./runtime.ts";
 import type { Snapshot } from "./snapshot.ts";
@@ -230,6 +230,36 @@ export function occupancy(
 	const tokens = predict(prior, material + fixed);
 	const contextWindow = view.contextWindow ?? view.usage()?.contextWindow;
 	const reasoning = (m: MessageLike) => Math.max(0, weight(m) - measure(m, true));
+	// Attribute effective material only on inspection. One signed output receipt
+	// can price an entire step: reserve its measured reasoning first, then
+	// attribute at most the remaining weight to arguments. Never add it twice.
+	const signed = (m: MessageLike) => {
+		const units = samples.get(m)?.output?.reasoning;
+		return units && !withheld(owners.get(m) ?? "") && Array.isArray(m.content) &&
+			(images ? geminiSignature(m) : m.content.some(p => p.type === "thinking" && p.thinkingSignature)) ? units : 0;
+	};
+	function composition() {
+		let args = 0, results = 0, reasoning = 0, protectedReasoning = 0;
+		for (const m of projection.messages) {
+			if (m.role === "toolResult") results += weight(m);
+			if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+			const total = weight(m);
+			const units = Math.min(total, signed(m));
+			reasoning += units;
+			if (snapshot.protectedIds.has(owners.get(m) ?? "")) protectedReasoning += units;
+			let body = 0;
+			for (const part of m.content) {
+				if (part.type === "toolCall") body += sizing.count(argumentBody(part, m, sizing.route));
+			}
+			args += Math.min(body, total - units);
+		}
+		// Stable tool labels are accounted for by materialTokens after message sizing.
+		results += material - bodyTokens(projection.messages);
+		return {
+			protectedReasoning,
+			components: { arguments: args, reasoning, results, other: material - args - reasoning - results },
+		};
+	}
 	let foreignSteps = 0, signedTokens = 0;
 	for (const m of projection.messages) {
 		if (!sizing.route || m.role !== "assistant" || !Array.isArray(m.content) ||
@@ -238,10 +268,7 @@ export function occupancy(
 			if (m.content.some(p => p.type === "thinking") || (m.api === google && geminiSignature(m))) foreignSteps++;
 			continue;
 		}
-		const units = samples.get(m)?.output?.reasoning;
-		if (units && !withheld(owners.get(m) ?? "") &&
-			(images ? geminiSignature(m) : m.content.some(p => p.type === "thinking" && p.thinkingSignature)))
-			signedTokens += units;
+		signedTokens += signed(m);
 	}
 	function prefixReview(after: ProjectionOutcome, limit = contextWindow): PrefixReview | undefined {
 		const route = sizing.route;
@@ -276,6 +303,7 @@ export function occupancy(
 		retention: latest?.retention,
 		foreignSteps,
 		signedTokens,
+		composition,
 		retentionKey: digest([sizing.replay, [...completed], [...removed]]),
 		prefixReview,
 		lastReview: latest?.prefixReview,

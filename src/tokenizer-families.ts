@@ -89,7 +89,7 @@ export function modelIdentity({ provider, model }: Model) {
 	const prefixSensitive = gptReplay && /(?:^|\/)gpt-6\.(?:[2-9]|\d{2,})(?:[-:]|$)/.test(id);
 	const floating = !pinned && id === "deepseek-flash";
 	const family: TokenizerFamily | undefined = pinned ?? (floating ? "deepseek_v4_1" : gemini4 ? "gemma4" : familyForId(id));
-	return { family, gemini4, grid, gptReplay, prefixSensitive, floating, source: pinned || alias ? "provider alias" : "model ID" };
+	return { id, family, gemini4, grid, gptReplay, prefixSensitive, floating, source: pinned || alias ? "provider alias" : "model ID" };
 }
 
 export function geminiMeter(route?: Model & { api: string }) {

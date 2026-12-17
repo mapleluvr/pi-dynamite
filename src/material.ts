@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Calibration } from "./calibration.ts";
-import { visibleText, type MessageLike } from "./entries.ts";
+import { visibleText, type MessageLike, type MessagePart } from "./entries.ts";
 import type { FeedbackModel } from "./feedback.ts";
 import { object, responses } from "./transcript.ts";
 import { geminiImages } from "./gemini-media.ts";
@@ -47,6 +47,12 @@ function nativeCode(p: { name?: string; id?: string; arguments?: Record<string, 
 	return p.name === "codemode" && p.id?.includes("|ctc_") && typeof p.arguments?.code === "string"
 		? p.arguments.code
 		: undefined;
+}
+
+/** Use the same wire representation for material weights and the workbench attribution. */
+export function argumentBody(p: MessagePart, m: MessageLike, route?: FeedbackModel) {
+	const code = route && native(m, route) && responses(m.api!) ? nativeCode(p) : undefined;
+	return code ?? JSON.stringify(p.arguments ?? {});
 }
 
 /** Independent output-channel witness, never synthesized from the reported prompt. */
@@ -118,8 +124,7 @@ export function materialCounter(route?: FeedbackModel, count?: Counter, reserve 
 			for (const p of m.content) {
 				if (p.type === "image" && !price) size += grid ? image(p.data, reserve) : reserve;
 				if (p.type === "toolCall") {
-					const code = same && responses(m.api!) ? nativeCode(p) : undefined;
-					size += tokens(code ?? JSON.stringify(p.arguments ?? {}));
+					size += tokens(argumentBody(p, m, route));
 					frame += 11;
 				}
 				if (p.type === "thinking" && !withheld && (!route || same)) {

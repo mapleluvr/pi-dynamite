@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerWorkers } from "./src/workers.ts";
 import { contextSummary } from "./src/prompt.ts";
-import { feedbackFor } from "./src/feedback.ts";
+import { changeSummary, editTarget, workbenchPanel } from "./src/workbench.ts";
 import { Type } from "typebox";
 import { reductionText } from "./src/reduction.ts";
 import {
@@ -18,6 +18,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
 	configPath,
+	readConfig,
 	DEFAULT_CONFIG,
 	type CompressionThinkingLevel,
 	type DynamiteConfig,
@@ -31,7 +32,6 @@ import {
 	panelCategories,
 	type PanelCategory,
 	type PanelRow,
-	statusCategory,
 } from "./src/panel.ts";
 import { createPiHostView, isRetryMessage } from "./src/pi-adapter.ts";
 import { registerArchaeology } from "./src/archaeology-pi.ts";
@@ -112,7 +112,6 @@ async function choosePanelValue(
 	ctx: ExtensionCommandContext,
 	row: PanelRow,
 ): Promise<string | undefined> {
-	if (row.inactive) return;
 	// Pi highlights index zero. Enter alone must never start paid background
 	// work or replace a custom value that isn't among the presets.
 	const choose = async (values: readonly string[]) => {
@@ -156,13 +155,6 @@ async function choosePanelValue(
 		if (picked === undefined) return undefined;
 		// An empty selection clears the chain; the panel renders it as `(none)`.
 		return picked.join(", ");
-	}
-	if (row.id === "thresholdTokens" && row.values) {
-		const custom = "Custom…";
-		const value = await choose([...row.values, custom]);
-		if (value !== custom) return value;
-		const input = await ctx.ui.input("Fixed target in tokens (e.g. 225000 or 225k)", row.currentValue);
-		return input?.trim() || undefined;
 	}
 	if (row.values) return choose(row.values);
 	return ctx.ui.input(
@@ -215,35 +207,40 @@ async function searchPanelFields(
 		entries.map(({ category, row }) => ({
 			value: `${category.id}\u0000${row.id}`,
 			label: label(category, row),
-			description:
-				row.kind === "action" || row.kind === "readonly"
-					? ""
-					: row.inactive
-						? "(inactive)"
-						: row.currentValue,
+			description: row.currentValue,
 		})),
 		{ maxVisible: 12 },
 	);
 	if (!picked) return undefined;
 	const [categoryId, fieldId] = picked.split("\u0000");
-	return { categoryId, fieldId, focusedPane: "fields" };
+	return { categoryId, fieldId, focusedPane: "fields", narrowScreen: "fields" };
 }
 
-/** Status-category actions. Each one mirrors its slash command. */
+type Report = ReturnType<DynamiteRuntime["status"]>;
+type Attention = ReturnType<typeof registerContinuations>["attention"];
+
 async function runPanelAction(
-	ctx: ExtensionCommandContext,
-	runtime: DynamiteRuntime,
-	rowId: string,
+	pi: ExtensionAPI, ctx: ExtensionCommandContext, runtime: DynamiteRuntime, rowId: string,
+	status: Report, config: DynamiteConfig,
 ): Promise<void> {
 	if (rowId === "triggerNow") {
-		const result = runtime.flush(viewFrom(ctx));
+		const { key, preview, exposed } = status.changes;
+		if (!key || preview === undefined) return;
+		const details = [
+			changeSummary(status),
+			"Projected after: ~" + preview.toLocaleString("en-US") + " tokens.",
+			...(exposed ? ["At risk: ~" + exposed.toLocaleString("en-US") + " recent GPT reasoning tokens."] : []),
+			"Changes future requests. May break prompt cache. No model call.",
+		].join("\n");
+		const yes = "Apply ready changes";
+		if (await ctx.ui.select(details, ["Cancel", yes]) !== yes) return;
+		const result = runtime.flush(viewFrom(ctx, pi), key);
 		notify(ctx, result.message, result.ok ? "info" : "warning");
 		return;
 	}
 	if (rowId === "reduceMessages") {
 		const input = await ctx.ui.input(
-			"Reduce",
-			"targets, for example #3-5, Compaction:1 or Reasoning:4",
+			"Queue reduction · e.g. #3-5, Compaction:1 or Reasoning:4",
 		);
 		if (input === undefined) return;
 		await queueReduction(ctx, runtime, input);
@@ -256,20 +253,38 @@ async function runPanelAction(
 			`Rewrite ${path} with the built-in defaults.`,
 		);
 		if (!ok) return;
+		if (JSON.stringify(config) !== JSON.stringify(readConfig(runtime.agentDir).config)) throw Error("Settings changed. Reopen the panel.");
 		writeConfig(runtime.agentDir, DEFAULT_CONFIG);
 		notify(ctx, "dynamite: settings reset to defaults");
 	}
 }
 
-/**
- * Two-pane loop for TUI hosts. The panel closes before any value dialog opens,
- * then reopens at the state it returned, so the user lands back where they were.
- */
+async function editSetting(
+	ctx: ExtensionCommandContext, dir: string, config: DynamiteConfig, route: ReturnType<typeof activeRoute>,
+	category: string, row: PanelRow, occupancy?: number,
+) {
+	if (row.kind === "readonly") return;
+	if (category === "route") {
+		if (route) await editRouteSetting(ctx, dir, config, route, row, () => activeRoute(ctx));
+		return;
+	}
+	if (row.kind === "target") {
+		const saved = await editTarget(ctx.ui, dir, config, route, () => activeRoute(ctx), occupancy);
+		if (saved) notify(ctx, "Working target: " + saved);
+		return;
+	}
+	const value = await choosePanelValue(ctx, row);
+	if (value === undefined) return;
+	const latest = readConfig(dir);
+	if (latest.warnings.length || JSON.stringify(latest.config) !== JSON.stringify(config))
+		throw Error("Settings changed or invalid. Reopen /dynamite.");
+	writeConfig(dir, applyPanelChange(config, row.id, value));
+	notify(ctx, row.label + ": " + value);
+}
+
+/** Pi closes the custom panel before each native chooser, then restores focus. */
 async function openPanelTui(
-	pi: ExtensionAPI,
-	ctx: ExtensionCommandContext,
-	runtime: DynamiteRuntime,
-	routeOnly: boolean,
+	pi: ExtensionAPI, ctx: ExtensionCommandContext, runtime: DynamiteRuntime, routeOnly: boolean, attention: Attention,
 ): Promise<void> {
 	const { agentDir } = runtime;
 	let state: Partial<PanelState> | undefined = routeOnly
@@ -279,96 +294,46 @@ async function openPanelTui(
 		const view = viewFrom(ctx, pi);
 		const config = runtime.config(view);
 		const route = activeRoute(ctx);
-		const categories = panelCategories(config);
-		if (route) categories.splice(1, 0, routeCategory(config, route, agentDir));
-		categories.push(statusCategory(runtime.status(view)));
-		const result = await openDynamitePanel(
-			ctx,
-			{
-				title: "pi-dynamite",
-				subtitle: configPath(agentDir),
-				categories,
-			},
-			state,
-		);
+		const status = runtime.status(view, config);
+		const page = route && routeCategory(config, route, agentDir, status);
+		const model = workbenchPanel(config, status, page, config.enabled ? attention(ctx) : undefined);
+		const result = await openDynamitePanel(ctx, model, state);
 		state = result.state;
 		if (result.type === "back") return;
 		if (result.type === "search") {
-			const jump = await searchPanelFields(ctx, categories);
-			if (jump) state = jump;
+			state = await searchPanelFields(ctx, model.categories) ?? state;
 			continue;
 		}
-		const row = findPanelRow(categories, result.categoryId, result.fieldId);
-		if (!row) continue;
-		if (result.type === "action") {
-			await runPanelAction(ctx, runtime, row.id);
-			continue;
-		}
-		if (route && result.categoryId === "route") {
-			try {
-				await editRouteSetting(ctx, agentDir, config, route, row, () => activeRoute(ctx));
-			} catch (error) {
-				notify(ctx, describe(error), "error");
-			}
-			continue;
-		}
-		const value = await choosePanelValue(ctx, row);
-		if (value === undefined) continue;
+		const row = findPanelRow(model.categories, result.categoryId, result.fieldId);
+		if (!row || !result.categoryId) continue;
 		try {
-			const next: DynamiteConfig = applyPanelChange(config, row.id, value);
-			writeConfig(agentDir, next);
-			notify(ctx, `${row.label}: ${value}`);
+			if (result.type === "action") await runPanelAction(pi, ctx, runtime, row.id, status, config);
+			else await editSetting(ctx, agentDir, config, route, result.categoryId, row, status.occupancy?.tokens);
 		} catch (error) {
-			notify(ctx, `dynamite: ${describe(error)}`, "error");
+			notify(ctx, describe(error), "error");
 		}
 	}
 }
 
-/** Plain-dialog loop for RPC/JSON/print hosts, where custom components do not run. */
-async function openPanelDialog(
-	ctx: ExtensionCommandContext,
-	runtime: DynamiteRuntime,
-	routeOnly: boolean,
-): Promise<void> {
+/** Plain-dialog hosts keep the same editors and never require a custom component. */
+async function openPanelDialog(ctx: ExtensionCommandContext, runtime: DynamiteRuntime, routeOnly: boolean) {
 	const { agentDir } = runtime;
 	while (true) {
 		const config = runtime.config(viewFrom(ctx));
 		const route = activeRoute(ctx);
 		const categories = routeOnly ? [] : panelCategories(config);
 		if (route) categories.splice(routeOnly ? 0 : 1, 0, routeCategory(config, route, agentDir));
-		const entries = categories.flatMap((category) =>
-			category.rows.map((row) => ({ category, row })),
-		);
-		const choices = entries.map(
-			({ category, row }) =>
-				`${category.label} › ${row.label}: ${row.currentValue || "unset"} — ${row.description}`,
-		);
+		const entries = categories.flatMap(category => category.rows.map(row => ({ category, row })));
+		const choices = entries.map(({ category, row }) =>
+			`${category.label} › ${row.label}: ${row.currentValue || "unset"} — ${row.description}`);
 		const selected = await ctx.ui.select("Dynamite settings", choices);
 		if (selected === undefined) return;
-
 		const entry = entries[choices.indexOf(selected)];
 		if (!entry) return;
-		if (route && entry.category.id === "route") {
-			try {
-				await editRouteSetting(ctx, agentDir, config, route, entry.row, () => activeRoute(ctx));
-			} catch (error) {
-				notify(ctx, describe(error), "error");
-			}
-			continue;
-		}
-		const value = await choosePanelValue(ctx, entry.row);
-		if (value === undefined) continue;
-
 		try {
-			const next: DynamiteConfig = applyPanelChange(
-				config,
-				entry.row.id,
-				value,
-			);
-			writeConfig(agentDir, next);
-			notify(ctx, `${entry.row.label}: ${value}`);
+			await editSetting(ctx, agentDir, config, route, entry.category.id, entry.row);
 		} catch (error) {
-			notify(ctx, `dynamite: ${describe(error)}`, "error");
+			notify(ctx, describe(error), "error");
 		}
 	}
 }
@@ -378,6 +343,7 @@ async function openPanel(
 	ctx: ExtensionCommandContext,
 	runtime: DynamiteRuntime,
 	routeOnly: boolean,
+	attention: Attention,
 ): Promise<void> {
 	if (routeOnly && !ctx.model) return notify(ctx, "Choose a model with /model first.");
 	if (!ctx.hasUI) {
@@ -386,7 +352,7 @@ async function openPanel(
 	}
 	// The two-pane panel is a custom component and needs a terminal; other hosts
 	// keep the dialog path so configuration stays reachable everywhere.
-	if (isTui(ctx)) await openPanelTui(pi, ctx, runtime, routeOnly);
+	if (isTui(ctx)) await openPanelTui(pi, ctx, runtime, routeOnly, attention);
 	else await openPanelDialog(ctx, runtime, routeOnly);
 }
 
@@ -675,11 +641,8 @@ export function registerDynamite(
 			if (!sessionId && isTui(ctx)) {
 				const host = viewFrom(ctx, pi);
 				const config = runtime.config(host);
-				const counter = config.enabled ? feedbackFor(config, host.feedbackModel, runtime.agentDir) : undefined;
-				const text = counter?.countText
-					? counter.family
-					: counter?.issue === "asset missing" ? "Estimate · /ctx-tokenizer" : counter?.status;
-				notify(ctx, contextSummary(runtime.status(host), config, ctx.ui.theme, text));
+				notify(ctx, contextSummary(runtime.status(host, config), config, ctx.ui.theme,
+					config.enabled ? recovery.attention(ctx) : undefined));
 				return;
 			}
 			if (sessionId && sessionId !== "--full") {
@@ -694,8 +657,8 @@ export function registerDynamite(
 	});
 
 	pi.registerCommand("dynamite", {
-		description: "Configure context management. Use /dynamite route for current model metering.",
-		handler: async (args, ctx) => openPanel(pi, ctx, runtime, args.trim() === "route"),
+		description: "Open the Session workbench. Use /dynamite route for model metering and send checks.",
+		handler: async (args, ctx) => openPanel(pi, ctx, runtime, args.trim() === "route", recovery.attention),
 	});
 }
 

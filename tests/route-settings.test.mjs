@@ -75,8 +75,8 @@ test("route defaults remove only these overrides and respect explicit off", () =
 
 test("new routes reserve by default; explicit pauses are local and reset independently", () => {
 	const initial = controls(DEFAULT_CONFIG);
-	assert.equal(initial[0].currentValue, "Reserve (default)");
-	assert.equal(initial[1].currentValue, "8192 (default)");
+	assert.equal(initial.find(r => r.id === "trustReasoningOutput").currentValue, "Reserve (default)");
+	assert.equal(initial.find(r => r.id === "imageReserveTokens").currentValue, "8,192 (default)");
 	const stop = select(DEFAULT_CONFIG, "trustReasoningOutput", "Pause on signed reasoning");
 	const both = select(stop, "imageReserveTokens", "Pause on inline images");
 	assert.equal(routePolicy(both, route).output, false);
@@ -100,7 +100,7 @@ test("the selector keeps defaults on Enter and rejects stale route and settings 
 	const dir = mkdtempSync(join(tmpdir(), "dy-route-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = readConfig(dir).config;
-	const row = controls(config)[0];
+	const row = controls(config).find(r => r.id === "trustReasoningOutput");
 	let choice = 0;
 	const ctx = {
 		ui: {

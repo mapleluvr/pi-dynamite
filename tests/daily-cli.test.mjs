@@ -239,7 +239,8 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 				send("prompt", "/dynamite");
 				for (const [label, pick] of picks) {
 					const dialog = await until(e => e.method === "select" || e.method === "input");
-					assert.equal(dialog.title, label);
+					if (label instanceof RegExp) assert.match(dialog.title, label);
+					else assert.equal(dialog.title, label);
 					const value = pick?.(dialog.options);
 					child.stdin.write(JSON.stringify({
 						type: "extension_ui_response", id: dialog.id,
@@ -555,7 +556,7 @@ test("accepting the first setting keeps compression off, custom thresholds and r
 	const first = ([value]) => value;
 	await pi.settings([
 		field("Async compression:"), ["Async compression", first],
-		field("percentage: 73"), ["  · percentage", first],
+		field("Working target: 73%"), ["Working target", first],
 		["Dynamite settings"],
 	]);
 	assert.equal(readFileSync(path, "utf8"), before);
@@ -585,17 +586,20 @@ test("Pi: set a fixed target, cancel or customize it, then reopen on a smaller m
 		assert.ok(options.includes(value), value);
 		return value;
 	};
-	const row = "  · absolute tokens";
+	const row = "Working target";
 	const custom = "Fixed target in tokens (e.g. 225000 or 225k)";
-	await pi.settings([
-		field("Trigger threshold: percentage"), ["Trigger threshold", choose("tokens")],
-		field("absolute tokens: 200000"), [row, choose("250000")], ["Dynamite settings"],
-	]);
+	const pick = [field("Working target: 75%"), [row, choose("250k · fixed")]];
+	const preview = /this Pi profile[\s\S]*250,000 tokens/;
+	const original = readFileSync(path, "utf8");
+	await pi.settings([...pick, [preview], ["Dynamite settings"]]);
+	assert.equal(readFileSync(path, "utf8"), original);
+	await pi.settings([...pick, [preview, choose("Save target")], ["Dynamite settings"]]);
 	const saved = readFileSync(path, "utf8");
 	assert.deepEqual(JSON.parse(saved).threshold, { mode: "tokens", tokens: 250000 });
 	await pi.prompt("/ctx-info", "250,000 tokens");
 	const edit = value => pi.settings([
-		field("absolute tokens: 250000"), [row, choose("Custom…")], [custom, () => value], ["Dynamite settings"],
+		field("Working target: 250,000"), [row, choose("Custom…")], [custom, () => value],
+		...(value === "225k" ? [[/225,000 tokens/, choose("Save target")]] : []), ["Dynamite settings"],
 	]);
 	await edit(undefined);
 	await edit("-12k");

@@ -103,19 +103,26 @@ export function registerContinuations(
 	let ticket: Ticket | undefined;
 	let prior: string | undefined;
 	const idle = (ctx: ExtensionContext) => !ticket && ctx.isIdle() && !ctx.hasPendingMessages();
-	function pending(ctx: ExtensionContext) {
-		const row = runtime.lastTransport(view(ctx));
+	function pending(ctx: ExtensionContext, row = runtime.lastTransport(view(ctx))) {
 		if (row?.type !== "pause" || row.phase === "withdrawn") return;
 		// isLatestPause compares the journal object by identity. Only narrow its phase.
 		if (ctx.sessionManager.getBranch().some((e) => e.id === row.atHostEntryId))
 			return row as PauseRecord & { phase: "input" | "continuation" };
 	}
-	function summary(ctx: ExtensionContext) {
-		const row = runtime.lastTransport(view(ctx));
-		if (row?.type === "admission" && row.outcome !== "sent") return unknown;
-		const hold = pending(ctx);
+	function transport(ctx: ExtensionContext, inspectOnly = false) {
+		const row = runtime.lastTransport(view(ctx), inspectOnly);
+		if (!row) return;
+		if (row.type === "admission" && row.outcome !== "sent") return "unknown";
+		const hold = pending(ctx, row);
 		if (!hold) return;
-		if (suffix(ctx.sessionManager.getBranch(), hold)?.length !== 0) return changed;
+		if (suffix(ctx.sessionManager.getBranch(), hold)?.length !== 0) return "changed";
+		return hold;
+	}
+	function summary(ctx: ExtensionContext) {
+		const hold = transport(ctx);
+		if (hold === "unknown") return unknown;
+		if (hold === "changed") return changed;
+		if (!hold) return;
 		if (ctx.mode === "tui") {
 			const route = activeRoute(ctx);
 			const branch = ctx.sessionManager.getBranch();
@@ -416,6 +423,12 @@ export function registerContinuations(
 
 	return {
 		acceptsInput,
+		attention(ctx: ExtensionContext) {
+			const hold = transport(ctx, true);
+			if (hold === "unknown") return "Delivery unknown · check effects first";
+			if (hold === "changed") return "History changed · inspect before resuming";
+			if (hold) return "Paused · " + hold.code + " · /ctx-check";
+		},
 		admit(ctx: ExtensionContext, payload: unknown, route: Route) {
 			const retry = fit;
 			fit = undefined;

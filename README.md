@@ -68,11 +68,15 @@ If a switch reports `MAPPING`, try the original route first. For example, a targ
 
 ## Input capacity and recovery
 
-Dynamite protects the last **5 steps** and the most recent **10,000 tokens** by default. The Agent can queue edits earlier. They take effect only after the material leaves both ranges. Adjust either value under `/dynamite` → **Protected tail**. Saved settings carry over on upgrade.
+Dynamite protects the last **5 steps** and the most recent **10,000 tokens** by default. The Agent can queue edits earlier. They take effect only after the material leaves both ranges. Adjust **Protected steps** or **Protected tokens** under `/dynamite` → **Settings**. Saved settings carry over on upgrade.
 
 **Reading occupancy.** `/ctx-info` estimates your current projection, including new work since the last reply. `/ctx-info --full` separates that estimate, Pi's diagnostic figure and the provider's original numbers. A sudden unexplained jump puts the meter on watch. Work continues using local changes; consistent replies restore calibration. The old `trustUsage` key is ignored and disappears on the next settings save. See [how calibration works](docs/ctx-runtime-model.md#6-usage-accounting).
 
-**Keeping the same working target across models.** In `/dynamite` → **Trigger** set **Trigger threshold** to **tokens**. This starts at 200,000. Under **absolute tokens**, choose **250000** or **Custom…** and enter a count such as `225k` or `225000`. Check **Target** in `/ctx-info`. The active Pi profile keeps that count when switching between a 272k and a 1M model. To scale with the window instead, choose **percentage** (default 65%, maximum 80%).
+**Keeping the same working target across models.** Open `/dynamite` → **Session** → **Working target**. Pick **250k · fixed** or **Custom…** (e.g. `225k` or `225000`). Check the preview, then **Save target**. Cancel leaves the setting unchanged. This count follows the Pi profile across models. To scale with the window, select a percentage instead (default 65%, maximum 80%).
+
+**If the Session is over target**, open **Changes**. For example, `154 ready · 26 protected` means 154 reductions can apply now; 26 must wait. Check **After applying** for the estimated occupancy including any ready summaries and pair edits. **Apply ready changes…** lets you review and apply the whole batch without calling a model. Rewriting history can interrupt prompt caching and GPT reasoning replay. With only protected items left, you can keep working.
+
+**To see what takes space**, open **Context**. It breaks local materials into tool arguments, signed reasoning, tool results and other content. System and tool definitions are separate. The headline uses the calibrated estimate. A Session can be above its working target even when it fills only 30% of the model window.
 
 The target guides **when to apply ready edits**. Growth forecasts can prompt earlier action. A provider with a smaller input limit can reject a request before you reach a fixed target. Pi chooses the requested maximum output. For example, a 272k window and 128k maximum output allow Dynamite to send a 150k estimated input unchanged and let the provider decide. Only set `hardInputTokens` if you want an explicit local ceiling. See `/ctx-info --full` for the last estimate, reported input, highest raw input reported on a successful request and most recent capacity refusal on this branch and endpoint.
 
@@ -92,7 +96,7 @@ A saved Session can be reopened with the same profile. If an older version showe
 
 ## Commands
 
-- `/dynamite` opens the Pi UI settings dialog for projection, thresholds, protected tail, compression windows, the compressor model, per-model attempts, and ordered fallback models. The active session model is only a final fallback when explicitly enabled.
+- `/dynamite` opens the Session workbench in a terminal. Use **Settings** for protection and automatic compression, **Compression policy** for windows, model and retries. Press `/` to find a field. On narrow screens, Left returns to the page list.
 - `/dynamite route` opens the current provider/model/API settings. Calibration is automatic. Saving a reserve leaves History Cut policy unchanged. Switching back reuses your choice; use separate provider names for unrelated endpoints.
 - `/ctx-dig [topic]` starts a one-run, same-directory history investigation in a fresh session.
 - `/ctx-info` shows session usage, target setting, queued work, summaries and the current text counter. `/ctx-info --full` adds projection details, storage paths and the model ledger. `/ctx-info <sessionId>` reads the stored report for that Session.

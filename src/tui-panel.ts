@@ -1,5 +1,5 @@
 /**
- * Two-pane `/dynamite` settings component.
+ * Two-pane `/dynamite` workbench.
  *
  * The panel is I/O-free: it renders descriptors and reports a semantic outcome
  * plus its own state. The caller (index.ts) owns the loop — it closes the panel
@@ -51,10 +51,10 @@ export type PanelModel = {
 	title: string;
 	subtitle?: string;
 	categories: PanelCategory[];
+	initialState?: Partial<PanelState>;
 };
 
 export type DynamitePanelOptions = PanelModel & {
-	initialState?: Partial<PanelState>;
 	theme: Theme;
 	keybindings: KeybindingsManager;
 	requestRender: () => void;
@@ -187,7 +187,9 @@ export class DynamitePanel implements Component {
 		const wide = safeWidth >= WIDE_MIN_COLUMNS;
 		// Carry the pane the user was working in across a live resize, so
 		// widening or narrowing does not silently move their focus.
-		if (this.lastRenderedWide !== undefined && this.lastRenderedWide !== wide) {
+		if (this.lastRenderedWide === undefined && !wide) {
+			this.state = { ...this.state, focusedPane: this.state.narrowScreen };
+		} else if (this.lastRenderedWide !== undefined && this.lastRenderedWide !== wide) {
 			this.state = wide
 				? { ...this.state, focusedPane: this.state.narrowScreen }
 				: { ...this.state, narrowScreen: this.state.focusedPane };
@@ -333,7 +335,12 @@ export class DynamitePanel implements Component {
 		const category = this.currentCategory();
 		const row = this.currentRow();
 		if (!category || !row) return;
-		// Read-only rows only report state; there is nothing to activate.
+		if (row.kind === "link" && row.page) {
+			this.setState(normalizePanelState(this.categories, {
+				categoryId: row.page, fieldId: row.field, narrowScreen: "fields", focusedPane: "fields",
+			}));
+			return;
+		}
 		if (row.kind === "readonly") return;
 		this.done({
 			type: row.kind === "action" ? "action" : "edit",
@@ -416,14 +423,14 @@ export class DynamitePanel implements Component {
 		);
 		const visibleRows = rows.slice(fieldWindow.startIndex, fieldWindow.endIndex);
 
-		const lines: string[] = [this.theme.fg("accent", this.title)];
-		if (this.subtitle) lines.push(this.theme.fg("muted", this.subtitle));
+		const lines: string[] = [this.theme.fg("muted", this.title)];
+		if (this.subtitle) lines.push(this.theme.fg("accent", this.subtitle));
 		lines.push(
 			compose(
 				this.state.focusedPane === "categories"
 					? "Categories [focus]"
 					: "Categories",
-				this.state.focusedPane === "fields" ? "Fields [focus]" : "Fields",
+				this.fieldHeader(rows, fieldIndex),
 			),
 		);
 		const rowCount = Math.max(visibleCategories.length, visibleRows.length, 1);
@@ -437,7 +444,8 @@ export class DynamitePanel implements Component {
 				),
 			);
 		}
-		lines.push(this.theme.fg("muted", this.wideFooter()));
+		this.help(lines, width);
+		this.footer(lines, width, this.wideFooter());
 		return lines;
 	}
 
@@ -455,15 +463,15 @@ export class DynamitePanel implements Component {
 				this.state.categoryScrollOffset,
 				this.maxVisibleRows,
 			);
-			lines.push(this.theme.fg("accent", this.title));
-			if (this.subtitle) lines.push(this.theme.fg("muted", this.subtitle));
+			lines.push(this.theme.fg("muted", this.title));
+			if (this.subtitle) lines.push(this.theme.fg("accent", this.subtitle));
 			lines.push("Categories [focus]");
 			for (const entry of this.categories.slice(
 				window.startIndex,
 				window.endIndex,
 			))
 				lines.push(this.renderCategoryRow(entry));
-			lines.push(this.theme.fg("muted", this.narrowCategoryFooter()));
+			this.footer(lines, width, this.narrowCategoryFooter());
 			return lines;
 		}
 
@@ -479,14 +487,21 @@ export class DynamitePanel implements Component {
 			this.maxVisibleRows,
 		);
 		lines.push(
-			this.theme.fg("accent", `${this.title} › ${category?.label ?? ""}`),
+			this.theme.fg("muted", visibleWidth(this.title) + 4 + (category?.label.length ?? 0) <= width
+				? `${this.title} › ${category?.label ?? ""}` : `Dynamite › ${category?.label ?? ""}`),
 		);
-		if (this.subtitle) lines.push(this.theme.fg("muted", this.subtitle));
-		lines.push("Fields [focus]");
+		if (this.subtitle) lines.push(this.theme.fg("accent", this.subtitle));
+		lines.push(this.fieldHeader(rows, selectedIndex));
 		for (const entry of rows.slice(window.startIndex, window.endIndex))
 			lines.push(this.renderFieldRow(entry));
-		lines.push(this.theme.fg("muted", this.narrowFieldFooter()));
+		this.help(lines, width);
+		this.footer(lines, width, this.narrowFieldFooter());
 		return lines;
+	}
+
+	private fieldHeader(rows: PanelRow[], index: number) {
+		const label = this.state.focusedPane === "fields" ? "Fields [focus]" : "Fields";
+		return rows.length > this.maxVisibleRows ? label + "  " + (index + 1) + "/" + rows.length : label;
 	}
 
 	private renderCategoryRow(category: PanelCategory): string {
@@ -507,19 +522,38 @@ export class DynamitePanel implements Component {
 				? "> "
 				: "* "
 			: "  ";
-		const display = this.fieldDisplay(row);
-		const value = `${marker}${row.label}${display ? `  ${display}` : ""}`;
-		return selected ? this.theme.fg("accent", value) : value;
+		const display = row.currentValue;
+		const value = marker + row.label.padEnd(17) + (display ? "  " + display : "");
+		return selected ? this.theme.fg("accent", value) : value.trimEnd();
 	}
 
-	/**
-	 * What the row shows after its label. An inactive row is marked rather than
-	 * blanked, because an empty value alone reads as "unset".
-	 */
-	private fieldDisplay(row: PanelRow): string {
-		if (row.kind === "action") return "";
-		if (row.inactive) return "(inactive)";
-		return row.currentValue;
+	private help(lines: string[], width: number) {
+		const row = this.currentRow();
+		if (!row) return;
+		const label = row.kind === "readonly" ? "Read only" : row.kind === "link" ? "Open" :
+			row.kind === "action" ? "Action" : "Edit";
+		const hint = label + " · " + row.description;
+		let line = "";
+		for (const word of hint.split(/\s+/)) {
+			if (line && visibleWidth(line + " " + word) > width) {
+				lines.push(this.theme.fg("muted", line));
+				line = "";
+			}
+			line += (line ? " " : "") + word;
+		}
+		if (line) lines.push(this.theme.fg("muted", line));
+	}
+
+	private footer(lines: string[], width: number, shortcuts: string) {
+		let line = "";
+		for (const action of shortcuts.split("  ")) {
+			if (line && visibleWidth(line + "  " + action) > width) {
+				lines.push(this.theme.fg("muted", line));
+				line = "";
+			}
+			line += (line ? "  " : "") + action;
+		}
+		lines.push(this.theme.fg("muted", line));
 	}
 
 	private configuredMovement(): string {
@@ -543,7 +577,7 @@ export class DynamitePanel implements Component {
 	private narrowFieldFooter(): string {
 		const confirm = this.keybindings.getKeys("tui.select.confirm").join("/");
 		const cancel = this.keybindings.getKeys("tui.select.cancel").join("/");
-		return `${this.configuredMovement()} move  ${confirm} open  Left/${cancel} back to categories  / search`;
+		return `Left/${cancel} pages  / search  ${confirm} open  ${this.configuredMovement()} move`;
 	}
 }
 
@@ -560,7 +594,7 @@ export async function openDynamitePanel(
 		(tui, theme, keybindings, done) =>
 			new DynamitePanel({
 				...model,
-				initialState: state,
+				initialState: state ?? model.initialState,
 				theme,
 				keybindings,
 				requestRender: () => tui.requestRender(),

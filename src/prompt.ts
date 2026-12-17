@@ -1,8 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { DynamiteConfig } from "./config.ts";
 import type { DynamiteStatus } from "./runtime.ts";
-import { statusRows } from "./panel.ts";
-import { workingTargetLabel } from "./queue.ts";
+import { sessionView } from "./workbench.ts";
 
 export type Palette = Pick<ExtensionContext["ui"]["theme"], "fg">;
 
@@ -21,24 +20,23 @@ export function contextSummary(
 	status: DynamiteStatus,
 	config: DynamiteConfig,
 	theme?: Palette,
-	counter?: string,
+	attention?: string,
 ) {
-	const values = Object.fromEntries(statusRows(status).map((row) => [row.id, row.currentValue]));
-	const rows: [string, string][] = [
-		["Occupancy", values.occupancy],
-		...(status.occupancy?.state ? [["Calibration", status.occupancy.state] as [string, string]] : []),
-		["Target", workingTargetLabel(config.threshold)],
-		["Reduce", values.queue],
-		["Summaries", values.blocks],
-		["Compression", status.compression === "idle" && !config.autoCompress ? "Auto off" : status.compression],
-	];
-	if (counter && config.enabled) rows.push(["Tokenizer", counter]);
-	if (status.lastRun) rows.push(["Last run", values.lastRun]);
-	if (status.lastFailure) rows.push(["Last failure", "See /ctx-info --full"]);
-	return card(
-		theme,
-		"Dynamite  ·  " + (config.enabled ? "Session" : "Disabled"),
-		rows,
-		"/ctx-info --full  ·  /ctx-check for this model",
-	);
+	const v = sessionView(status, config);
+	const rows: [string, string][] = [];
+	if (attention) rows.push(["Request", attention]);
+	rows.push(["Target", v.target]);
+	if (config.enabled) {
+		rows.push(["Reduce", v.pending]);
+		if (v.more) rows.push(["Also ready", v.more]);
+		if (v.preview) rows.push(["If applied", v.preview]);
+		if (status.changes.exposed) rows.push([status.changes.hold ? "Batching" : "Prefix risk", "~" + status.changes.exposed.toLocaleString("en-US") + " reasoning"]);
+		if (v.net) rows.push(["Est. change", v.net]);
+		else if (status.queue.ready) rows.push(["Ready weight", "~" + status.queue.tokens.toLocaleString("en-US") + " tokens"]);
+		rows.push(["Window", v.window], ["Calibration", status.occupancy?.state ?? "No sample"],
+			["Summaries", v.summaries], ["Compression", v.background], ["Tokenizer", status.meter.text]);
+		if (status.lastRun) rows.push(["Last run", status.lastRun.outcome]);
+		if (status.lastFailure) rows.push(["Last failure", "See /ctx-info --full"]);
+	}
+	return card(theme, v.headline, rows, "/dynamite  ·  /ctx-info --full  ·  /ctx-check");
 }
