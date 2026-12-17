@@ -1237,13 +1237,16 @@ export class DynamiteRuntime {
 	/** `/ctx-info` body. */
 	info(view: HostView): string {
 		const config = this.config(view);
-		const { snapshot, committed, ready, survey, meter: m, status, journal } = this.inspect(view, config);
+		const { snapshot, committed, ready, survey, meter: m, status, journal, skippedReasoning } = this.inspect(view, config);
 		const usage = totalUsage(snapshot.state.runs);
 		const lines: string[] = [];
 
 		lines.push(`session ${snapshot.identity.sessionId}`);
 		lines.push("Pi: use one context manager. Later extensions can change a checked request. Prefer Pakka for stronger host controls.");
 		lines.push(`store ${journal?.path ?? snapshot.path}`);
+		if (config.enabled && skippedReasoning?.length)
+			lines.push("replay: skipped empty truncated reasoning " + skippedReasoning.map(n => "#" + n).join(", ") +
+				" · original kept in Session");
 		lines.push("cleanup trigger: " + workingTargetLabel(config.threshold));
 		const range = policyRange(config, m.contextWindow);
 		if (range) {
@@ -1407,7 +1410,7 @@ export class DynamiteRuntime {
 			outcome: last.outcome, stepRange: `${last.stepRange.from}-${last.stepRange.to}`,
 			input: last.usage.input, output: last.usage.output,
 		};
-		return { snapshot, committed, ready, survey, meter, status, journal };
+		return { snapshot, committed, ready, survey, meter, status, journal, skippedReasoning: first.skippedReasoning };
 	}
 
 	/** Highest step a ready candidate would cover (0 when none). */
@@ -1602,6 +1605,7 @@ export class DynamiteRuntime {
 			messages,
 			visible: snapshot.visible,
 			alignmentEntries: snapshot.alignmentEntries,
+			originals: snapshot.byId,
 			state: projectionState(snapshot),
 			edited: pairProjection(snapshot).ranges,
 			protectedIds: snapshot.protectedIds,

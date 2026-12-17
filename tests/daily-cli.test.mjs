@@ -1209,6 +1209,32 @@ test("Google: a queued Reasoning mark changes one call signature on the actual P
 	await again.close();
 });
 
+for (const api of [responses, "openai-codex-responses"]) {
+	test(api + ": continue past a truncated reasoning-only reply without repeating the preceding tool", async t => {
+		const f = await setup(t, api, [read, { truncatedReasoning: true }, undefined, undefined]);
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		assert.equal(f.rows.length, 2, JSON.stringify(pi.notices));
+		const fragment = f.entries().at(-1);
+		assert.equal(fragment.message.stopReason, "length");
+		assert.equal(fragment.message.rawStopReason, "incomplete.max_output_tokens");
+		assert.equal(fragment.message.usage.output, 0);
+		assert.equal(JSON.parse(fragment.message.content[0].thinkingSignature).id, "rs_2");
+		await pi.prompt("Continue");
+		assert.equal(f.rows.length, 3, JSON.stringify(pi.notices));
+		await pi.close();
+
+		const again = await f.open();
+		await again.prompt("NEXT");
+		assert.equal(f.rows.length, 4, JSON.stringify(again.notices));
+		assert.deepEqual(f.rows.slice(2).map(r => r.items), [["rs_1"], ["rs_1", "rs_3"]]);
+		assert(f.rows.slice(2).every(r => r.result && r.copies === 1));
+		assert.deepEqual(f.entries().find(e => e.id === fragment.id), fragment);
+		assert.equal(f.entries().filter(e => e.message?.role === "toolResult").length, 1);
+		await again.close();
+	});
+}
+
 for (const api of ["anthropic-messages", "google-generative-ai", "openai-codex-responses"]) {
 	test(api + ": real SDK sends signed tools, screenshot and restart to loopback", async (t) => {
 		const f = await setup(t, api, [read, image, undefined]);

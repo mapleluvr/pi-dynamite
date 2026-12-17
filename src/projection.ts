@@ -12,9 +12,11 @@
  * Pure module: no host imports, so the unit tests run under plain Node.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import {
 	assistantTail,
 	blankVisibleText,
+	type EntryLike,
 	markedText,
 	type MessageLike,
 	sameMessage,
@@ -23,7 +25,7 @@ import {
 import { spentCallRanges, toolGroups, type SpentCallRange } from "./vendor/step-feedback.js";
 import type { ReduceTargetRecord } from "./store.ts";
 import { releaseReasoning } from "./google-reasoning.ts";
-import { native, signedGptStep } from "./reasoning.ts";
+import { native, signedGptStep, truncatedReasoning } from "./reasoning.ts";
 import type { FeedbackModel } from "./feedback.ts";
 import { intersectsProtected } from "./protected-tail.ts";
 
@@ -90,6 +92,8 @@ export type ProjectionOutcome = {
 	pendingBlocks: { blockId: number; reason: PendingBlockReason }[];
 	/** Entries blanked in this request. */
 	omittedEntries: string[];
+	/** Original ordinals of incomplete, empty turns excluded from replay only. */
+	skippedReasoning?: number[];
 	/** Messages that received or already had an `[#N]` tag. */
 	tagged: number;
 	/** False when the incoming messages did not match the entry-derived ones. */
@@ -293,6 +297,7 @@ export function project(input: LegacyDisplay & {
 	visible: VisibleEntry[];
 	/** Messages used only to align context-hook entries that are not model-visible. */
 	alignmentEntries?: VisibleEntry[];
+	originals?: ReadonlyMap<string, EntryLike>;
 	/** Group replacement permitted only for this exact, completely aligned request. */
 	edited?: SpentCallRange[];
 	state: ProjectionState;
@@ -302,9 +307,8 @@ export function project(input: LegacyDisplay & {
 }): ProjectionOutcome {
 	const { messages, visible, state, protectedIds, boundaryIds } = input;
 	const visibleIds = new Set(visible.map((entry) => entry.entryId));
-	const ordinalByEntry = new Map(
-		visible.map((entry) => [entry.entryId, entry.ordinal]),
-	);
+	const visibleById = new Map(visible.map(entry => [entry.entryId, entry]));
+	const skippedReasoning: number[] = [];
 
 	const { applied, pending } = selectAppliedBlocks(
 		state.committedBlocks,
@@ -457,10 +461,22 @@ export function project(input: LegacyDisplay & {
 			continue;
 		}
 
-		const ordinal = ordinalByEntry.get(entryId);
+		const entry = visibleById.get(entryId);
+		const ordinal = entry?.ordinal;
 		if (ordinal === undefined) {
 			out.push(message);
 			continue;
+		}
+
+		// Loose alignment ignores signatures and usage. Exclude only an exact
+		// Session fragment, before Pi converts it to a standalone encrypted item.
+		if (truncatedReasoning(message) && entry?.messages.length === 1) {
+			const original = input.originals?.get(entryId);
+			if (original?.type === "message" && isDeepStrictEqual(message, entry.messages[0]) &&
+				isDeepStrictEqual(message, original.message)) {
+				skippedReasoning.push(ordinal);
+				continue;
+			}
 		}
 
 		const call = links.get(entryId);
@@ -513,6 +529,7 @@ export function project(input: LegacyDisplay & {
 		appliedBlockIds: applied.map((block) => block.blockId),
 		pendingBlocks: pending,
 		omittedEntries,
+		...(skippedReasoning.length ? { skippedReasoning } : {}),
 		tagged,
 		aligned: true,
 	};

@@ -33,6 +33,20 @@ export function encryptedStep(m: MessageLike) {
 	if (keys.length) return keys;
 }
 
+/** Pi can save a lone encrypted item when Responses exhausts the output
+ * budget before returning usage or a usable assistant turn. There is no
+ * message or tool call to pair it with and no output to reserve for replay. */
+export function truncatedReasoning(m: MessageLike) {
+	if (m.role !== "assistant" || m.stopReason !== "length" || m.rawStopReason !== "incomplete.max_output_tokens" ||
+		!m.provider || !m.model || !Array.isArray(m.content) || m.content.length !== 1 ||
+		m.content[0]?.type !== "thinking" || m.content[0].thinking !== "" || m.content[0].redacted) return false;
+	const u = m.usage;
+	if (!object(u) || u.output !== 0 ||
+		[u.input, u.reasoning, u.cacheRead, u.cacheWrite, u.totalTokens].some(v => v !== undefined && v !== 0)) return false;
+	const item = encryptedStep(m)?.[0];
+	return !!item && [item.summary, item.content].every(v => v === undefined || (Array.isArray(v) && !v.length));
+}
+
 export function signedGptStep(m: MessageLike) {
 	return m.role === "assistant" && m.stopReason === "toolUse" && !!m.model && !!m.api && !!m.provider &&
 		gptResponses({ model: m.model, provider: m.provider, api: m.api }) &&

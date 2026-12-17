@@ -37,6 +37,14 @@ export function respond(res, n, call, t, encrypted) {
 		emit("response.output_item.added", { item: reason, output_index: 0 });
 		emit("response.output_item.done", { item: reason, output_index: 0 });
 	}
+	if (reason && call?.truncatedReasoning) {
+		emit("response.incomplete", {
+			response: { id, object: "response", status: "incomplete", output: [reason],
+				incomplete_details: { reason: "max_output_tokens" } },
+		});
+		res.end();
+		return;
+	}
 	emit("response.output_item.added", {
 		item: call
 			? { ...item, arguments: "", status: "in_progress" }
