@@ -7,6 +7,8 @@
  * Provider prompt deltas stay separate from reclaimable material.
  */
 
+import type { DynamiteConfig } from "./config.ts";
+import { cleanupRange } from "./vendor/application-policy.js";
 import type { ReduceTargetRecord, TriggerCause } from "./store.ts";
 
 /** Hard value until the queue accounting design lands. */
@@ -43,6 +45,10 @@ export function plannerWindow(threshold: OccupancyThreshold, window: number | un
 export function workingTargetTokens(threshold: OccupancyThreshold, window?: number) {
 	if (threshold.mode === "tokens") return threshold.tokens;
 	if (window && window > 0) return Math.floor(window * Math.min(threshold.percentage, MAX_TRIGGER_PERCENTAGE) / 100);
+}
+
+export function policyRange(config: Pick<DynamiteConfig, "threshold" | "cleanupGoalPercent">, window?: number) {
+	return cleanupRange(workingTargetTokens(config.threshold, window), config.cleanupGoalPercent);
 }
 
 export function workingTargetLabel(threshold: OccupancyThreshold) {

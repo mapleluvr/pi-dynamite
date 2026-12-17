@@ -556,7 +556,7 @@ test("accepting the first setting keeps compression off, custom thresholds and r
 	const first = ([value]) => value;
 	await pi.settings([
 		field("Async compression:"), ["Async compression", first],
-		field("Working target: 73%"), ["Working target", first],
+		field("Cleanup trigger: 73%"), ["Cleanup trigger", first],
 		["Dynamite settings"],
 	]);
 	assert.equal(readFileSync(path, "utf8"), before);
@@ -586,20 +586,20 @@ test("Pi: set a fixed target, cancel or customize it, then reopen on a smaller m
 		assert.ok(options.includes(value), value);
 		return value;
 	};
-	const row = "Working target";
+	const row = "Cleanup trigger";
 	const custom = "Fixed target in tokens (e.g. 225000 or 225k)";
-	const pick = [field("Working target: 75%"), [row, choose("250k · fixed")]];
+	const pick = [field("Cleanup trigger: 75%"), [row, choose("250k · fixed")]];
 	const preview = /this Pi profile[\s\S]*250,000 tokens/;
 	const original = readFileSync(path, "utf8");
 	await pi.settings([...pick, [preview], ["Dynamite settings"]]);
 	assert.equal(readFileSync(path, "utf8"), original);
-	await pi.settings([...pick, [preview, choose("Save target")], ["Dynamite settings"]]);
+	await pi.settings([...pick, [preview, choose("Save policy")], ["Dynamite settings"]]);
 	const saved = readFileSync(path, "utf8");
 	assert.deepEqual(JSON.parse(saved).threshold, { mode: "tokens", tokens: 250000 });
 	await pi.prompt("/ctx-info", "250,000 tokens");
 	const edit = value => pi.settings([
-		field("Working target: 250,000"), [row, choose("Custom…")], [custom, () => value],
-		...(value === "225k" ? [[/225,000 tokens/, choose("Save target")]] : []), ["Dynamite settings"],
+		field("Cleanup trigger: 250,000"), [row, choose("Custom…")], [custom, () => value],
+		...(value === "225k" ? [[/225,000 tokens/, choose("Save policy")]] : []), ["Dynamite settings"],
 	]);
 	await edit(undefined);
 	await edit("-12k");
@@ -610,7 +610,7 @@ test("Pi: set a fixed target, cancel or customize it, then reopen on a smaller m
 	const again = await f.open();
 	await again.select("gpt-4o");
 	await again.prompt("/ctx-info", "225,000 tokens");
-	await again.prompt("/ctx-info --full", "working target: 225,000 tokens");
+	await again.prompt("/ctx-info --full", "cleanup trigger: 225,000 tokens");
 	assert.equal(JSON.parse(readFileSync(path, "utf8")).tokenProfiles[0].imageReserveTokens, 4096);
 	assert.equal(f.rows.length, 0);
 	await again.close();

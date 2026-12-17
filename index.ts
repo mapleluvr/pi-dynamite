@@ -280,8 +280,8 @@ async function editSetting(
 		return;
 	}
 	if (row.kind === "target") {
-		const saved = await editTarget(ctx.ui, dir, config, route, () => activeRoute(ctx), occupancy);
-		if (saved) notify(ctx, "Working target: " + saved);
+		const saved = await editTarget(ctx.ui, dir, config, route, () => activeRoute(ctx), occupancy, row.id);
+		if (saved) notify(ctx, "Cleanup policy: " + saved);
 		return;
 	}
 	const value = await choosePanelValue(ctx, row);

@@ -379,7 +379,10 @@ for (const contextWindow of [272000, 1048576, 128000]) {
     const result = message("more", call.id, "toolResult", "more".repeat(3000));
     Object.assign(result.message, { toolCallId: "read1", toolName: "read", isError: false });
     entries.push(call, result);
-    assert.match(project().at(-1).slice(0, 500), /pressure;.*\/ 250000;/);
+    const hint = project().at(-1).slice(0, 500);
+    assert.match(hint, /critical cleanup;.*trigger 250000, goal 150000; net ready 0/);
+    assert.ok(hint.includes("still seek ~" + (used() - 150000) + " at current size"));
+    assert.doesNotMatch(hint, /minimum|sweep/);
     await runtime.shutdown();
   });
 }

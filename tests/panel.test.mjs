@@ -33,7 +33,7 @@ test("the target and model editors use dedicated choosers", () => {
 	const withoutValues = rows.filter((row) => !row.values);
 	assert.deepEqual(
 		withoutValues.map((row) => row.id).sort(),
-		[COMPRESSION_MODEL_ROW_ID, COMPRESSION_FALLBACK_MODELS_ROW_ID, "workingTarget"].sort(),
+		[COMPRESSION_MODEL_ROW_ID, COMPRESSION_FALLBACK_MODELS_ROW_ID, "workingTarget", "cleanupGoal"].sort(),
 	);
 	assert.equal(
 		rows.find((row) => row.id === COMPRESSION_MODEL_ROW_ID).currentValue,
@@ -285,7 +285,7 @@ test("settings are grouped into ordered categories", () => {
 			category.rows.map((row) => row.id),
 		]),
 	);
-	assert.deepEqual(ids.settings, ["workingTarget", "enabled", "autoCompress", "queueThresholdTokens",
+	assert.deepEqual(ids.settings, ["workingTarget", "cleanupGoal", "enabled", "autoCompress", "queueThresholdTokens",
 		"protectedSteps", "protectedTokens"]);
 	assert.deepEqual(ids.compression, [
 		"compressionWindowTokens",

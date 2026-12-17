@@ -1,4 +1,4 @@
-import { observe, predict, uncertainty, type Calibration } from "./calibration.ts";
+import { counters, observe, predict, uncertainty, type Calibration } from "./calibration.ts";
 import { billedPromptTokens } from "./accounting.ts";
 import type { DynamiteConfig, TokenProfile } from "./config.ts";
 import { bindRetention, encryptedStep, gptResponses, native, outputEvidence, releasedCost, signedOutput,
@@ -13,7 +13,7 @@ import { argumentBody, cachedCounter, materialCounter, outputWitness } from "./m
 import type { ProjectionOutcome } from "./projection.ts";
 import type { HostView } from "./runtime.ts";
 import type { Snapshot } from "./snapshot.ts";
-import type { StoreRecord } from "./store.ts";
+import type { CleanupLanding, StoreRecord } from "./store.ts";
 import { google, object, responses } from "./transcript.ts";
 import { stableHints } from "./vendor/step-feedback.js";
 
@@ -31,6 +31,8 @@ export type MeterReceipt = {
 	replay?: TokenProfile["reasoningReplay"];
 	retention?: Retention;
 	prefixReview?: PrefixReview;
+	/** Shadow observation only. Cache reads are raw provider counters. */
+	cleanup?: CleanupLanding & { applied: boolean; cacheRead?: number };
 };
 
 // Keep only the signature of the observed reply; the host writes its entry ID
@@ -326,7 +328,7 @@ export function occupancy(
 		// Compatibility callback for the pinned export. Only verified entries
 		// have any usage in this private view. Never pass it to the transport.
 		verified: (route: FeedbackModel) => !!sizing.route && routeKey(route) === routeKey(sizing.route),
-		prepare(messages: MessageLike[], prefixReview?: PrefixReview) {
+		prepare(messages: MessageLike[], prefixReview?: PrefixReview, cleanup?: MeterReceipt["cleanup"]) {
 			const body = bodyTokens(messages);
 			const steps = sizing.route && gptResponses(sizing.route) ? messages.flatMap(message => {
 				const id = owners.get(message);
@@ -374,6 +376,7 @@ export function occupancy(
 						replay: sizing.replay,
 						retention,
 						prefixReview,
+						cleanup: cleanup && { ...cleanup, cacheRead: counters(reply.usage)?.parts[1] },
 						scope: sizing.scope,
 						loadout: loadout ?? digest(""),
 						wire,

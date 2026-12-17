@@ -74,7 +74,7 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 			},
 		);
 		rows.push(readonly("routeLimit", "Input limit", p.profile?.hardInputTokens?.toLocaleString("en-US") ?? "Provider enforced",
-			"A fixed working target does not set a sending limit."));
+			"The cleanup trigger and goal leave sending limits unchanged."));
 		if (gptResponses(route)) rows.push({
 			id: "reasoningReplay", label: "Reasoning replay", kind: "choice",
 			currentValue: p.profile?.reasoningReplay === "selective" ? selective :
