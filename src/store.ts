@@ -120,6 +120,9 @@ function isPolicyReason(
 	);
 }
 
+/** Local estimates from the same projection as the applied batch. */
+export type CleanupLanding = { trigger: number; goal: number; before: number; projected: number };
+
 export type CursorRecord = {
 	type: "cursor";
 	id: string;
@@ -133,6 +136,7 @@ export type CursorRecord = {
 		/** Optional refinement; keep the legacy trigger class readable by older stores. */
 		policyReason?: import("./vendor/application-policy.js").ApplicationDecision["reason"];
 		tokensBefore: number;
+		landing?: CleanupLanding;
 		appliedBlockIds: number[];
 		appliedPairIds?: string[];
 	};
@@ -512,6 +516,15 @@ function parseReduce(raw: Record<string, unknown>): ReduceRecord | undefined {
 	return record;
 }
 
+function parseLanding(value: unknown): CleanupLanding | undefined {
+	const item = fields(value);
+	if (!item) return;
+	const { trigger, goal, before, projected } = item;
+	const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+	if (count(trigger) && count(goal) && goal > 0 && goal < trigger && count(before) && count(projected))
+		return { trigger, goal, before, projected };
+}
+
 function parseCursor(raw: Record<string, unknown>): CursorRecord | undefined {
 	const id = asString(raw.id);
 	const timestamp = asString(raw.timestamp);
@@ -549,7 +562,9 @@ function parseCursor(raw: Record<string, unknown>): CursorRecord | undefined {
 						(entry): entry is number => typeof entry === "number",
 					)
 				: [];
+			const landing = parseLanding(trigger.landing);
 			cursor.lastTrigger = {
+				...(landing && landing.before === trigger.tokensBefore ? { landing } : {}),
 				cause,
 				...(isPolicyReason(trigger.policyReason) ? { policyReason: trigger.policyReason } : {}),
 				tokensBefore: asNumber(trigger.tokensBefore) ?? 0,

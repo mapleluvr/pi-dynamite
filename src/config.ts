@@ -43,6 +43,8 @@ export type DynamiteConfig = {
 	showTokenHints?: boolean;
 	enabled: boolean;
 	threshold: OccupancyThreshold;
+	/** Absent means Auto. Otherwise retain this percentage of the effective trigger. */
+	cleanupGoalPercent?: number;
 	protectedTail: ProtectedConfig;
 	queueThresholdTokens: number;
 	/** Start async compression runs without waiting for a trigger. */
@@ -247,6 +249,12 @@ export function normalizeConfig(raw: unknown): {
 	if (threshold) config.threshold = threshold;
 	else if (input.threshold !== undefined)
 		warnings.push("threshold is malformed; using default");
+
+	const goal = input.cleanupGoalPercent;
+	if (typeof goal === "number" && Number.isInteger(goal) && goal > 0 && goal < 100)
+		config.cleanupGoalPercent = goal;
+	else if (goal !== undefined)
+		warnings.push("cleanupGoalPercent must be a whole percentage from 1 to 99; using Auto");
 
 	const protectedTail = readProtectedTail(input.protectedTail);
 	if (protectedTail) config.protectedTail = protectedTail;

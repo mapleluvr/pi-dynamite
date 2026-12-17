@@ -45,7 +45,7 @@ test("Session and quick view put working pressure before catalog capacity, inclu
 		const rows = panel.render(width);
 		assert(rows.every(row => visibleWidth(row) <= width));
 		for (const text of [quick, rows.join("\n")]) {
-			assert.match(text, /309,799.*59,799 over target/);
+			assert.match(text, /309,799.*59,799 over trigger/);
 			assert.match(text, /5 ready · 19 protected/);
 			assert.match(text, /250,000/);
 			assert.match(text, /30%/);
@@ -160,6 +160,8 @@ test("links work across a resize; disabled profiles and blocked routes do not su
 		matches:(s,k)=>k==="tui.select."+s},requestRender(){},done:assert.fail });
 	panel.render(52);
 	panel.handleInput("down");
+	assert.equal(panel.getState().fieldId, "cleanupGoal");
+	panel.handleInput("down");
 	panel.handleInput("confirm");
 	assert.equal(panel.getState().categoryId,"changes");
 	assert.match(panel.render(100).join("\n"),/Ready now/);
@@ -225,10 +227,10 @@ test("target is one atomic choice; preview and cancellation keep the file byte-i
 	const pick = async (yes, current = () => route) => {
 		const ui = {
 			select: async (title, options) => {
-				if (title === "Working target") return options.find(o=>o.startsWith("75%"));
+				if (title === "Cleanup trigger") return options.find(o=>o.startsWith("75%"));
 				assert.equal(readFileSync(path, "utf8"), original);
 				assert.match(title, /786,432/);
-				assert.match(title, /476,633 below target/);
+				assert.match(title, /476,633 below trigger/);
 				assert.match(title, /Pi profile/);
 				return yes ? options[1] : undefined;
 			},
@@ -243,7 +245,7 @@ test("target is one atomic choice; preview and cancellation keep the file byte-i
 	assert.equal(applyPanelChange(config, "workingTarget", "225k").threshold.tokens, 225000);
 	assert.throws(()=>applyPanelChange(config, "workingTarget", "81%"));
 	const ui = {select:async (title, options) => {
-		if (title==="Working target") return options.find(o=>o.startsWith("200k"));
+		if (title==="Cleanup trigger") return options.find(o=>o.startsWith("200k"));
 		writeConfig(f.agentDir,{...f.config(),enabled:false});
 		return options[1];
 	}};

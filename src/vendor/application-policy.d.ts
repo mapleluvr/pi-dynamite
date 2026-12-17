@@ -6,6 +6,24 @@ export type PressureReview = {
     minimum: number;
     recommended: number;
 };
+/** Optional cleanup intent. The host supplies its effective trigger and
+ * actual net projection; this does not grant permission to apply changes. */
+export type CleanupRange = {
+    trigger: number;
+    goal: number;
+    headroom: number;
+    prepare: number;
+    critical: number;
+};
+export declare function cleanupRange(trigger?: number, goalPercent?: number): CleanupRange | undefined;
+export type CleanupReview = CleanupRange & {
+    phase: "normal" | "prepare" | "critical";
+    current: number;
+    ready: number;
+    remaining: number;
+};
+/** At the trigger (or now if already above it), assuming the ready batch is unchanged. */
+export declare function cleanupReview(range: CleanupRange | undefined, current: number | undefined, ready: number): CleanupReview | undefined;
 /** Working preset: look five steps ahead; reserve a third of the target on a sweep. */
 export declare function pressureFor(tokens: number | undefined, target: number | undefined, growth: number | undefined, scheduled: number): PressureReview | undefined;
 export type ApplicationInput = {

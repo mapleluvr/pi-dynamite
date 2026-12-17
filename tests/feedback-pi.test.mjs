@@ -377,7 +377,7 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
     if (pressure) {
       assert.doesNotMatch(results[2].join(""), /\[review /);
       assert.equal((results[3].join("").match(/\[review /g) ?? []).length, 1);
-      assert.match(results[3][2], /review #3: pressure;.*15000.*minimum [1-9].*ctx_reduce/);
+      assert.match(results[3][2], /review #3: critical cleanup;.*trigger 15000, goal 9000.*still seek ~[1-9].*ctx_reduce/);
       assert.doesNotMatch(original, /\[review #3:/);
       return;
     }

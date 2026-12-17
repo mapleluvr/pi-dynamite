@@ -154,10 +154,18 @@ export function compressorModelChoices(
 export function workingTargetRow(config: DynamiteConfig): PanelRow {
 	return {
 		id: "workingTarget",
-		label: "Working target",
+		label: "Cleanup trigger",
 		kind: "target",
 		currentValue: workingTargetLabel(config.threshold),
 		description: "Across this Pi profile · fixed tokens or a share of each model window",
+	};
+}
+
+export function cleanupGoalRow(config: DynamiteConfig): PanelRow {
+	return {
+		id: "cleanupGoal", label: "After cleanup", kind: "target",
+		currentValue: config.cleanupGoalPercent ? config.cleanupGoalPercent + "% of trigger" : "Auto",
+		description: "Desired occupancy after a major cleanup. Keep needed evidence even above the goal.",
 	};
 }
 
@@ -167,7 +175,7 @@ export function panelCategories(config: DynamiteConfig): PanelCategory[] {
 			id: "settings",
 			label: "Settings",
 			rows: [
-				workingTargetRow(config),
+				workingTargetRow(config), cleanupGoalRow(config),
 				{
 					id: "enabled",
 					label: "pi-dynamite",

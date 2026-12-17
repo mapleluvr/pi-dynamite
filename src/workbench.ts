@@ -3,10 +3,11 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Route } from "./admission.ts";
 import { readConfig, writeConfig, type DynamiteConfig } from "./config.ts";
 import {
-	applyPanelChange, panelCategories, workingTargetRow, PANEL_ABSOLUTE_TOKENS, PANEL_PERCENTAGES,
+	applyPanelChange, panelCategories, workingTargetRow, cleanupGoalRow, PANEL_ABSOLUTE_TOKENS, PANEL_PERCENTAGES,
 	type PanelCategory, type PanelRow,
 } from "./panel.ts";
-import { workingTargetLabel, workingTargetTokens } from "./queue.ts";
+import { cleanupReview, type CleanupRange } from "./vendor/application-policy.js";
+import { policyRange, workingTargetLabel, workingTargetTokens } from "./queue.ts";
 import type { DynamiteStatus } from "./runtime.ts";
 import type { PanelModel } from "./tui-panel.ts";
 
@@ -16,62 +17,99 @@ const clean = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " 
 const custom = "Custom…";
 
 function distance(delta: number) {
-	return delta === 0 ? "at target" : n(Math.abs(delta)) + (delta > 0 ? " over target" : " below target");
+	return delta === 0 ? "at trigger" : n(Math.abs(delta)) + (delta > 0 ? " over trigger" : " below trigger");
 }
 
 function replacements({ blocks, pairs }: DynamiteStatus["changes"]) {
 	return blocks + (blocks === 1 ? " summary" : " summaries") + " · " + pairs + (pairs === 1 ? " pair edit" : " pair edits");
 }
 
-export async function editTarget(
-	ui: Pick<ExtensionContext["ui"], "select" | "input">,
-	dir: string, config: DynamiteConfig, route: Route | undefined, current: () => Route | undefined, occupancy?: number,
-) {
+function goalLabel(config: DynamiteConfig, range?: CleanupRange) {
+	const mode = config.cleanupGoalPercent ? config.cleanupGoalPercent + "%" : "Auto";
+	return range ? mode + " · " + estimate(range.goal) : mode + " · unknown";
+}
+
+async function pickGoal(ui: Pick<ExtensionContext["ui"], "select" | "input">, config: DynamiteConfig, window?: number) {
+	const options = [undefined, 50, 60, 70, 80].map(cleanupGoalPercent => {
+		const next = { ...config, cleanupGoalPercent };
+		return { next, label: goalLabel(next, policyRange(next, window)).replace("~", "") };
+	});
+	const selected = await ui.select("After cleanup", [...options.map(p => p.label), custom]);
+	if (selected !== custom) return options.find(p => p.label === selected)?.next;
+	const input = (await ui.input("Keep % of cleanup trigger (1–99)"))?.trim();
+	if (!input) return;
+	if (!/^[1-9]\d?%?$/.test(input)) throw Error("Enter a whole percentage from 1 to 99.");
+	return { ...config, cleanupGoalPercent: parseInt(input, 10) };
+}
+
+async function pickTrigger(ui: Pick<ExtensionContext["ui"], "select" | "input">, config: DynamiteConfig) {
 	const before = workingTargetLabel(config.threshold);
 	const fixed = PANEL_ABSOLUTE_TOKENS.map(v => Number(v) / 1000 + "k · fixed");
 	const relative = PANEL_PERCENTAGES.map(v => v + "% · of model window");
 	const choices = [...fixed, custom, ...relative];
-	const picked = await ui.select("Working target", ["Keep: " + before, ...choices]);
+	const picked = await ui.select("Cleanup trigger", ["Keep: " + before, ...choices]);
 	if (!picked || !choices.includes(picked)) return;
 	const value = picked === custom
 		? (await ui.input("Fixed target in tokens (e.g. 225000 or 225k)"))?.trim()
 		: picked.split(" ")[0];
 	if (!value) return;
 	if (picked === custom && !/^\d+k?$/i.test(value)) throw Error("Enter tokens such as 225k or 225000.");
-	const next = applyPanelChange(config, "workingTarget", value);
-	const label = workingTargetLabel(next.threshold);
-	if (label === before) return;
-	const effective = workingTargetTokens(next.threshold, route?.contextWindow);
-	const preview = [
-		"Working target · this Pi profile",
-		before + " → " + label,
-		next.threshold.mode === "tokens" ? "Fixed across models." :
-			effective === undefined ? "Scales with each model window." : "Current window: " + n(effective) + " tokens.",
-		...(effective !== undefined && occupancy !== undefined
-			? ["At " + estimate(occupancy) + ": " + distance(occupancy - effective) + "."] : []),
-		...(route?.contextWindow && effective !== undefined && effective >= route.contextWindow
-			? ["Target reaches or exceeds this model window."] : []),
-		"Sending limits stay unchanged.",
-	].join("\n");
-	if (await ui.select(preview, ["Cancel", "Save target"]) !== "Save target") return;
-	const latest = readConfig(dir);
-	const identity = (r?: Route) => r && [r.provider, r.model, r.api, r.contextWindow, r.baseUrl];
-	if (JSON.stringify(identity(route)) !== JSON.stringify(identity(current())) || latest.warnings.length ||
-		JSON.stringify(config) !== JSON.stringify(latest.config))
-		throw Error("Model or settings changed or invalid. Reopen the target selector.");
-	writeConfig(dir, next);
-	return label;
+	return applyPanelChange(config, "workingTarget", value);
+}
+
+export async function editTarget(
+	ui: Pick<ExtensionContext["ui"], "select" | "input">,
+	dir: string, config: DynamiteConfig, route: Route | undefined, current: () => Route | undefined, occupancy?: number,
+	field = "workingTarget",
+) {
+	const window = route?.contextWindow;
+	let next = config;
+	while (true) {
+		const draft = field === "cleanupGoal" ? await pickGoal(ui, next, window) : await pickTrigger(ui, next);
+		if (!draft) return;
+		next = draft;
+		const effective = workingTargetTokens(next.threshold, window);
+		const range = policyRange(next, window);
+		const label = workingTargetLabel(next.threshold);
+		const goal = goalLabel(next, range);
+		const preview = [
+			"Cleanup policy · this Pi profile",
+			"Trigger: " + label + (next.threshold.mode === "percentage" && effective ? " · " + n(effective) : ""),
+			"After cleanup: " + goal,
+			...(range ? ["Room for new work: " + n(range.headroom)] : []),
+			...(effective !== undefined && occupancy !== undefined
+				? ["At " + estimate(occupancy) + ": " + distance(occupancy - effective) + "."] : []),
+			...(window && effective !== undefined && effective >= window ? ["Trigger reaches or exceeds this model window."] : []),
+			"Sending limits stay unchanged.",
+		].join("\n");
+		const action = await ui.select(preview, ["Cancel", "Save policy", "Change trigger…", "Change goal…"]);
+		if (action === "Change trigger…" || action === "Change goal…") {
+			field = action === "Change goal…" ? "cleanupGoal" : "workingTarget";
+			continue;
+		}
+		if (action !== "Save policy" ||
+			(label === workingTargetLabel(config.threshold) && next.cleanupGoalPercent === config.cleanupGoalPercent)) return;
+		const latest = readConfig(dir);
+		const identity = (r?: Route) => r && [r.provider, r.model, r.api, r.contextWindow, r.baseUrl];
+		if (JSON.stringify(identity(route)) !== JSON.stringify(identity(current())) || latest.warnings.length ||
+			JSON.stringify(config) !== JSON.stringify(latest.config))
+			throw Error("Model or settings changed or invalid. Reopen the cleanup policy.");
+		writeConfig(dir, next);
+		return label + " → " + goal;
+	}
 }
 
 export function sessionView(status: DynamiteStatus, config: DynamiteConfig) {
 	const { occupancy: usage, queue, blocks, changes } = status;
-	const goal = workingTargetTokens(config.threshold, usage?.contextWindow);
-	const delta = usage && goal !== undefined ? usage.tokens - goal : undefined;
-	const relation = delta === undefined ? "target unknown" : distance(delta);
+	const trigger = workingTargetTokens(config.threshold, usage?.contextWindow);
+	const range = policyRange(config, usage?.contextWindow);
+	const goal = goalLabel(config, range);
+	const delta = usage && trigger !== undefined ? usage.tokens - trigger : undefined;
+	const relation = delta === undefined ? "trigger unknown" : distance(delta);
 	const headline = !config.enabled ? "Disabled · requests pass through" : !usage ? "No usage yet" :
 		estimate(usage.tokens) + " tokens · " + relation;
 	const target = workingTargetLabel(config.threshold) +
-		(config.threshold.mode === "percentage" && goal !== undefined ? " · " + n(goal) : "");
+		(config.threshold.mode === "percentage" && trigger !== undefined ? " · " + n(trigger) : "");
 	const protectedCount = queue.waiting.protected ?? 0;
 	const other = queue.count - queue.ready - protectedCount;
 	const pending = [queue.ready + " ready", protectedCount && protectedCount + " protected", other && other + " other"]
@@ -84,7 +122,8 @@ export function sessionView(status: DynamiteStatus, config: DynamiteConfig) {
 	const net = difference === undefined ? undefined : difference < 0 ? estimate(-difference) + " more" : estimate(difference) + " fewer";
 	const summaries = blocks.count + (blocks.count === 1 ? " block" : " blocks");
 	const background = status.compression === "idle" && !config.autoCompress ? "Auto off" : status.compression;
-	return { headline, target, pending, more, preview, net, window, summaries, background, over: delta !== undefined && delta > 0,
+	const review = cleanupReview(range, usage?.tokens, difference ?? 0);
+	return { headline, target, goal, review, pending, more, preview, net, window, summaries, background, over: delta !== undefined && delta > 0,
 		protectedOnly: !more && protectedCount > 0 && protectedCount === queue.count };
 }
 
@@ -105,7 +144,7 @@ export function changeSummary(status: DynamiteStatus) {
 	return queue.ready + (queue.ready === 1 ? " reduction · " : " reductions · ") + replacements(changes);
 }
 
-function changesPage(status: DynamiteStatus, net?: string): PanelCategory {
+function changesPage(status: DynamiteStatus, { net, review }: ReturnType<typeof sessionView>): PanelCategory {
 	const { queue, changes, lastRun, lastFailure } = status;
 	const waiting = {
 		protected: "Inside the protected tail. Both step and token protection must expire.",
@@ -120,6 +159,18 @@ function changesPage(status: DynamiteStatus, net?: string): PanelCategory {
 		info("weight", "Ready weight", estimate(queue.tokens) + " tokens", "Reduction weights only. Net change depends on the entire projection."),
 		info("replacements", "Also ready", replacements(changes), "Included when applying all ready changes."),
 	];
+	if (review && review.phase !== "normal") {
+		const amount = Math.max(review.current, review.trigger) - review.goal;
+		const done = Math.min(100, Math.floor(Math.max(0, review.ready) * 100 / amount));
+		rows.unshift(
+			info("plan", "Preparing cleanup", n(review.trigger) + " → " + estimate(review.goal),
+				"At the trigger or current size if higher. Keep anything needed for the task."),
+			info("progress", "Net ready", done + "% · " + estimate(review.ready) + " / " + estimate(amount),
+				"Net change across the whole ready batch. A negative amount adds material."),
+			info("gap", "Still to review", estimate(review.remaining) + " tokens",
+				"Additional savings to seek. Only queue spent material. This goal never forces removal."),
+		);
+	}
 	if (changes.readyReasoning) rows.push(info("reasoning", "Of reductions", changes.readyReasoning + " reasoning only",
 		"These edits keep native calls and results. Other reductions can also affect reasoning."));
 	if (changes.protectedPairs) rows.push(info("protectedPairs", "Waiting pairs", changes.protectedPairs + " protected",
@@ -136,6 +187,9 @@ function changesPage(status: DynamiteStatus, net?: string): PanelCategory {
 	}
 	rows.push(action("reduceMessages", "Queue reduction…", "Mark messages, summaries or signed reasoning by tag."));
 	if (changes.last) rows.push(info("trigger", "Last application", changes.last, "Recorded reason on this branch."));
+	const landing = changes.landing;
+	if (landing) rows.push(info("landing", "Last projection", estimate(landing.before) + " → " + estimate(landing.projected),
+		"Then: trigger " + n(landing.trigger) + ", goal " + n(landing.goal) + ". Local estimate before the next request."));
 	if (lastRun) rows.push(info("lastRun", "Last compression", lastRun.outcome + " · steps " + lastRun.stepRange,
 		n(lastRun.input) + " in / " + n(lastRun.output) + " out · background model usage"));
 	if (lastFailure) rows.push(info("lastFailure", "Last failure", "/ctx-info --full", "Inspect the detailed compression report."));
@@ -190,7 +244,9 @@ export function workbenchPanel(
 	const rows: PanelRow[] = [];
 	const alert = config.enabled && (attention ?? route?.rows.find(row => row.id === "routeError")?.currentValue);
 	if (alert) rows.push(info("attention", "Request", alert, "Run /ctx-check to inspect delivery, pending tasks and route conditions."));
-	rows.push({ ...workingTargetRow(config), currentValue: v.target });
+	const policy = [{ ...workingTargetRow(config), currentValue: v.target }, { ...cleanupGoalRow(config), currentValue: v.goal }];
+	settings[0].rows.splice(0, 2, ...policy);
+	rows.push(...policy);
 	if (config.enabled) {
 		rows.push(link("changes", "Reduce queue", v.pending, v.protectedOnly
 			? "No action needed. Waiting for material to leave the protected tail."
@@ -207,7 +263,7 @@ export function workbenchPanel(
 		rows.push({ ...link("settings", "Settings", "Enable Dynamite", "Manage projection and background work."), field: "enabled" });
 	}
 	const categories: PanelCategory[] = [{ id: "session", label: "Session", rows }];
-	if (config.enabled) categories.push(contextPage(status), changesPage(status, v.net));
+	if (config.enabled) categories.push(contextPage(status), changesPage(status, v));
 	if (route) categories.push(route);
 	categories.push(...settings);
 	const name = (id: string) => route?.rows.find(r => r.id === id)?.currentValue;

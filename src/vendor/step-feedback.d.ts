@@ -1,4 +1,4 @@
-import type { PressureReview, TargetReview } from "./application-policy.js";
+import type { CleanupReview, PressureReview, TargetReview } from "./application-policy.js";
 type Message = {
     role: string;
     content?: string | readonly {
@@ -72,6 +72,8 @@ export type FeedbackRequest = FeedbackOptions & {
     protectedIds?: ReadonlySet<string>;
     /** Optional estimate of the full effective material projection (including summaries). */
     residentTokens?: number;
+    /** When supplied, preparation replaces legacy pressure hints, never scheduling. */
+    cleanup?: CleanupReview;
     pressure?: PressureReview;
     targetReview?: TargetReview;
     /** A host may start observing an existing conversation without announcing old stock. */
@@ -150,4 +152,4 @@ export declare function planReduction(candidates: Item[], rejected: ReductionRec
     applied: readonly Target[];
 }, protectedIds: ReadonlySet<string>, entries?: readonly Entry[], reasoningSteps?: ReadonlySet<string>): ReductionReceipt;
 export declare function reductionText(result: ReductionReceipt, invalid: readonly string[]): string;
-export declare const REDUCE_GUIDANCE = "Batch spent tags with other work, e.g. ctx_reduce({\"tags\":\"#12,15-17\"}). Keep current instructions, open errors and needed evidence. args #N/K measures call K in assistant #N; output covers the whole response. Sizes (~ estimated) guide review. Under pressure, minimum is the remaining gap; sweep includes it. To release arguments, mark #N and ALL paired result tags only when the entire group is spent. Eligible items leave at a trigger; protected ones wait.";
+export declare const REDUCE_GUIDANCE = "Batch spent tags with other work, e.g. ctx_reduce({\"tags\":\"#12,15-17\"}). Keep current instructions, open errors and needed evidence. args #N/K measures call K in assistant #N; output covers the whole response. Sizes (~ estimated) guide review. Review finished stages for a substantial batch when prompted; any remaining estimate already credits ready work. To release arguments, mark #N and ALL paired result tags only when the entire group is spent. Eligible items leave at a trigger; protected ones wait.";

@@ -1,6 +1,32 @@
 /** Request-boundary policy. Inputs are observations, never authority to mutate a host. */
 import { createHash } from "node:crypto";
 const valid = (n) => n !== undefined && Number.isSafeInteger(n) && n >= 0;
+export function cleanupRange(trigger, goalPercent) {
+    if (!valid(trigger) || trigger < 3)
+        return;
+    if (goalPercent !== undefined && (!valid(goalPercent) || goalPercent < 1 || goalPercent >= 100))
+        return;
+    const goal = goalPercent === undefined
+        ? trigger - Math.max(Math.ceil(trigger / 4), Math.min(125000, Math.floor(trigger * 0.4)))
+        : Math.floor(trigger * goalPercent / 100);
+    if (!goal || goal >= trigger)
+        return;
+    const headroom = trigger - goal;
+    // Leave time to review before application. Bound the lead on small working ranges.
+    const prepare = trigger - Math.min(34000, Math.floor(headroom * 0.34));
+    const critical = trigger - Math.min(18000, Math.floor(headroom * 0.18));
+    return { trigger, goal, headroom, prepare, critical };
+}
+/** At the trigger (or now if already above it), assuming the ready batch is unchanged. */
+export function cleanupReview(range, current, ready) {
+    if (!range || !valid(current) || !Number.isSafeInteger(ready))
+        return;
+    const phase = current >= range.critical ? "critical" : current >= range.prepare ? "prepare" : "normal";
+    const remaining = Math.max(0, Math.max(current, range.trigger) - range.goal - ready);
+    if (!valid(remaining))
+        return;
+    return { ...range, phase, current, ready, remaining };
+}
 const FORECAST_STEPS = 5;
 const reliefMargin = (target) => Math.min(1024, Math.floor(target / 100));
 /** Working preset: look five steps ahead; reserve a third of the target on a sweep. */

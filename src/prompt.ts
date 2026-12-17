@@ -25,7 +25,7 @@ export function contextSummary(
 	const v = sessionView(status, config);
 	const rows: [string, string][] = [];
 	if (attention) rows.push(["Request", attention]);
-	rows.push(["Target", v.target]);
+	rows.push(["Trigger", v.target], ["Goal", v.goal]);
 	if (config.enabled) {
 		rows.push(["Reduce", v.pending]);
 		if (v.more) rows.push(["Also ready", v.more]);

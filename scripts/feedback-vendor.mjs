@@ -5,10 +5,10 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const pins = {
-  "step-feedback.js": "0b481d0385ad64ceed0b1d1aa9d6d29ce04666a795a94866c391973407885a98",
-  "step-feedback.d.ts": "58926b84ea2a9a50b55131b5e8cc59913968f1efa28f1de0e94414c7d9827376",
-  "application-policy.js": "edbf7349ccd7c56933ca4d917758b9212f093b4e32c787678850bd46e175919e",
-  "application-policy.d.ts": "00a131b58a6af367909450608072352cbf18cae04fce475074056b910ef33fc7",
+  "step-feedback.js": "d97bc65476a7202cfa3df4b2b724b722f8f22f016668cb9eebffb97c02c4ecae",
+  "step-feedback.d.ts": "14a4eaac4e60b1ebdc23bb1da93e5608db4c753469521f7c9f9f0335e360f894",
+  "application-policy.js": "9e54d26140929e5c0b08965432f5cbbbbd7f64a8470a2288164938ce4d9856b1",
+  "application-policy.d.ts": "df597073751e88950ff57f9f0a68c8f9d64b00eb445e1d2f3c74d7ea5ad996ca",
   "context-retrieval.js": "e832cf73868056b93a1470974a89bcf8b160e7d8319b330b5ff5f2a217ef0152",
   "context-retrieval.d.ts": "67f574ab6846b5790d86b2f346d14bcac6699a70f348a11194ab12e2a2bbeb81",
   "tool-pairs.js": "ed71eb9af8d5ec9cd5991286b35180f2c51fc8d27d9e2ef72d669ef9dc5954be",

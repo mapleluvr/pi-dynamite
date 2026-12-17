@@ -16,7 +16,7 @@ import { SessionJournal, journalPath, previewJournal, inspectJournal, digest } f
 import { AdmissionError, admitRequest, type Route } from "./admission.ts";
 import { capacityReport, type OutputFit } from "./provider-capacity.ts";
 import { object } from "./transcript.ts";
-import type { Admission, CutRecord, PauseRecord } from "./store.ts";
+import type { Admission, CleanupLanding, CutRecord, PauseRecord } from "./store.ts";
 import { stableHints, type PrefixDecision } from "./vendor/step-feedback.js";
 import { PiReader } from "./reader.ts";
 import type { PairSubmission } from "./vendor/tool-pairs.js";
@@ -25,7 +25,7 @@ import { rawContextText } from "./vendor/context-retrieval.js";
 import { materialEvidence, materialRows, resultIds, type MaterialRow } from "./material-review.ts";
 import { signedGoogleStep } from "./google-reasoning.ts";
 import { signedGptStep } from "./reasoning.ts";
-import { createRequestPlanner } from "./vendor/application-policy.js";
+import { cleanupReview, createRequestPlanner } from "./vendor/application-policy.js";
 import { occupancy, retentionWeight, sizingFor, type MeterReceipt } from "./occupancy.ts";
 import {
 	createStepFeedback,
@@ -42,7 +42,7 @@ import {
 } from "./compressor.ts";
 import { ancestorIds, type EntryLike, type MessageLike, sameMessage, tagVisibleText } from "./entries.ts";
 import { blockReadiness, coveredEntryIds, project, type LegacyDisplay, type ProjectionOutcome } from "./projection.ts";
-import { type ContextUsageLike, type QueueTarget, type QueueItemState, plannerWindow, selectTriggerTargets, workingTargetLabel } from "./queue.ts";
+import { type ContextUsageLike, type QueueTarget, type QueueItemState, plannerWindow, policyRange, selectTriggerTargets, workingTargetLabel } from "./queue.ts";
 import {
 	buildSnapshot,
 	candidates as candidateBlocks,
@@ -166,6 +166,7 @@ export type DynamiteStatus = {
 	changes: {
 		blocks: number; pairs: number; protectedPairs: number;
 		readyReasoning: number; appliedReasoning: number;
+		landing?: CleanupLanding;
 		key?: string; preview?: number; exposed?: number; hold?: boolean; last?: string;
 	};
 	/** Committed blocks and the step the cursor has compressed through. */
@@ -570,6 +571,11 @@ export class DynamiteRuntime {
 		const converting = this.cutAuthorized(snapshot);
 		const { window, review } = this.prefixPolicy(reading, after, config, switched, converting);
 		const hold = !!review?.held;
+		const policy = policyRange(config, reading.contextWindow);
+		// Resolve percentage mode once for this model window. A higher input once
+		// accepted by the provider can inform capacity, never move this trigger.
+		const threshold = policy && config.threshold.mode === "percentage"
+			? { mode: "tokens" as const, tokens: policy.trigger } : config.threshold;
 		const decision = this.planner({
 			// On leaving a protected hold, compare pressure afresh. Reusing
 			// the held planner's empty ready set could restart the wait forever.
@@ -581,13 +587,14 @@ export class DynamiteRuntime {
 			after: hold ? first.messages : after.messages,
 			weight: reading.weight,
 			usage: { tokens: reading.tokens, contextWindow: window },
-			config,
+			config: { threshold, queueThresholdTokens: config.queueThresholdTokens },
 			blocks: hold ? [] : blocks,
 			targets: hold ? [] : targets.map(entryTarget),
 			pairIds: hold ? [] : pairIds,
 			queued: survey.queuedTokens,
 		});
 
+		const preview = after === first ? reading.tokens : reading.projectedTokens(after);
 		let projected = first;
 		let current = snapshot;
 		const staged: StoreRecord[] = [];
@@ -601,9 +608,9 @@ export class DynamiteRuntime {
 				snapshot,
 				converting ? "flush" : decision.cause,
 				survey,
+				{ before: reading.tokens, projected: preview, policy },
 				converting ? undefined : decision.reason,
 				this.journal ? staged : undefined,
-				reading.tokens,
 			);
 			if (committed.changed) {
 				// Re-project so the triggering request already carries the substitution.
@@ -634,20 +641,29 @@ export class DynamiteRuntime {
 		const hidden = coveredEntryIds(applied);
 		for (const id of projected.omittedEntries) hidden.add(id);
 		const remind = config.reviewTools !== false && view.canReduce !== false;
+		// A committed batch is already reflected in the current projection.
+		// A waiting batch only contributes its net savings, never its raw queue weight.
+		const residentTokens = projected === first ? reading.tokens : reading.projectedTokens(projected);
+		const range = converting ? undefined : policy;
+		const cleanup = cleanupReview(range,
+			residentTokens, projected === first ? reading.tokens - preview : 0);
 		const proposed = new Map(this.feedback({
 			materials: remind ? materialEvidence(current, projected, reading, view) : undefined,
 			...profile,
 			trustUsage: reading.verified,
 			protectedIds: current.protectedIds,
 			resume: true,
-			pressure: converting ? undefined : decision.pressure,
-			residentTokens: decision.apply ? reading.projectedTokens(projected) : reading.tokens,
-			targetReview: converting ? undefined : decision.targetReview,
+			cleanup, residentTokens,
+			pressure: converting || cleanup ? undefined : decision.pressure,
+			targetReview: converting || !decision.targetReview ? undefined : {
+				...decision.targetReview, current: residentTokens, ready: reading.tokens - preview,
+			},
 			showTokenHints: config.showTokenHints,
 			scope: JSON.stringify([
 				current.identity.sessionId,
 				scope,
 				view.feedbackScope,
+				cleanup?.trigger, cleanup?.goal,
 				config.tokenProfiles,
 				profile.status,
 				projected.appliedBlockIds,
@@ -696,7 +712,10 @@ export class DynamiteRuntime {
 			snapshot: current,
 			projected,
 			replay: reading.sizing.replay,
-			prepareMeter: reading.prepare(projected.messages, review),
+			prepareMeter: reading.prepare(projected.messages, review, range && {
+				trigger: range.trigger, goal: range.goal, before: reading.tokens,
+				projected: preview, applied: projected !== first,
+			}),
 			legacyTagsThrough,
 			legacyAppliedCount,
 			route: view.feedbackModel && routeKey(view.feedbackModel),
@@ -1185,15 +1204,13 @@ export class DynamiteRuntime {
 	flush(view: HostView, expected?: string): FlushResult {
 		const config = this.config(view);
 		// Acquire the writer and validate any legacy import before rebinding approval.
-		if (expected !== undefined) this.storage(view.session());
-		const inspected = expected === undefined ? undefined : this.inspect(view, config);
-		if (inspected && inspected.status.changes.key !== expected)
+		this.storage(view.session());
+		const inspected = this.inspect(view, config);
+		if (expected !== undefined && inspected.status.changes.key !== expected)
 			return { ok: false, message: "Session or queue changed. Review Changes before applying." };
-		const snapshot = inspected?.snapshot ?? this.snapshot(view, config);
-		const ready = candidateBlocks(snapshot);
-		const survey = surveyFor(snapshot, committedBlocks(snapshot));
+		const { snapshot, meter, status, ready, survey } = inspected;
 		const applicable = survey.items.filter((item) => item.countable).length;
-		const pairCount = pairProjection(snapshot).ready.length;
+		const pairCount = status.changes.pairs;
 		if (ready.length === 0 && applicable === 0 && !pairCount) {
 			return {
 				ok: false,
@@ -1201,7 +1218,8 @@ export class DynamiteRuntime {
 					"nothing to flush: no completed compaction candidate and no countable reduce item (queue and store unchanged)",
 			};
 		}
-		const committed = this.commitTrigger(view, snapshot, "flush", survey);
+		const committed = this.commitTrigger(view, snapshot, "flush", survey,
+			{ before: meter.tokens, projected: status.changes.preview, policy: policyRange(config, meter.contextWindow) });
 		if (!committed.changed) return { ok: false, message: "nothing to apply" };
 		const parts: string[] = [];
 		if (pairCount) parts.push(`applied ${pairCount} Tool Pair edit(s)`);
@@ -1226,7 +1244,19 @@ export class DynamiteRuntime {
 		lines.push(`session ${snapshot.identity.sessionId}`);
 		lines.push("Pi: use one context manager. Later extensions can change a checked request. Prefer Pakka for stronger host controls.");
 		lines.push(`store ${journal?.path ?? snapshot.path}`);
-		lines.push("working target: " + workingTargetLabel(config.threshold));
+		lines.push("cleanup trigger: " + workingTargetLabel(config.threshold));
+		const range = policyRange(config, m.contextWindow);
+		if (range) {
+			const format = (n: number) => n.toLocaleString("en-US");
+			lines.push("cleanup goal: " + (config.cleanupGoalPercent ? config.cleanupGoalPercent + "%" : "Auto") +
+				" · ~" + format(range.goal) + " · room for new work " + format(range.headroom));
+			const review = cleanupReview(range, status.occupancy?.tokens, m.tokens - (status.changes.preview ?? m.tokens));
+			if (review && review.phase !== "normal") lines.push("cleanup review: " + review.phase +
+				" · net ready " + format(review.ready) + " · remaining ~" + format(review.remaining));
+		}
+		const landing = status.changes.landing;
+		if (landing) lines.push("last cleanup: trigger " + landing.trigger.toLocaleString("en-US") +
+			" · goal " + landing.goal.toLocaleString("en-US") + " · projected ~" + landing.before + " → ~" + landing.projected);
 		if (view.feedbackModel) {
 			lines.push("tokenizer: " + m.sizing.profile.status);
 			const band = m.radius === undefined ? "" : " · recent error band ±" + m.radius;
@@ -1332,6 +1362,7 @@ export class DynamiteRuntime {
 		const changes: DynamiteStatus["changes"] = {
 			readyReasoning: targets.filter(t => t.kind === "reasoning").length,
 			appliedReasoning: snapshot.state.applied.filter(t => t.kind === "reasoning").length,
+			landing: trigger?.landing,
 			blocks: ready.length, pairs: pairIds.length, protectedPairs, last: trigger?.policyReason ?? trigger?.cause,
 		};
 		if (config.enabled && first.aligned && after.aligned && after !== first) {
@@ -1342,7 +1373,7 @@ export class DynamiteRuntime {
 			changes.hold = review?.held;
 			// Approval binds the projection rather than just a count of queued items.
 			changes.key = digest([this.source(snapshot, config), meter.sizing.scope, view.feedbackScope,
-				journal?.version, targets, pairIds, ready.map(b => b.blockId), changes,
+				journal?.version, contextWindow, targets, pairIds, ready.map(b => b.blockId), changes,
 				// Sources above bind original timestamps. Summary carriers may synthesize a fresh clock.
 				after.messages.map(({ timestamp: _time, ...message }) => message)]);
 		}
@@ -1706,9 +1737,9 @@ export class DynamiteRuntime {
 		snapshot: Snapshot,
 		cause: TriggerCause,
 		survey: ReturnType<typeof surveyFor>,
+		estimate: { before: number; projected?: number; policy: ReturnType<typeof policyRange> },
 		policyReason?: NonNullable<CursorRecord["lastTrigger"]>["policyReason"],
 		stage?: StoreRecord[],
-		tokensBefore?: number,
 	): { changed: boolean; reducedTargets: QueueTarget[]; blockIds: number[] } {
 		const ready = candidateBlocks(snapshot);
 		const reduceTargets = selectTriggerTargets(survey.items);
@@ -1735,17 +1766,22 @@ export class DynamiteRuntime {
 			} satisfies ReduceRecord);
 		}
 
+		const config = this.config(view);
+		const range = estimate.policy;
 		records.push({
 			type: "cursor",
 			id: newRecordId(),
 			timestamp: this.now(),
 			atHostEntryId: snapshot.leafId,
 			compressedThroughStep: this.compressedThroughStep(snapshot, ready),
-			protectedTail: { ...this.config(view).protectedTail },
+			protectedTail: { ...config.protectedTail },
 			lastTrigger: {
 				cause,
 				...(policyReason ? { policyReason } : {}),
-				tokensBefore: tokensBefore ?? this.measure(snapshot, view, this.config(view)).tokens,
+				tokensBefore: estimate.before,
+				...(range && estimate.projected !== undefined ? { landing: {
+					trigger: range.trigger, goal: range.goal, before: estimate.before, projected: estimate.projected,
+				} } : {}),
 				appliedBlockIds: ready.map((block) => block.blockId),
 				...(appliedPairIds.length ? { appliedPairIds } : {}),
 			},
