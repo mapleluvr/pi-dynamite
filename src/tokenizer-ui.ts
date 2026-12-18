@@ -1,3 +1,4 @@
+import { localCommand } from "./command.ts";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -157,7 +158,7 @@ export function registerTokenizerUI(
 		if (!active) clear(ctx);
 	});
 
-	pi.registerCommand("ctx-tokenizer", {
+	localCommand(pi, "ctx-tokenizer", {
 		description: "Check the current text counter or install its verified vocabulary",
 		handler: async (args, ctx) => {
 			if (!interactive(ctx))

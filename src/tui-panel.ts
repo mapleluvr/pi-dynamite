@@ -21,6 +21,7 @@ import {
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
+	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type { Component } from "@earendil-works/pi-tui";
 
@@ -144,7 +145,7 @@ export function normalizePanelState(
 }
 
 function padAnsi(text: string, width: number): string {
-	const bounded = truncateToWidth(text, Math.max(0, width), "");
+	const bounded = truncateToWidth(text, Math.max(0, width), "…");
 	return `${bounded}${" ".repeat(Math.max(0, width - visibleWidth(bounded)))}`;
 }
 
@@ -197,7 +198,7 @@ export class DynamitePanel implements Component {
 		this.lastRenderedWide = wide;
 		this.lastWidth = safeWidth;
 		const lines = wide ? this.renderWide(safeWidth) : this.renderNarrow(safeWidth);
-		return lines.map((line) => truncateToWidth(line, safeWidth, ""));
+		return lines.map((line) => truncateToWidth(line, safeWidth, "…"));
 	}
 
 	handleInput(data: string): void {
@@ -394,7 +395,7 @@ export class DynamitePanel implements Component {
 		const categoryWidth = Math.min(30, Math.max(24, Math.floor(width * 0.3)));
 		const fieldWidth = Math.max(1, width - categoryWidth - 3);
 		const compose = (left: string, right: string) =>
-			`${padAnsi(left, categoryWidth)} | ${truncateToWidth(right, fieldWidth, "")}`;
+			`${padAnsi(left, categoryWidth)} | ${truncateToWidth(right, fieldWidth, "…")}`;
 		const categoryIndex = Math.max(
 			0,
 			this.categories.findIndex((entry) => entry.id === this.state.categoryId),
@@ -444,7 +445,7 @@ export class DynamitePanel implements Component {
 				),
 			);
 		}
-		this.help(lines, width);
+		this.help(lines, width, fieldWidth);
 		this.footer(lines, width, this.wideFooter());
 		return lines;
 	}
@@ -527,9 +528,14 @@ export class DynamitePanel implements Component {
 		return selected ? this.theme.fg("accent", value) : value.trimEnd();
 	}
 
-	private help(lines: string[], width: number) {
+	private help(lines: string[], width: number, fieldWidth = width) {
 		const row = this.currentRow();
 		if (!row) return;
+		if (this.state.focusedPane === "fields" && visibleWidth(this.renderFieldRow(row)) > fieldWidth) {
+			for (const text of [row.label, row.currentValue]) {
+				if (text) lines.push(...wrapTextWithAnsi(this.theme.fg("accent", text), width));
+			}
+		}
 		const label = row.kind === "readonly" ? "Read only" : row.kind === "link" ? "Open" :
 			row.kind === "action" ? "Action" : "Edit";
 		const hint = label + " · " + row.description;
@@ -595,6 +601,7 @@ export async function openDynamitePanel(
 			new DynamitePanel({
 				...model,
 				initialState: state ?? model.initialState,
+				maxVisibleRows: Math.min(DEFAULT_MAX_VISIBLE_ROWS, Math.max(2, (tui.terminal?.rows ?? 30) - 11)),
 				theme,
 				keybindings,
 				requestRender: () => tui.requestRender(),

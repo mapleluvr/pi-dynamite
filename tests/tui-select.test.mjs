@@ -60,6 +60,27 @@ function makeSelect(config = {}) {
 	return { select, results };
 }
 
+test("recovery search ranks exact field labels ahead of fuzzy internal identifiers", () => {
+	const fields = [
+		{ value: "context\0signed", label: "View Context › Reasoning in use", description: "~0" },
+		{ value: "route\0trustReasoningOutput", label: "Edit Model & Route › Signed reasoning", description: "Pause" },
+	];
+	assert.equal(filterOptions(fields, "signed reasoning")[0], fields[1]);
+	const drafts = [
+		{value:"session\0pendingWrites",label:"View Session › Pending Writes",description:"1"},
+		{value:"changes\0Write:893612eb-03b2-4607-95aa-db1583c17910",label:"Changes › Pending Write 1…",description:"v2 · ~68 waiting"},
+	];
+	assert.equal(filterOptions(drafts, "pending write 1")[0], drafts[1]);
+});
+
+test("narrow search shows the complete selected value and cancel hint", () => {
+ const {select}=makeSelect({options:['Session','Settings'].map(value=>({value,label:value+' › Cleanup trigger',description:'65% of window · 176,800'}))});
+ const lines=select.render(52);
+ assert.match(lines.join(' '),/176,800/);
+ assert.match(lines.join(' '),/Esc cancel/);
+ assert.ok(lines.every(line=>visibleWidth(line)<=52));
+});
+
 test("filters options by a case-insensitive subsequence of any field", () => {
 	assert.equal(filterOptions(options, "").length, 3);
 	assert.deepEqual(

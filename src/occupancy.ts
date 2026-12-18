@@ -32,10 +32,29 @@ export type MeterReceipt = {
 	basis?: 2;
 	replay?: TokenProfile["reasoningReplay"];
 	retention?: Retention;
+	/** Full Responses input at Pi's payload hook, before any transport delta. */
+	inputPrefix?: InputPrefix;
 	prefixReview?: PrefixReview;
 	/** Shadow observation only. Cache reads are raw provider counters. */
 	cleanup?: CleanupLanding & { applied: boolean; cacheRead?: number };
 };
+
+type InputPrefix = { items: number; hash: string; previous?: "unchanged" | "changed" };
+
+// Compare ordered JSON including tool results and configuration updates.
+// Omit the verdict if either observation is missing. This tells us nothing
+// about transport rewrites or which items a provider retained internally.
+function compareInput(payload: unknown, last?: InputPrefix): InputPrefix | undefined {
+	if (!object(payload) || !Array.isArray(payload.input) || !payload.input.length) return;
+	const rows = payload.input;
+	const current: InputPrefix = { items: rows.length, hash: digest(rows) };
+	if (last) {
+		const prefix = last.items === rows.length ? current.hash
+			: last.items < rows.length ? digest(rows.slice(0, last.items)) : undefined;
+		current.previous = prefix === last.hash ? "unchanged" : "changed";
+	}
+	return current;
+}
 
 // Keep only the signature of the observed reply; the host writes its entry ID
 // after message_end. Two children of one request anchor can be different replies.
@@ -322,6 +341,40 @@ export function occupancy(
 		signedTokens,
 		composition,
 		materialWeights,
+		// Read on demand for the local report. Use the same parent + reply +
+		// route + endpoint binding as calibration, including earlier tool sets.
+		ledger() {
+			const totals = {
+				matched: bound.size, samples: 0, fresh: 0, prompt: 0, cacheRead: 0, cacheWrite: 0, output: 0,
+				unchangedInputs: 0, changedInputs: 0,
+				applications: 0, landingPrompt: 0, landingFresh: 0, bound: 0, removed: 0,
+			};
+			for (const [id, receipt] of bound) {
+				if (receipt.inputPrefix?.previous === "unchanged") totals.unchangedInputs++;
+				if (receipt.inputPrefix?.previous === "changed") totals.changedInputs++;
+				const replay = receipt.retention;
+				if (replay?.bound !== undefined) {
+					totals.bound += replay.bound;
+					totals.removed += replay.removed;
+				}
+				const sample = counters(snapshot.byId.get(id)?.message?.usage);
+				if (!sample) continue;
+				const [fresh, read, write] = sample.parts;
+				totals.samples++;
+				totals.fresh += fresh;
+				totals.cacheRead += read;
+				totals.cacheWrite += write;
+				totals.prompt += sample.prompt;
+				totals.output += sample.output;
+				if (receipt.cleanup?.applied) {
+					totals.applications++;
+					totals.landingPrompt += sample.prompt;
+					totals.landingFresh += fresh;
+				}
+			}
+			return totals;
+		},
+		inputComparison: latest?.inputPrefix?.previous,
 		wireFixed: !!latest,
 		toolTokens: latest?.toolTokens,
 		stepCost,
@@ -350,6 +403,7 @@ export function occupancy(
 			}) : undefined;
 			return (payload: unknown) => {
 				const observeRetention = steps && bindRetention(payload, steps);
+				const inputPrefix = steps && compareInput(payload, latest?.inputPrefix);
 				const { tokens: actual, hash: wire, toolTokens } = overhead(payload, sizing.count);
 				const baseline = latest?.wire === wire ? prior : undefined;
 				const gemini = images && sizing.route && prepareGemini({
@@ -389,6 +443,7 @@ export function occupancy(
 						basis: 2,
 						replay: sizing.replay,
 						retention,
+						inputPrefix,
 						prefixReview,
 						cleanup: cleanup && { ...cleanup, cacheRead: counters(reply.usage)?.parts[1] },
 						scope: sizing.scope,

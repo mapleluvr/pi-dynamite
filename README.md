@@ -50,8 +50,8 @@ Use a fresh session rather than resuming or forking a transcript from the previo
 
 Install both as normal Pi packages in the same profile. Run `/ctx-check` in the parent to inspect the local registration. No new launcher or additional model call is needed.
 
-- For an authorized implementation task, select **`dynamite-worker`**. It has **write and shell access** plus the four context tools. The scheduler lists it in its agent catalog, subject to discovery limits and permissions. In dynamic mode the catalog arrives with `subagents_enable`.
-- For a restricted role, keep its existing permissions. Built-in `worker`, `scout` and `reviewer` can have explicit lists that omit the four tools. To enable active management on your own role, include `ctx_reduce, ctx_compress, ctx_search, ctx_expand` in its allowed tools. Keep any task-specific restrictions.
+- For an authorized implementation task, select **`dynamite-worker`**. It has **write and shell access** plus the four core context tools and `ctx_write`. The scheduler lists it in its agent catalog, subject to discovery limits and permissions. In dynamic mode the catalog arrives with `subagents_enable`.
+- For a restricted role, keep its existing permissions. Built-in `worker`, `scout` and `reviewer` can have explicit lists that omit the four tools. To enable active management on your own role, include `ctx_reduce, ctx_compress, ctx_search, ctx_expand` in its allowed tools. `ctx_write` is optional for handoffs. Keep any task-specific restrictions.
 - Each local Pi child reads the profile with **its own model** and maintains its own history and queue. A missing or incomplete child receipt means you should check that run before retrying. To leave extension loading to the scheduler, set `"workerPolicy": "manual"` and reopen the parent. See [scope and receipts](docs/ctx-runtime-model.md#local-pi-workers).
 
 ## Continuing on another model
@@ -108,18 +108,36 @@ A saved Session can be reopened with the same profile. If an older version showe
 
 ## Commands
 
+Use `--help` or `-h` on any Dynamite command to check its arguments locally. For example, `/ctx-dig --help` starts no investigation; `/ctx-flush --help` leaves the queue alone.
+
 - `/dynamite` opens the Session workbench in a terminal. Use **Settings** for protection and automatic compression, **Compression policy** for windows, model and retries. Press `/` to find a field. On narrow screens, Left returns to the page list.
 - `/dynamite route` opens the current provider/model/API settings. Calibration is automatic. Saving a reserve leaves History Cut policy unchanged. Switching back reuses your choice; use separate provider names for unrelated endpoints.
 - `/ctx-dig [topic]` starts a one-run, same-directory history investigation in a fresh session.
 - `/ctx-info` shows session usage, trigger, goal, queued work, summaries and the current text counter. `/ctx-info --full` adds projection details, storage paths and the model ledger. `/ctx-info <sessionId>` reads the stored report for that Session.
 - `/ctx-reduce <tags>` queues raw messages (`#4`, `#2,5-7`), completed blocks (`Compaction:2-3`) or just the reasoning from an eligible tool step (`Reasoning:4`, native Gemini or opt-in GPT Selective).
-- `/ctx-flush` applies ready blocks, pair edits and queued reductions immediately.
-- `/ctx-check` shows the current provider, model and API, text sizing, reasoning, image and usage policies, and any confirmed stop.
+- `/ctx-flush` applies ready blocks, pair edits and queued reductions immediately. Pending notes join a ready batch.
+- `/ctx-check` shows a confirmed stop first in the terminal. Use `/ctx-check --full` for the provider, model, API, text sizing, reasoning, image and usage policies as well.
 - `/ctx-tokenizer` checks the current text counter. In interactive Pi you can install a missing vocabulary for this profile.
 - `/ctx-continue` continues one verified pending task. `/ctx-cancel` records a visible withdrawal without generation.
 - `/ctx-takeover cut` authorizes one local conversion on this branch. For paused native history or a Fork, follow it with `/ctx-continue`. With no pending task it applies to the next direct input.
 
 The model-side `ctx_reduce` tool shares the `/ctx-reduce` queue. Queueing does not change the current request; ready changes stay queued while there is headroom. They take effect on pressure, a compatible rewrite, or `/ctx-flush`. With no usable occupancy signal, queue volume or three more successful requests can also trigger a batch.
+
+### Leave a handoff for the next cleanup
+
+The agent can prepare the next step alongside ordinary work:
+
+```js
+return JSON.parse(await tools.ctx_write({
+  key: "handoff",
+  text: "Pilot started. Read receipt #25 and check the job before retrying. Follow the latest local-only instruction."
+}))
+```
+
+- With the same key the agent can update a pending draft. An ordinary Write waits for an actual cleanup. The next ready batch may still leave a protected phase in the queue. See the combined forecast with `ctx_expand({"view":"preview"})`.
+- Open **/dynamite → Changes → Pending Write** to read a draft and keep or withdraw that revision. Once applied, it appears as an Agent note. Queue its displayed `Write:<uuid>` with `/ctx-reduce` to remove it from future requests. A withdrawal or reduction leaves local history intact.
+- On return, open **Session → Working history → Resume**. Check the latest user messages, notes and tool receipts. Under **Failed tools**, read the original result and follow **Call #…** to the script. An earlier nested call can succeed even if the script fails. Check live status before restarting anything. Reading here stays local.
+- An Agent note records the author's information at writing time. Keep secrets out: tool arguments can already appear in a model request, and the note enters future requests when applied. [Lifecycle, reads and examples](docs/ctx-runtime-model.md#working-history-and-agent-notes).
 
 **Keep the call and its result.** On Gemini 3/4 via `google-generative-ai`, if a result shows `[call #44/2]`, use `/ctx-reduce Reasoning:44` or `ctx_reduce({"tags":"Reasoning:44"})` once that step’s reasoning is spent. This removes the Thinking summary and replaces the original signatures for the entire Assistant step, including parallel calls. Commentary, arguments and results stay in place. Use `#44` only when the commentary can go too. [Projection and protocol scope](docs/ctx-runtime-model.md#signed-gemini-tool-steps).
 

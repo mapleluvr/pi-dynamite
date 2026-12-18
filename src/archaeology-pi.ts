@@ -1,3 +1,4 @@
+import { localCommand } from "./command.ts";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -89,9 +90,9 @@ export function registerArchaeology(
 		run.active = true;
 	});
 
-	pi.registerCommand("ctx-dig", {
+	localCommand(pi, "ctx-dig", {
 		description:
-			"Start in a new Session: /ctx-dig [topic] · recover work from prior Pi sessions in this cwd",
+			"Start one model turn in a new Session to recover work from prior Pi sessions in this cwd (topic up to 512 characters).",
 		handler: async (args, ctx) => {
 			const warn = (message: string) => ctx.ui.notify(message, "warning");
 			if (run || !ctx.isIdle() || ctx.hasPendingMessages())

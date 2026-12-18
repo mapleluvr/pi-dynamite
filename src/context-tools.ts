@@ -16,10 +16,23 @@ export function registerContextTools(
 	view: (ctx: ExtensionContext) => HostView,
 ) {
 	pi.registerTool({
+		name: "ctx_write",
+		label: "Prepare an Agent note",
+		description: "Save text for the next applied cleanup. Optional key updates a queued draft. Check ctx_expand({view:'preview'}); withdraw with withdraw (Write ID) + version. Writes alone never trigger cleanup. Recheck live tasks and later user instructions. Already applied notes: ctx_reduce by Write ID, or ctx_compress on Write IDs alone.",
+		parameters: Type.Object({
+			text: Type.Optional(Type.String()), key: Type.Optional(Type.String()),
+			withdraw: Type.Optional(Type.String()), version: Type.Optional(Type.String()),
+		}, strict),
+		async execute(id, args, signal, _update, ctx) {
+			signal?.throwIfAborted();
+			return result(runtime.queueNote(view(ctx), args, id));
+		},
+	});
+	pi.registerTool({
 		name: "ctx_search",
 		label: "Find session evidence",
 		description:
-			"Find raw entries and summaries on this session path. Use exact for a literal. When complete=false, more sources are being indexed: repeat the query without cursor to advance coverage; empty hits are provisional. Follow cursor for more hits in the current scan. Pass hit id + version and readHint offset + tokenLimit to ctx_expand.",
+			"Find original entries, summaries, delivered notes and recorded decisions on this branch. Use exact for a literal. When complete=false, more sources are being indexed: repeat the query without cursor to advance coverage; empty hits are provisional. Follow cursor for more hits in the current scan. Pass hit id + version and readHint offset + tokenLimit to ctx_expand. Codemode: const {hits,cursor}=JSON.parse(await tools.ctx_search({query})).",
 		parameters: Type.Object(
 			{
 				query: Type.String(),
@@ -41,12 +54,15 @@ export function registerContextTools(
 		name: "ctx_expand",
 		label: "Read original evidence",
 		description:
-			"Read by id + version or current integer tag. Optional key for a result tag: /call/path or whole /result. UTF-16 offset; tokenLimit bounds all returned JSON. Continue by returned id + version and nextOffset. Direct reads work before search indexing.",
+			"Read by id + version or current integer tag. Or use view alone: preview for ready actions + pending Writes and projected tail, resume for latest instructions and receipts, notes/decisions (before position), or users/receipts/failures/phases (before tag). Nested calls show first and last 8 when truncated; verify effects before retrying. Optional key for a result tag: /call/path or whole /result. Original reads: UTF-16 offset; tokenLimit covers the JSON page. Continue by returned id + version and nextOffset. Direct reads work before search indexing. Codemode: const {text,nextOffset}=JSON.parse(await tools.ctx_expand({tag:12})).",
 		parameters: Type.Object(
 			{
 				id: Type.Optional(Type.String()),
 				version: Type.Optional(Type.String()),
 				tag: Type.Optional(Type.Integer({ minimum: 1 })),
+				view: Type.Optional(Type.Union([Type.Literal("preview"), Type.Literal("resume"),
+					Type.Literal("users"), Type.Literal("receipts"), Type.Literal("decisions"), Type.Literal("failures"), Type.Literal("phases"), Type.Literal("notes")])),
+				before: Type.Optional(Type.Integer({ minimum: 1 })),
 				key: Type.Optional(Type.String()),
 				offset: Type.Optional(Type.Integer({ minimum: 0 })),
 				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 24000 })),
@@ -56,6 +72,13 @@ export function registerContextTools(
 		),
 		async execute(_id, args, signal, _update, ctx) {
 			signal?.throwIfAborted();
+			if (args.view !== undefined) {
+				if (args.before !== undefined && !["users","receipts","decisions","failures","phases","notes"].includes(args.view))
+					throw Error("Use before with users, receipts, decisions, failures, phases or notes");
+				if (Object.keys(args).some(k => k !== "view" && k !== "before")) throw Error("Use view separately from an original read");
+				return result(runtime.history(view(ctx), args.view, args.before));
+			}
+			if (args.before !== undefined) throw Error("Use before with a history view");
 			return result(runtime.reader(view(ctx)).expand(args));
 		},
 	});
@@ -63,7 +86,7 @@ export function registerContextTools(
 		name: "ctx_compress",
 		label: "Replace history or edit completed tools",
 		description:
-			"Summarize a finished phase with id + tags (#2-300) + replacementText. Include complete calls. Earlier reductions, edited pairs and whole summaries can be consolidated. User instructions stay in place; hidden gaps are skipped. A protected phase waits as one unit. Merge summaries with Compaction:1,Compaction:2. Preserve decisions, corrections and IDs. Alternatively use id + edits for completed tool pairs. Pass id alone to inspect the receipt. Each resultTag is atomic. Set string value or keep:true by JSON Pointer under /call or whole /result. patch preserves other fields. replace masks unspecified strings with <dynamite-holder>. You can still edit /call after ctx_reduce on results; marked results stay omitted when applied. Read originals via ctx_expand.",
+			"Summarize a finished phase with id + tags (#2-300) + replacementText. Include complete calls. Earlier reductions, edited pairs and whole summaries can be consolidated. User instructions stay in place; hidden gaps are skipped. A protected phase waits as one unit. Merge summaries with Compaction:1,Compaction:2. To revise Agent notes, use only their Write IDs. Preserve decisions, corrections and IDs. Alternatively use id + edits for completed tool pairs. Pass id alone to inspect the receipt. Each resultTag is atomic. Set string value or keep:true by JSON Pointer under /call or whole /result. patch preserves other fields. replace masks unspecified strings with <dynamite-holder>. You can still edit /call after ctx_reduce on results; marked results stay omitted when applied. Read originals via ctx_expand.",
 		parameters: Type.Object(
 			{
 				id: Type.String(),

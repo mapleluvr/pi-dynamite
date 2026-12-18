@@ -51,9 +51,12 @@ import { currentSource } from "./replacement.ts";
 import type { StoreRecord } from "./store.ts";
 import { pairProjection, wholeMarks } from "./reduction.ts";
 import { releaseReasoning } from "./google-reasoning.ts";
+import { agentNote, applyWrites, present } from "./notes.ts";
 import { native, signedGptStep } from "./reasoning.ts";
 
 export type Snapshot = {
+	/** Keep a final tool-result turn in the user position on alternating protocols. */
+	userTail?: boolean;
 	selective?: ProjectionState["selective"];
 	identity: SessionIdentity;
 	path: string;
@@ -279,6 +282,7 @@ function appliedEntryIds(snapshot: Snapshot): Set<string> {
 
 export function projectionState(snapshot: Snapshot): ProjectionState {
 	return {
+		notes: present(snapshot.state),
 		selective: snapshot.selective,
 		cut: snapshot.state.cut,
 		committedBlocks: projectionBlocks(committedBlocks(snapshot)),
@@ -353,14 +357,21 @@ function queueWeights(s: Snapshot, covered: ReadonlySet<string>) {
 export function surveyFor(
 	snapshot: Snapshot,
 	committed: readonly BlockRecord[],
+	forecast = false,
 ): { items: QueueItemState[]; queuedTokens: number } {
 	const available = new Set<number>();
 	for (const block of snapshot.state.blocks.values()) {
 		if (block.verified && !snapshot.state.retiredBlockIds.has(block.blockId)) available.add(block.blockId);
 	}
 	const covered = coveredEntryIds(projectionBlocks(committed));
+	const merges = applyWrites(snapshot, forecast) ? [...snapshot.state.notes.queued.values()].flatMap(
+		d => d.replaces?.map(entryId => ({ kind: "write" as const, entryId })) ?? []) : [];
 	return surveyQueue({
-		pending: snapshot.state.pending,
+		pending: [...snapshot.state.pending, ...merges],
+		noteTokens(id) {
+			const item = snapshot.state.notes.delivered.get(id);
+			if (item) return snapshot.retentionWeight(agentNote(item.draft));
+		},
 		visibleIds: snapshot.visibleIds,
 		protectedIds: snapshot.protectedIds,
 		boundaryIds: snapshot.boundaryIds,

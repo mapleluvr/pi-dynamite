@@ -288,6 +288,16 @@ test("search and configured cancel return complete restorable state", () => {
 	assert.equal(backing.results[0]?.state.categoryId, "status");
 });
 
+test("an overflowing panel value is marked and readable in full at the keyboard focus", () => {
+	const value = "65% of window · 176,800 · estimated input";
+	const panel = new DynamitePanel({title:"Settings",theme:ansiTheme,
+		categories:[{id:"usage",label:"Usage",rows:[{...categories[2].rows[0], currentValue:value}]}],
+		keybindings:bindings,requestRender(){},done(){},initialState:{categoryId:"usage",fieldId:"occupancy",narrowScreen:"fields"}});
+	const lines=panel.render(52);
+	assert(lines.every(line=>visibleWidth(line)<=52));
+	assert(lines.some(line=>line.includes("…")));
+	assert(lines.some(line=>line.includes(value)));
+});
 test("narrow confirm enters fields, cancel returns to categories, then closes", () => {
 	const { panel, results } = makePanel({ width: 87 });
 	panel.render(87);

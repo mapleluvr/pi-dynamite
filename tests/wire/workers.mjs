@@ -240,7 +240,8 @@ function verifySingle(options, agent, journals, rows, record, ack, err, service,
 	assert.match(rows[1].sample, /EVIDENCE_832/);
 	assert.equal(rows[1].reading, options.config?.showTokenHints !== false, rows[1].sample);
 	const available = row.names.filter((n) => n.startsWith("ctx_"));
-	assert.deepEqual(available, options.fork ? names : options.restricted ? (options.allowed ?? []) : names);
+	const declared = [...names, "ctx_write"];
+	assert.deepEqual(available, options.fork ? declared : options.restricted ? (options.allowed ?? []) : declared);
 	if (options.restricted) {
 		assert(ack?.some((x) => x.startsWith("pi-dynamite:limited:ctx_reduce")));
 		for (const name of options.allowed ?? []) assert(!ack.join().includes(name));

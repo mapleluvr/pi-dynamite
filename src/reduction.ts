@@ -10,14 +10,14 @@ export type QueueResult = Omit<ReductionReceipt, "accepted"> & { accepted: Item[
 
 export function wholeMarks(state: StoreState) {
 	return {
-		pending: state.pending.filter(t => t.kind !== "reasoning"),
-		applied: state.applied.filter(t => t.kind !== "reasoning"),
+		pending: state.pending.filter(t => t.kind === "message" || t.kind === "block"),
+		applied: state.applied.filter(t => t.kind === "message" || t.kind === "block"),
 	};
 }
 
 // Scheduling, receipt labels and temporary edit exclusion use entry identity.
 export function entryTarget(t: ReduceTargetRecord) {
-	return t.kind === "reasoning" ? { kind: "message" as const, entryId: t.entryId } : t;
+	return t.kind === "reasoning" || t.kind === "write" ? { kind: "message" as const, entryId: t.entryId } : t;
 }
 
 export function reductionText(result: QueueResult, invalid: string[]) {
@@ -28,14 +28,14 @@ function pairSnapshot(s: Snapshot) {
 	// Keep result marks as a separate, authoritative overlay. Pending
 	// reasoning and whole Assistant marks still reserve the interaction.
 	return { ...s, composeResults: true, state: { ...s.state, pending: s.state.pending.map(entryTarget),
-		applied: s.state.applied.filter(t => t.kind !== "reasoning") } };
+		applied: wholeMarks(s.state).applied } };
 }
 export const pairProjection = (s: Snapshot) => projectPairs(pairSnapshot(s));
 export const pairView = (s: Snapshot) => viewPairs(pairSnapshot(s));
 
 export function planMarks(items: Item[], rejected: QueueResult["rejected"], snapshot: Snapshot): QueueResult {
 	const { state, protectedIds, alignmentEntries } = snapshot;
-	const full = items.flatMap(({ label, target }) => target.kind === "reasoning" ? [] : [{ label, target }]);
+	const full = items.flatMap(({ label, target }) => target.kind === "reasoning" || target.kind === "write" ? [] : [{ label, target }]);
 	const receipt: QueueResult = planReduction(full, rejected, wholeMarks(state), protectedIds, alignmentEntries);
 	if (full.length === items.length) return receipt;
 	// On a GPT Selective route, #N can leave the native reasoning in
@@ -46,6 +46,12 @@ export function planMarks(items: Item[], rejected: QueueResult["rejected"], snap
 	const applied = ids(state.applied);
 	for (const item of items) {
 		const { label, target } = item;
+		if (target.kind === "write") {
+			if (applied.has(target.entryId) || queued.has(target.entryId))
+				(receipt.unchanged ??= []).push({ label, state: applied.has(target.entryId) ? "applied" : "queued" });
+			else { queued.add(target.entryId); receipt.accepted.push(item); }
+			continue;
+		}
 		if (target.kind !== "reasoning") continue;
 		const id = target.entryId;
 		if (applied.has(id) || queued.has(id)) {

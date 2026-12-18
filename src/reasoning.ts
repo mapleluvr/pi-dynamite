@@ -126,6 +126,8 @@ export type PrefixReview = {
 export type Retention = {
 	/** Whole steps only. Keys are local Session entry IDs, never provider IDs. */
 	excluded: string[];
+	/** Exact unique replay items in Pi's prepared payload. Older receipts lack this denominator. */
+	bound?: number;
 	removed: number;
 	prefix: number;
 	tail: number;
@@ -169,9 +171,11 @@ export function bindRetention(payload: unknown, steps: Replay[]) {
 	});
 	return (reply: MessageLike): Retention => {
 		const dropped = removals(reply);
+		let boundItems = 0;
 		const result: Retention = { excluded: [], removed: 0, prefix: 0, tail: 0, partial: 0, reasons: {} };
 		for (const { step, ids, hashes } of bound) {
 			if (!ids.length || !ids.every((id, i) => sent.get(id) === hashes[i])) continue;
+			boundItems += ids.length;
 			const removed = ids.filter(id => dropped.has(id));
 			if (!removed.length) continue;
 			result.removed += removed.length;
@@ -186,6 +190,7 @@ export function bindRetention(payload: unknown, steps: Replay[]) {
 			if (removed.length === ids.length) result.excluded.push(step.id);
 			else result.partial++;
 		}
+		result.bound = boundItems;
 		return result;
 	};
 }

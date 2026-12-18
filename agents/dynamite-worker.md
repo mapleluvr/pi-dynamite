@@ -6,7 +6,7 @@ acceptanceRole: writer
 systemPromptMode: replace
 inheritProjectContext: true
 inheritSkills: false
-tools: read, grep, find, ls, bash, edit, write, contact_supervisor, ctx_reduce, ctx_compress, ctx_search, ctx_expand
+tools: read, grep, find, ls, bash, edit, write, contact_supervisor, ctx_reduce, ctx_compress, ctx_search, ctx_expand, ctx_write
 defaultContext: fresh
 ---
 

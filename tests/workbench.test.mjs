@@ -159,9 +159,7 @@ test("links work across a resize; disabled profiles and blocked routes do not su
 	let panel = new DynamitePanel({ ...model, theme:{fg:(_,s)=>s},keybindings:{getKeys:()=>["key"],
 		matches:(s,k)=>k==="tui.select."+s},requestRender(){},done:assert.fail });
 	panel.render(52);
-	panel.handleInput("down");
-	assert.equal(panel.getState().fieldId, "cleanupGoal");
-	panel.handleInput("down");
+	assert.equal(panel.getState().fieldId, "go-changes");
 	panel.handleInput("confirm");
 	assert.equal(panel.getState().categoryId,"changes");
 	assert.match(panel.render(100).join("\n"),/Ready now/);

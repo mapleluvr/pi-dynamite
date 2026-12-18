@@ -28,6 +28,7 @@ import { releaseReasoning } from "./google-reasoning.ts";
 import { native, signedGptStep, truncatedReasoning } from "./reasoning.ts";
 import type { FeedbackModel } from "./feedback.ts";
 import { intersectsProtected } from "./protected-tail.ts";
+import { agentNote, type Delivered } from "./notes.ts";
 
 export type ProjectionBlock = {
 	/** Direct phases report the outcome after the last covered action. */
@@ -39,6 +40,7 @@ export type ProjectionBlock = {
 };
 
 export type ProjectionState = {
+	notes?: Delivered[];
 	cut?: { ids: string[]; marker: string };
 	/**
 	 * Blocks **committed by a trigger**, in block order. Candidates that no
@@ -51,7 +53,7 @@ export type ProjectionState = {
 	/** Raw entry ids blanked by a reduce trigger. */
 	reducedEntries: ReadonlySet<string>;
 	/** Proofs are recorded with new marks or derived from original Session entries. */
-	callMarks?: readonly Exclude<ReduceTargetRecord, { kind: "reasoning" }>[];
+	callMarks?: readonly Exclude<ReduceTargetRecord, { kind: "reasoning" | "write" }>[];
 	reducedReasoning?: ReadonlySet<string>;
 	selective?: FeedbackModel;
 };
@@ -413,7 +415,25 @@ export function project(input: LegacyDisplay & {
 		}
 	}
 
+	// Insert after the original exchange, even if a later fold omits its
+	// anchor. Tool slot offsets then refer to their final positions.
+	const notes = new Map<string, Delivered[]>();
+	for (const note of state.notes ?? []) {
+		const list = notes.get(note.after) ?? [];
+		list.push(note);
+		notes.set(note.after, list);
+	}
+	const appendNotes = (last?: string) => {
+		if (!last || !notes.has(last)) return;
+		for (const { draft } of notes.get(last)!) {
+			owners[out.length] = [draft.note];
+			out.push(agentNote(draft));
+		}
+		notes.delete(last);
+	};
 	for (let index = 0; index < messages.length; index += 1) {
+		if (index && alignment.perIndex[index] !== alignment.perIndex[index - 1])
+			appendNotes(alignment.perIndex[index - 1]);
 		let message = messages[index];
 		const id = alignment.perIndex[index];
 		owners[out.length] = id ? [id] : [];
@@ -530,6 +550,7 @@ export function project(input: LegacyDisplay & {
 		tagged += 1;
 	}
 
+	appendNotes(alignment.perIndex[messages.length - 1]);
 	return {
 		messages: out,
 		owners: owners.slice(0, out.length),

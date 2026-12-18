@@ -55,6 +55,72 @@ function stream(active = route, config = {}) {
 	return { read, messages, records, finish, weight, add, size, view };
 }
 
+test("separate wire-bound replay, reported removal and unconfirmed retention even on a cache hit", () => {
+	const s = stream();
+	s.finish(reply(route, [signed("rs_a"), signed("rs_b"), call], usage(12000, 3000)));
+	const answer = (diagnostics, items) => s.finish(reply(route, [call],
+		{...usage(15000, 0),input:1,cacheRead:14999},diagnostics),items).retention;
+	const report = answer(dropped("rs_a"),[item("rs_a"),item("rs_b")]);
+	assert.equal(report.bound,2);
+	assert.equal(report.removed,1);
+	assert.equal(report.partial,1);
+	const silent = answer(undefined,[item("rs_a"),item("rs_b")]);
+	assert.equal(silent.bound,2);assert.equal(silent.removed,0);
+	assert.equal(answer(dropped("rs_b"),[item("rs_a")]).bound,0);
+	assert.equal(answer(dropped("rs_a"),[item("rs_a"),item("rs_a"),item("rs_b")]).bound,0);
+});
+
+test("compare the previous prepared Responses input across appends, rewrites and missing evidence", () => {
+	const s = stream();
+	const start = [{ role: "user", content: "sensitive input" }];
+	const a = s.finish(reply(route, [signed("rs_a"), call], usage(15000, 100)), start);
+	assert.equal(a.inputPrefix?.items, 1);
+	assert.equal(a.inputPrefix.previous, undefined);
+	const input = [...start, item("rs_a")];
+	const b = s.finish(reply(route, [call], usage(16000, 0), dropped("rs_a")), input);
+	assert.equal(b.inputPrefix.previous, "unchanged");
+	assert.equal(b.retention.removed, 1);
+	assert(!JSON.stringify(b).includes("sensitive input"));
+	assert(!JSON.stringify(b).includes("rs_a"));
+	const c = s.finish(reply(route, [call], usage(17000, 0)), [start[0], item("rs_b")]);
+	assert.equal(c.inputPrefix.previous, "changed");
+	assert.equal(s.finish(reply(route, [call], usage(15000, 0)), start).inputPrefix.previous, "changed");
+	s.add(reply(route, [call], usage(15500, 0)));
+	assert.equal(s.finish(reply(route, [call], usage(16000, 0)), input).inputPrefix.previous, undefined);
+	assert.equal(s.read().ledger().unchangedInputs, 1);
+	assert.equal(s.read().ledger().changedInputs, 2);
+});
+
+test("branch accounting keeps raw cache usage, observed rewrite landings and comparable replay denominators separate", () => {
+	const s = stream();
+	s.finish(reply(route, [signed("rs_a"), call], usage(15000, 0)));
+	const b = s.finish(reply(route, [call], {...usage(18000, 0), input:500, cacheRead:17000, cacheWrite:500},
+		dropped("rs_a")), [item("rs_a")]);
+	s.records[1].meter.cleanup = {applied:true, trigger:30000, goal:16000, before:30300, projected:18100};
+	assert.equal(b.retention.removed, 1);
+	s.add(reply(route,[call],usage(7000,0))); // no bound admission
+	s.finish(reply(route,[call],{output:7})); // no usable input
+	const rows = s.read().ledger();
+	assert.equal(rows.samples, 2);
+	assert.equal(rows.matched, 3);
+	assert.equal(rows.prompt, 33000);
+	assert.equal(rows.cacheRead, 17000);
+	assert.equal(rows.cacheWrite, 500);
+	assert.equal(rows.fresh, 15500);
+	assert.equal(rows.output, 30);
+	assert.equal(rows.applications, 1);
+	assert.equal(rows.landingPrompt, 18000);
+	assert.equal(rows.landingFresh, 500);
+	assert.equal(rows.bound, 1);
+	assert.equal(rows.removed, 1);
+	const away = sizingFor({}, {...s.view,endpoint:"elsewhere"}, import.meta.dirname);
+	assert.equal(s.read(away).ledger().matched, 0);
+	delete s.records[1].meter.retention.bound;
+	assert.equal(s.read().ledger().removed, 0, "legacy samples lack the denominator");
+	s.messages[2].usage.input = 9;
+	assert.equal(s.read().ledger().samples, 1, "a changed reply is no longer the observed one");
+});
+
 test("a quarantined input does not erase independently plausible signed output; bogus output stays isolated", () => {
 	for (const model of [google, route]) {
 		for (const r of [3000, 120000]) {

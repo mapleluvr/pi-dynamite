@@ -25,6 +25,8 @@ $launch = 'D:\path\to\pi-dynamite\scripts\Start-Pakka.ps1'
 
 用 `/ctx-info` 看已应用区、排队项、当前估算和 Cut。平时让 Agent 继续工作，保留重要证据；参考 [Memory Skill](../skills/dynamite-memory/SKILL.md)。例如代码已写入，脚本只需保留返回的 ID，可编辑相应 Tool Pair；已消费的结果可以直接排队。低位时排队项仍会显示在上下文中。需要立刻落实**已就绪**的编辑才用 `/ctx-flush`。重开后按来源标识用 `ctx_search` 查找，再用 `ctx_expand` 按预算读原文。旧回执中的建议只对当时有效。
 
+需要留交接时，Agent 可以用 `ctx_write({key:"handoff",text:"任务已派发，先核对 #25 和现场状态"})`，用同一 key 更新待应用草稿。用 `/dynamite` → **Changes** 阅读或撤回指定版本。下一次有实际变更的整理会带入笔记。回到 **Session → Working history** 核对最新用户原话、失败脚本中的成功调用与阶段结论；核实当前进程后再决定是否重试。可用 `/ctx-check --full` 查完整路由与预算，各命令用 `--help` 本地查看用法。
+
 初值为 200,000 tokens 的日常目标，普通回落建议约 133,333，保护最近 6 Steps 或 16,000 tokens 中较大的范围。目录窗口为 272,000 时，本地输入上限配置为 267,904，发送前检查按每张图 8,192 预留。工作水位使用 Dynamite 的动态占用估计，支持的图片按像素尺寸估算。校准随日常请求自动进行，Pi 的占用读数保留作诊断。这些数值描述本地使用策略；真实计费、推理和图片消耗以所用路由为准。
 
 ## 遇到暂停
@@ -38,4 +40,4 @@ $launch = 'D:\path\to\pi-dynamite\scripts\Start-Pakka.ps1'
 | 当前输入、保护尾部或不可计量的内容已不容纳 | 缩短输入、核对路由和容量配置，或另开新 Session 并使用交接文档。切勿靠清库或删除原文腾空间。 |
 | 占用、截断的旧日志、身份漂移、缺库或未知提交 | 先停止该 Session 的其他 writer。保全原始 Session、整个 profile 及其 SQLite 配套文件。检查原操作回执；不要删除 `.owner`、截掉坏行、重复发送业务操作或重置 profile。 |
 
-此版只接管当前 Pi 路径和完整历史的两种受支持协议。进入旧 Session 的 Gate 不会迁移 Magic Context 的存储，也没有自动生成 P1 的转换向导。试用入口只续接本目录自己的 Session。要退出试用，结束试用进程，沿用原入口和原 Session 即可；保留两边的独立数据。详见[发送与接管](ctx-runtime-model.md#final-admission-and-takeover)。
+支持的协议与历史转换条件见[运行模型](ctx-runtime-model.md#changing-protocols)。旧 Session 接管沿用 Pi 历史，Magic Context 自有的存储仍单独保留。试用入口只续接本目录自己的 Session。要退出试用，结束试用进程，沿用原入口和原 Session 即可；保留两边的独立数据。详见[发送与接管](ctx-runtime-model.md#final-admission-and-takeover)。

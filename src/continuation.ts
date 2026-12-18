@@ -1,3 +1,4 @@
+import { localCommand } from "./command.ts";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { routeKey } from "./feedback.ts";
@@ -154,7 +155,7 @@ export function registerContinuations(
 			return hold?.code === "ENCODER" && suffix(ctx.sessionManager.getBranch(), hold)?.length === 0;
 		},
 	);
-	function check(ctx: ExtensionContext, explicit = false, offer = false) {
+	function check(ctx: ExtensionContext, explicit = false, offer = false, full = false) {
 		const config = runtime.config(view(ctx));
 		const route = activeRoute(ctx);
 		const budget = explicit && config.enabled && route && runtime.outputReport(view(ctx));
@@ -165,7 +166,11 @@ export function registerContinuations(
 			if (config.enabled && route) {
 				const p = routePolicy(config, route, runtime.agentDir);
 				const text = routeDetails(route, p, ctx.ui.theme);
-				if (explicit) report(ctx, [summary(ctx), text, budget, workers?.()].filter(Boolean).join("\n"));
+				if (explicit) {
+					const task = summary(ctx);
+					const details = task && !full ? ["/ctx-check --full · Route and budget"] : [text, budget, workers?.()];
+					report(ctx, [...details, task].filter(Boolean).join("\n"));
+				}
 				else if (
 					text !== prior &&
 					(p.block || p.issue === "checksum mismatch" || p.issue === "encoder unavailable")
@@ -189,9 +194,9 @@ export function registerContinuations(
 			);
 		prior = text;
 	}
-	pi.registerCommand("ctx-check", {
+	localCommand(pi, "ctx-check", {
 		description: "Inspect current route, accounting and pending request locally (no generation)",
-		handler: async (_, ctx) => check(ctx, true),
+		handler: async (args, ctx) => check(ctx, true, false, args === "--full"),
 	});
 	pi.on("session_start", (_, ctx) => {
 		check(ctx, false, true);
@@ -222,7 +227,7 @@ export function registerContinuations(
 	pi.on("input", (_, ctx) => {
 		if (!acceptsInput(ctx)) return { action: "handled" };
 	});
-	pi.registerCommand("ctx-takeover", {
+	localCommand(pi, "ctx-takeover", {
 		description: "Authorize one local cut on this branch (no generation): /ctx-takeover cut",
 		handler: async (args, ctx) => {
 			if (args.trim() !== "cut") {
@@ -262,7 +267,7 @@ export function registerContinuations(
 		return { host, config, hold };
 	}
 
-	pi.registerCommand("ctx-cancel", {
+	localCommand(pi, "ctx-cancel", {
 		description: "Withdraw the pending task; keep history and completed effects",
 		handler: async (args, ctx) => {
 			const current = task(args, ctx);
@@ -293,7 +298,7 @@ export function registerContinuations(
 		},
 	});
 
-	pi.registerCommand("ctx-continue", {
+	localCommand(pi, "ctx-continue", {
 		description: "Continue the blocked request once without resubmitting your task",
 		handler: async (args, ctx) => {
 			const current = task(args, ctx);
