@@ -14,6 +14,7 @@ import { existsSync } from "node:fs";
 import { adopt, replacement, type Replacement } from "./replacement.ts";
 import { SessionJournal, journalPath, previewJournal, inspectJournal, digest } from "./journal.ts";
 import { AdmissionError, admitRequest, type Route } from "./admission.ts";
+import { budgetAdvice, budgetReport, canInferInput, outputBudget, type OutputBudget } from "./output-budget.ts";
 import { capacityReport, type OutputFit } from "./provider-capacity.ts";
 import { object } from "./transcript.ts";
 import type { Admission, CleanupLanding, CutRecord, PauseRecord } from "./store.ts";
@@ -23,6 +24,7 @@ import type { PairSubmission } from "./vendor/tool-pairs.js";
 import { pairView, pairProjection, planMarks, entryTarget, type QueueResult } from "./reduction.ts";
 import { rawContextText } from "./vendor/context-retrieval.js";
 import { materialEvidence, materialRows, resultIds, type MaterialRow } from "./material-review.ts";
+import { inventory, needsReview, phaseHint, phases, type Phase, type Remaining } from "./maintenance.ts";
 import { signedGoogleStep } from "./google-reasoning.ts";
 import { signedGptStep } from "./reasoning.ts";
 import { cleanupReview, createRequestPlanner } from "./vendor/application-policy.js";
@@ -97,10 +99,12 @@ export type HostBase = {
 export type HostView = {
 	feedbackModel?: FeedbackModel;
 	contextWindow?: number;
+	maxTokens?: number;
 	endpoint?: string;
 	canReduce?: boolean;
 	canCompress?: boolean;
 	feedbackScope?: string;
+	toolDeclarations?: readonly unknown[];
 	session: () => SessionIdentityInput;
 	/** Current host leaf entry id (store anchoring). */
 	leafId: () => string | null;
@@ -157,10 +161,14 @@ type Waiting = NonNullable<QueueItemState["reason"]>;
 /** Read model without messages, provider item IDs or meter callbacks. */
 export type DynamiteStatus = {
 	materials: MaterialRow[];
+	remaining?: Remaining;
+	output?: OutputBudget;
+	phases: Phase[];
 	occupancy?: { tokens: number; percent?: number; contextWindow?: number; state: string; radius?: number };
 	meter: Pick<Reading, "signedTokens" | "foreignSteps" | "reported" | "accepted" | "gain" | "lastReview" |
-		"imageBudget" | "possibleReasoningDrop" | "material" | "fixed"> & ReturnType<Reading["composition"]> & {
+		"imageBudget" | "possibleReasoningDrop" | "material" | "fixed" | "toolTokens"> & ReturnType<Reading["composition"]> & {
 		text: string;
+		toolBasis?: "wire" | "loadout";
 		removed?: { items: number; partial: number; tail: number };
 	};
 	changes: {
@@ -226,6 +234,7 @@ export class DynamiteRuntime {
 	private delivery?: {
 		snapshot: Snapshot;
 		projected: ProjectionOutcome;
+		residentTokens: number;
 		prepareMeter: ReturnType<ReturnType<typeof occupancy>["prepare"]>;
 		replay?: ReturnType<typeof sizingFor>["replay"];
 		legacyTagsThrough: string | null;
@@ -251,6 +260,7 @@ export class DynamiteRuntime {
 		]);
 	}
 	private prepared?: Admission;
+	private budgetWarning?: string;
 
 	private storage(session: SessionIdentityInput) {
 		if (this.base.storage !== "sqlite") return undefined;
@@ -356,9 +366,20 @@ export class DynamiteRuntime {
 			tokens: result.tokens,
 			endpointHash,
 			outputLimit: fit?.value ?? result.outputLimit,
+			budget: { window: route.contextWindow, max: route.maxTokens, fitted: fit ? true : undefined,
+				projected: result.cut ? undefined : delivery.residentTokens },
 			route: routeKey(route),
 		});
 		this.completeMeter = complete;
+		if (this.journal && !result.cut && !fit && canInferInput(route.api, route.contextWindow, route.maxTokens, result.outputLimit)) {
+			const output = outputBudget(this.journal.records, snapshot.byId, snapshot.leafId, view);
+			if (output && (output.signal === "capacity" || output.signal === "mismatch")) {
+				const key = JSON.stringify([snapshot.path, routeKey(route), endpointHash, output.signal]);
+				if (key !== this.budgetWarning)
+					this.notifyThrottled(view, budgetAdvice(output) + " See /ctx-check.", "warning");
+				this.budgetWarning = key;
+			} else this.budgetWarning = undefined;
+		} else this.budgetWarning = undefined;
 		if (result.cut) {
 			this.planner = createRequestPlanner();
 			this.feedback = createStepFeedback();
@@ -370,7 +391,7 @@ export class DynamiteRuntime {
 		return result.payload;
 	}
 
-	requestPrepared(view: HostView, cut?: CutRecord, metric?: Pick<Admission, "tokens" | "route" | "outputLimit" | "endpointHash">) {
+	requestPrepared(view: HostView, cut?: CutRecord, metric?: Pick<Admission, "tokens" | "route" | "outputLimit" | "endpointHash" | "budget">) {
 		if (!this.delivery) throw Error("Missing aligned request; reopen the Session and retry");
 		const { snapshot, added, remove, version, source, staged, start } = this.delivery;
 		if (
@@ -700,6 +721,22 @@ export class DynamiteRuntime {
 			if (changed) prior.delete(entryId);
 		}
 		const { hints, added } = stableHints(current.visible, proposed, hidden, prior);
+		// Attach only to a newly admitted, ordinary review carrier. Reuse the
+		// shared cadence and freeze the complete header in the same transaction.
+		if (remind && view.canCompress && needsReview(cleanup) && !this.inFlight.has(current.path)) {
+			const carrier = added.find(row => row.hint.includes("[review ") && projected.toolSlots.has(row.entryId));
+			if (carrier) {
+				const remaining = projected === first ? after : projected;
+				const size = projected === first ? preview : residentTokens;
+				const options = phases(current, inventory(current, remaining, reading, size), cleanup);
+				const hint = phaseHint(options, config.showTokenHints !== false, size, cleanup.phase, prior);
+				if (hint) {
+					// A tiny individual pick can coexist with a very large gap.
+					carrier.hint = carrier.hint.replace("[review ", hint + " [review ");
+					hints.set(carrier.entryId, carrier.hint);
+				}
+			}
+		}
 		const remove = [...current.state.prefix.keys()].filter((id) => !prior.has(id));
 		// Apply hints to the aligned request slots without a second full projection.
 		for (const [entryId, slot] of projected.toolSlots) {
@@ -711,6 +748,7 @@ export class DynamiteRuntime {
 		this.delivery = {
 			snapshot: current,
 			projected,
+			residentTokens,
 			replay: reading.sizing.replay,
 			prepareMeter: reading.prepare(projected.messages, review, range && {
 				trigger: range.trigger, goal: range.goal, before: reading.tokens,
@@ -1248,6 +1286,19 @@ export class DynamiteRuntime {
 			if (review && review.phase !== "normal") lines.push("cleanup review: " + review.phase +
 				" · net ready " + format(review.ready) + " · remaining ~" + format(review.remaining));
 		}
+		if (status.output) lines.push(budgetReport(status.output)!);
+		if (status.remaining) {
+			const { parts, tokens, adjustment } = status.remaining;
+			lines.push("remaining after ready ~" + tokens + " · " +
+				Object.entries(parts).map(([name, n]) => name + " ~" + n).join(" · ") +
+				" · fixed ~" + m.fixed + " · calibration " + adjustment);
+			const { toolTokens, toolBasis } = status.meter;
+			if (toolTokens !== undefined) lines.push("tool declarations within fixed ~" + toolTokens +
+				" (" + toolBasis + ") · system and other overhead ~" + (m.fixed - toolTokens));
+			for (const phase of status.phases)
+				lines.push("phase review " + phase.tags + ": ~" + phase.tokens + " material before summary · " +
+					phase.summaries + " summaries · inspect completion before ctx_compress");
+		}
 		const landing = status.changes.landing;
 		if (landing) lines.push("last cleanup: trigger " + landing.trigger.toLocaleString("en-US") +
 			" · goal " + landing.goal.toLocaleString("en-US") + " · projected ~" + landing.before + " → ~" + landing.projected);
@@ -1329,6 +1380,12 @@ export class DynamiteRuntime {
 		return lines.join("\n");
 	}
 
+	outputReport(view: HostView) {
+		const records = this.inspectionJournal(view.session())?.records;
+		if (!records?.length) return;
+		return budgetReport(outputBudget(records, new Map(view.fileEntries().map(e => [e.id, e])), view.leafId(), view));
+	}
+
 	status(view: HostView, config = this.config(view)): DynamiteStatus {
 		// Detach nested evidence (notably the previous prefix review) from the live journal.
 		return structuredClone(this.inspect(view, config).status);
@@ -1379,10 +1436,19 @@ export class DynamiteRuntime {
 				digest([this.source(snapshot, config), meter.sizing.scope, view.feedbackScope,
 					journal?.version, snapshot.state.pending, snapshot.state.applied]))
 			: [];
+		const stock = config.enabled && first.aligned && after.aligned
+			? inventory(snapshot, after, meter, changes.preview ?? tokens) : undefined;
+		const loadout = !meter.wireFixed && view.toolDeclarations && view.feedbackScope !== undefined
+			? Math.min(fixed, meter.sizing.count(JSON.stringify(view.toolDeclarations))) : undefined;
 		const status: DynamiteStatus = {
 			materials,
+			remaining: stock?.remaining,
+			output: journal && outputBudget(journal.records, snapshot.byId, snapshot.leafId, view),
+			phases: stock && view.canCompress && view.canReduce !== false && config.reviewTools !== false && !this.inFlight.has(snapshot.path)
+				? phases(snapshot, stock, cleanupReview(policyRange(config, contextWindow), tokens, tokens - stock.remaining.tokens)) : [],
 			meter: {
-				...meter.composition(),
+				...meter.composition(), toolTokens: meter.toolTokens ?? loadout,
+				toolBasis: meter.toolTokens !== undefined ? "wire" : loadout !== undefined ? "loadout" : undefined,
 				text: meter.sizing.profile.issue === "asset missing" ? "Estimate · /ctx-tokenizer" : meter.sizing.profile.status,
 				signedTokens, foreignSteps, reported, accepted, gain, lastReview, imageBudget, possibleReasoningDrop, material, fixed,
 				removed: retention && { items: retention.removed, partial: retention.partial, tail: retention.tail },

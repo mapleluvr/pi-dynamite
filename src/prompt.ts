@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { DynamiteConfig } from "./config.ts";
 import type { DynamiteStatus } from "./runtime.ts";
+import { budgetLabel } from "./output-budget.ts";
 import { sessionView } from "./workbench.ts";
 
 export type Palette = Pick<ExtensionContext["ui"]["theme"], "fg">;
@@ -27,6 +28,7 @@ export function contextSummary(
 	if (attention) rows.push(["Request", attention]);
 	rows.push(["Trigger", v.target], ["Goal", v.goal]);
 	if (config.enabled) {
+		if (status.output) rows.push(["Last limit", budgetLabel(status.output)]);
 		rows.push(["Reduce", v.pending]);
 		if (v.more) rows.push(["Also ready", v.more]);
 		if (v.preview) rows.push(["If applied", v.preview]);

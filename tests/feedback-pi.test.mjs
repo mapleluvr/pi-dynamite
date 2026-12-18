@@ -18,6 +18,9 @@ test("Pi: a separately loaded plugin executes once, then its spent call is folde
 test("Pi: eligible old evidence and current pressure share one review in the outgoing request", () =>
   run(false, true));
 
+test("Pi: a phase option shares the pressure review only when ctx_compress is available", () =>
+  run(false, "phase"));
+
 test("Pi: pair replacement, restart, search-to-expand and direct field read preserve the plugin result", () =>
   run(true, false, true));
 
@@ -217,7 +220,7 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
     `,
       );
     const file = (path) => fileURLToPath(new URL("../" + path, import.meta.url));
-    let entry = process.env.DY_TEST_PACKAGE && edit === "remaining"
+    let entry = process.env.DY_TEST_PACKAGE && (edit === "remaining" || pressure === "phase")
       ? join(process.env.DY_TEST_PACKAGE, "index.ts") : file("index.ts");
     if (scoped) {
       const wrapper = join(cwd, "scoped.ts");
@@ -253,7 +256,7 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
             ? "read,ctx_reduce,graph_form,ctx_search,ctx_expand,ctx_compress"
             : plugin
               ? "read,ctx_reduce,graph_form"
-              : "read,ctx_reduce",
+              : pressure === "phase" ? "read,ctx_reduce,ctx_compress" : "read,ctx_reduce",
           "--model",
           "localtest/probe",
           "--session",
@@ -369,7 +372,8 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
       assert.doesNotMatch(original, /completed tools|args #2|assistant #2 output|review group/);
       return;
     }
-    assert.deepEqual(requests[0].tools.map((t) => t.function.name).sort(), ["ctx_reduce", "read"]);
+    assert.deepEqual(requests[0].tools.map((t) => t.function.name).sort(),
+      pressure === "phase" ? ["ctx_compress", "ctx_reduce", "read"] : ["ctx_reduce", "read"]);
     assert.match(results[1][0].slice(0, 200), /\[#3\] \[call #2\] \[text 9001 tok\]/);
     assert.doesNotMatch(results[1][0].slice(0, 200), /review/);
     assert.equal(results[2][0], results[1][0]);
@@ -378,7 +382,9 @@ async function run(plugin, pressure = false, edit = false, scoped = false, targe
       assert.doesNotMatch(results[2].join(""), /\[review /);
       assert.equal((results[3].join("").match(/\[review /g) ?? []).length, 1);
       assert.match(results[3][2], /review #3: critical cleanup;.*trigger 15000, goal 9000.*still seek ~[1-9].*ctx_reduce/);
-      assert.doesNotMatch(original, /\[review #3:/);
+      if (pressure === "phase") assert.match(results[3][2], /\[phase review critical; ctx_compress tags #2-3;.*before summary/);
+      else assert.doesNotMatch(results[3][2], /phase review/);
+      assert.doesNotMatch(original, /\[review #3:|\[phase review/);
       return;
     }
     assert.match(results[3][2], /queued 1 item.*protected/);

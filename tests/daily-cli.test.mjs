@@ -1153,9 +1153,16 @@ test("Pi lifecycle: mark a small pair, fold, summarize, reopen and use the origi
 	await pi.prompt("Finished reading");
 	await pi.prompt("/ctx-reduce #2-3", "queued");
 	await pi.prompt("/ctx-flush", "applied");
+	const beforeCheck = f.journal().length;
+	await pi.prompt("/ctx-check", "usage after cleanup: waiting");
+	assert.equal(f.journal().length, beforeCheck);
 	await pi.prompt("Record the finished phase");
 	assert.equal(f.rows.length, 5, JSON.stringify(pi.notices));
 	assert(f.rows[3].folded && !f.rows[3].result);
+	await pi.prompt("/ctx-check", "output budget (sent)");
+	assert.match(pi.notices.at(-1), /usage after cleanup: (confirmed|reported)/);
+	await pi.prompt("/ctx-info --full", "tool declarations within fixed");
+	assert.match(pi.notices.at(-1), /remaining after ready.*records/);
 	const receipt = f.entries().find(e => e.message?.toolName === "ctx_compress").message;
 	assert.equal(JSON.parse(receipt.content[0].text).state, "queued");
 	await pi.prompt("/ctx-flush", "committed");

@@ -169,6 +169,8 @@ export type Admission = Anchored & {
 	route?: string;
 	endpointHash?: string;
 	outputLimit?: number;
+	/** Matched working projection at preparation. Never used for enforcement. */
+	budget?: { window: number; max: number; projected?: number; fitted?: boolean };
 	reportedInput?: number;
 	reportedWindow?: number;
 	/** Derived evidence only; raw capacity counters above remain unchanged. */
