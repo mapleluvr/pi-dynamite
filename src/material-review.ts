@@ -22,7 +22,6 @@ export function materialEvidence(snapshot: Snapshot, projection: ProjectionOutco
 	const queued = new Set(state.pending.flatMap(t => t.kind === "message" ? [t.entryId] : []));
 	const results = new Set([...resultIds(snapshot)].filter(id => omitted.has(id) || queued.has(id)));
 	const steps = new Map<string, StepMaterial>();
-	const reasoningSteps = new Set<string>();
 	for (const [i, m] of projection.messages.entries()) {
 		if (m.role !== "assistant" || m.stopReason !== "toolUse" || !Array.isArray(m.content)) continue;
 		const id = projection.owners[i]?.[0];
@@ -30,10 +29,9 @@ export function materialEvidence(snapshot: Snapshot, projection: ProjectionOutco
 		const cost = meter.stepCost(m);
 		const selective = !!cost.reasoning && !!view.feedbackModel && native(m, view.feedbackModel) &&
 			(signedGoogleStep(m) || (!!snapshot.selective && signedGptStep(m)));
-		if (cost.reasoning) reasoningSteps.add(id);
 		steps.set(id, { ...cost, selective, pair: view.canCompress === true });
 	}
-	return { steps, reasoningSteps, results, omitted, queued };
+	return { steps, results, omitted, queued };
 }
 
 export type MaterialRow = {
@@ -52,10 +50,10 @@ export type MaterialRow = {
 };
 
 /** Only show actions which would produce a new source-bound group proof.
- * Use the same planner for byte floors, compact signed steps and native identity. */
+ * Use the same planner as explicit marks for all sizes. */
 export function materialRows(s: Snapshot, evidence: ReturnType<typeof materialEvidence>,
 	unavailable: ReadonlySet<string>, basis: string): MaterialRow[] {
-	const { steps, reasoningSteps, queued, omitted, results } = evidence;
+	const { steps, queued, omitted, results } = evidence;
 	const pendingReasoning = new Set(s.state.pending.flatMap(t => t.kind === "reasoning" ? [t.entryId] : []));
 	const candidates = [...toolGroups(s.alignmentEntries)].flatMap(g => {
 		const members = s.alignmentEntries.slice(g.start, g.start + 1 + g.order.length);
@@ -67,7 +65,7 @@ export function materialRows(s: Snapshot, evidence: ReturnType<typeof materialEv
 	});
 	const receipt = planMarks(candidates.map(({ id }) => ({
 		label: id, target: { kind: "message", entryId: id },
-	})), [], s, reasoningSteps);
+	})), [], s);
 	const eligible = new Set(receipt.accepted.flatMap(({ target }) =>
 		target.kind === "message" && target.callGroup ? [target.entryId] : []));
 	return candidates.filter(c => eligible.has(c.id)).map(({ members, cost, tools }) => {

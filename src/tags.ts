@@ -73,8 +73,9 @@ function parseFragment(fragment: string, targets: TagTarget[]): boolean {
  * Parses a comma/space separated tag list. Fragments are separated by commas,
  * semicolons or whitespace so both `/ctx-reduce 3-5,8` and `3 5 Compaction:2`
  * work. Duplicates collapse; ordering follows first appearance.
+ * Optional endpoints distinguish explicit targets from range interiors.
  */
-export function parseTags(input: string): ParsedTags {
+export function parseTags(input: string, endpoints?: Set<number>): ParsedTags {
 	const targets: TagTarget[] = [];
 	const invalid: string[] = [];
 	const seen = new Set<string>();
@@ -93,6 +94,8 @@ export function parseTags(input: string): ParsedTags {
 			invalid.push(fragment);
 			continue;
 		}
+		if (endpoints) for (const t of [parsed[0], parsed.at(-1)])
+			if (t?.kind === "message") endpoints.add(t.ordinal);
 		for (const target of parsed) {
 			const key = formatTarget(target);
 			if (seen.has(key)) continue;

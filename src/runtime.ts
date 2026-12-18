@@ -733,10 +733,10 @@ export class DynamiteRuntime {
 
 	private readonly reads = new PiReader();
 
-	reader(view: HostView, search?: { cursor?: string; includeResident?: boolean }) {
+	reader(view: HostView) {
 		const config = this.config(view);
 		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
-		return this.reads.open(this.snapshot(view, config), view, config, search);
+		return this.reads.open(this.snapshot(view, config), view, config);
 	}
 
 	public pairChange(input: PairSubmission | { id: string }, view: HostView) {
@@ -848,16 +848,7 @@ export class DynamiteRuntime {
 			else rejected.push({ label, reason: "unknown compaction block" });
 		}
 
-		let reasoningSteps: Set<string> | undefined;
-		if (candidates.some(({ target: t }) => t.kind === "message" &&
-			snapshot.byId.get(t.entryId)?.message?.role === "assistant")) {
-			const switched = !!modelTransition(snapshot.state.lastAdmission, view.feedbackModel)?.switched;
-			const projected = this.projectOnce(snapshot, snapshot.alignmentEntries.flatMap(e => e.messages),
-				this.legacyDisplay(snapshot, switched).legacy);
-			const meter = this.measure(snapshot, view, config, projected);
-			reasoningSteps = materialEvidence(snapshot, projected, meter, view).reasoningSteps;
-		}
-		const receipt = planMarks(candidates, rejected, snapshot, reasoningSteps);
+		const receipt = planMarks(candidates, rejected, snapshot);
 		const { accepted } = receipt;
 		if (accepted.length > 0) {
 			const record: ReduceRecord = {

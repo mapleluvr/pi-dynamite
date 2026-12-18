@@ -11,10 +11,12 @@ import { pairProjection } from "./reduction.ts";
 import {
 	createContextIndex,
 	createContextReader,
+	expandContext,
+	type ContextRead,
+	type ContextSearch,
 	rawContextText,
 	type ContextDocument,
 	type ContextIndex,
-	type ContextSearch,
 } from "./vendor/context-retrieval.js";
 
 const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
@@ -28,14 +30,7 @@ export class PiReader {
 		this.active = undefined;
 	}
 
-	open(
-		snapshot: Snapshot,
-		view: HostView,
-		config: DynamiteConfig,
-		search?: Pick<ContextSearch, "cursor" | "includeResident">,
-	) {
-		const { byId, leafId, ordinals, state } = snapshot;
-		const scope = JSON.stringify([snapshot.identity.sessionId, snapshot.path]);
+	private indexFor(scope: string) {
 		if (this.active?.scope !== scope) {
 			this.close();
 			const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -47,60 +42,79 @@ export class PiReader {
 				throw error;
 			}
 		}
+		return this.active.index;
+	}
+
+	open(snapshot: Snapshot, view: HostView, config: DynamiteConfig) {
+		const { byId, leafId, ordinals, state } = snapshot;
+		const scope = JSON.stringify([snapshot.identity.sessionId, snapshot.path]);
 		const onPath = ancestorIds(byId, leafId);
 		const entries = [...byId.values()]
-			.filter((e) => onPath.has(e.id) && ordinals.has(e.id))
-			.map((e) => ({ entryId: e.id, ordinal: ordinals.get(e.id), messages: view.toMessages(e) }));
-		const projection = projectionState(snapshot);
-		const { applied: current } = selectAppliedBlocks(
-			projection.committedBlocks,
-			snapshot.visible,
-			snapshot.visibleIds,
-			snapshot.protectedIds,
-			snapshot.boundaryIds,
-		);
-		const applied = new Set(current.map((b) => b.blockId));
-		const hidden = new Set(state.applied.flatMap((t) => (t.kind === "message" ? [t.entryId] : [])));
-		const omitted = projection.reducedBlocks;
-		for (const r of pairProjection(snapshot).ranges) for (const id of r.sourceEntryIds) hidden.add(id);
-		const blocks: ContextDocument[] = [];
-		for (const b of state.blocks.values()) {
-			if (!b.originalBlockIds.every((id) => onPath.has(id))) continue;
-			if (applied.has(b.blockId)) for (const id of b.originalBlockIds) hidden.add(id);
-			blocks.push({
-				id: "block:" + b.blockId,
-				version: digest([scope, b]),
-				kind: "p1",
-				text: b.text,
-				sourceEntryIds: b.originalBlockIds,
-				resident: applied.has(b.blockId) && !omitted.has(b.blockId),
-			});
-		}
-		const documents: ContextDocument[] = entries.map((e) => ({
+			.filter(e => onPath.has(e.id) && ordinals.has(e.id))
+			.map(e => ({ entryId: e.id, ordinal: ordinals.get(e.id), messages: view.toMessages(e) }));
+		const blocks = [...state.blocks.values()].filter(b => b.originalBlockIds.every(id => onPath.has(id)));
+		const { countText, empirical } = feedbackFor(config, view.feedbackModel, snapshot.identity.agentDir);
+		// Count the same JSON envelope that will be returned by an empirical tokenizer.
+		const count = empirical && countText
+			? (json: string) => countText(JSON.stringify({ ...JSON.parse(json), estimated: true })) : countText;
+		const measured = <T extends object>(page: T) => empirical ? { ...page, estimated: true } : page;
+		const raw = (e: typeof entries[number]) => ({
 			id: "entry:" + e.entryId,
 			version: digest([scope, e.entryId, e.messages]),
-			kind: "raw",
-			sourceEntryIds: [e.entryId],
 			text: e.messages.map(rawContextText).join("\n"),
-			role: e.messages[0]?.role,
-			resident: snapshot.visibleIds.has(e.entryId) && !hidden.has(e.entryId),
-		}));
-		documents.push(...blocks);
-		const revision = digest(documents.map((d) => [d.id, d.version, d.resident]));
-		const data = { scope, revision, documents, complete: true };
-		this.active.index.synchronize(data, {
-			continuation: !!search?.cursor,
-			filterResident: search?.includeResident === false,
 		});
-		const { countText, empirical } = feedbackFor(config, view.feedbackModel, snapshot.identity.agentDir);
-		if (!empirical || !countText) return createContextReader(this.active.index, data, entries, countText);
-		// The shared reader infers "exact" from a supplied encoder. Size the
-		// actual JSON envelope, including the estimate flag, during pagination.
-		const reader = createContextReader(this.active.index, data, entries,
-			json => countText(JSON.stringify({ ...JSON.parse(json), estimated: true })));
+		const summary = (b: typeof blocks[number]) => ({
+			id: "block:" + b.blockId, version: digest([scope, b]), text: b.text,
+		});
+
+		// Resolve an address against the same on-path entries as search. Render
+		// and hash only its document, without opening the search database.
+		const document = (id: string) => {
+			if (id.startsWith("entry:")) {
+				const entry = entries.find(e => e.entryId === id.slice(6));
+				return entry && raw(entry);
+			}
+			const block = blocks.find(b => "block:" + b.blockId === id);
+			return block && summary(block);
+		};
+		const search = (input: Omit<ContextSearch, "scope">) => {
+			const projection = projectionState(snapshot);
+			const { applied: current } = selectAppliedBlocks(
+				projection.committedBlocks,
+				snapshot.visible,
+				snapshot.visibleIds,
+				snapshot.protectedIds,
+				snapshot.boundaryIds,
+			);
+			const applied = new Set(current.map((b) => b.blockId));
+			const hidden = new Set(state.applied.flatMap((t) => (t.kind === "message" ? [t.entryId] : [])));
+			const omitted = projection.reducedBlocks;
+			for (const r of pairProjection(snapshot).ranges) for (const id of r.sourceEntryIds) hidden.add(id);
+			const documents: ContextDocument[] = [];
+			for (const b of blocks) {
+				if (applied.has(b.blockId)) for (const id of b.originalBlockIds) hidden.add(id);
+			}
+			for (const e of entries) documents.push({
+				...raw(e), kind: "raw", sourceEntryIds: [e.entryId], role: e.messages[0]?.role,
+				resident: snapshot.visibleIds.has(e.entryId) && !hidden.has(e.entryId),
+			});
+			for (const b of blocks) documents.push({
+				...summary(b), kind: "p1", sourceEntryIds: b.originalBlockIds,
+				resident: applied.has(b.blockId) && !omitted.has(b.blockId),
+			});
+			const revision = digest(documents.map(d => [d.id, d.version, d.resident]));
+			// Keep complete membership in the journal. A long phase can have thousands of sources.
+			const data = { scope, revision, documents, complete: true, sourceRefLimit: 4 };
+			const index = this.indexFor(scope);
+			index.synchronize(data, {
+				continuation: !!input.cursor,
+				filterResident: input.includeResident === false,
+			});
+			return measured(createContextReader(index, data, entries, count).search(input));
+		};
 		return {
-			expand: (input: Parameters<typeof reader.expand>[0]) => ({ ...reader.expand(input), estimated: true }),
-			search: (input: Parameters<typeof reader.search>[0]) => ({ ...reader.search(input), estimated: true }),
+			expand: (input: ContextRead) => measured(expandContext(input, { scope, entries, document }, count)),
+			search,
 		};
 	}
 }

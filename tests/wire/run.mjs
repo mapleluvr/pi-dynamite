@@ -20,6 +20,9 @@ function observer(api, review, opts) {
 		const items = (body.messages ?? body.input).filter(
 			(x) => x.role === "tool" || x.type === "function_call_output",
 		);
+		const calls = (body.messages ?? body.input).flatMap(x =>
+			x.type === "function_call" ? [x.call_id] : (x.tool_calls ?? []).map(c => c.id));
+		assert.deepEqual(calls.sort(), items.map(x => x.tool_call_id ?? x.call_id).sort());
 		const results = items
 			.map((x) => x.content ?? x.output)
 			.map((x) => (typeof x === "string" ? x : x.map((v) => v.text).join("")));
@@ -57,6 +60,8 @@ function observer(api, review, opts) {
 			source: text.includes("start-of-evidence-1!"),
 			omitted: text.includes("[#3 omitted]"),
 			linked: text.includes("[#3 omitted] [call #2]"),
+			folded: (body.messages ?? body.input).filter(x =>
+				x.role === "user" && JSON.stringify(x.content).includes("[completed tools #2: 1:read -> #3;")).length,
 			inventedSpeech: (body.messages ?? body.input).some(
 				(x) => x.role === "assistant" && JSON.stringify(x.content ?? "").includes("[#2 omitted]"),
 			),
@@ -81,7 +86,7 @@ export async function run({
 	ttl = Infinity,
 }) {
 	const actions = Array.from({ length: steps }, (_, i) =>
-		reduce && i === 3 ? ["ctx_reduce", { tags: "#2-3" }] : ["read", { path: "material-" + (i + 1) + ".txt" }],
+		reduce && i === 3 ? ["ctx_reduce", { tags: reduce === "result" ? "#3" : "#2-3" }] : ["read", { path: "material-" + (i + 1) + ".txt" }],
 	);
 	// Pi sends cwd even with a custom system prompt. Reuse the PATH, isolate the contents.
 	const cwd = join(rootFixture, "sandbox"),
@@ -184,7 +189,8 @@ export async function run({
 		let hints = 0;
 		for (const [i, r] of rows.entries()) {
 			const u = answers[i].usage;
-			assert.equal(r.results, i);
+			assert.equal(r.results + r.folded, i);
+			if (reduce !== true) assert.equal(r.folded, 0);
 			if (!review || reduce) assert.equal(r.shadowHit, r.hit);
 			assert.deepEqual([u.input, u.cacheRead, u.cacheWrite, u.output], [r.fresh, r.hit, 0, 64]);
 			assert.equal(billedPromptTokens(u), r.total);

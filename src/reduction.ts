@@ -33,11 +33,10 @@ function pairSnapshot(s: Snapshot) {
 export const pairProjection = (s: Snapshot) => projectPairs(pairSnapshot(s));
 export const pairView = (s: Snapshot) => viewPairs(pairSnapshot(s));
 
-export function planMarks(items: Item[], rejected: QueueResult["rejected"], snapshot: Snapshot,
-	reasoningSteps?: ReadonlySet<string>): QueueResult {
+export function planMarks(items: Item[], rejected: QueueResult["rejected"], snapshot: Snapshot): QueueResult {
 	const { state, protectedIds, alignmentEntries } = snapshot;
 	const full = items.flatMap(({ label, target }) => target.kind === "reasoning" ? [] : [{ label, target }]);
-	const receipt: QueueResult = planReduction(full, rejected, wholeMarks(state), protectedIds, alignmentEntries, reasoningSteps);
+	const receipt: QueueResult = planReduction(full, rejected, wholeMarks(state), protectedIds, alignmentEntries);
 	if (full.length === items.length) return receipt;
 	// On a GPT Selective route, #N can leave the native reasoning in
 	// place. Only an explicit Reasoning:N consumes the removal intent.

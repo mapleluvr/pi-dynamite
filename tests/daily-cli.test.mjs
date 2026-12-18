@@ -47,6 +47,9 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 				resultSizes: Array.from(history.matchAll(/\[text (~?\d+) tok\]/g), match => match[1]),
 				layout: body.contents ? "contents" : body.input ? "input" : body.messages ? "messages" : undefined,
 				readResults: history.split("SOURCE_572").length - 1,
+				folded: history.includes("completed tools #2"),
+				phase: history.includes("[Compaction:1]"),
+				merged: history.includes("[Compaction:2]"),
 				callAddresses: (history.match(/\[#\d+\] \[call #\d+\]/g) ?? []).length,
 				bareAddress: /"\[#\d+\] *"/.test(history),
 				copies: history.split("TASK_572").length - 1,
@@ -1120,7 +1123,7 @@ for (const api of [responses, chat, "anthropic-messages", "google-generative-ai"
 		const again = await f.open();
 		await again.prompt("Read the original evidence");
 		assert.equal(f.rows.length, 4, JSON.stringify(again.notices));
-		// This cold reader has bounded indexing. The first page may be pending.
+		// Both cold and repeated reads resolve the tag without advancing search.
 		const pages = f
 			.entries()
 			.filter((e) => e.message?.toolName === "ctx_expand")
@@ -1128,17 +1131,55 @@ for (const api of [responses, chat, "anthropic-messages", "google-generative-ai"
 		assert.equal(pages.length, 2);
 		assert.equal(pages[0].version, pages[1].version);
 		assert(pages.every((p) => p.id === "entry:mx3" && p.tokenCount <= 512));
-		if (!pages[0].text) assert.equal(pages[0].complete, false);
-		assert(pages[1].text.includes("FOSSIL_572"));
+		assert(pages.every(p => p.complete && p.text.includes("FOSSIL_572")));
 		assert(f.rows.every((x) => x.cut && x.foreignTail && x.copies === 1));
 		assert.deepEqual(
 			f.rows.map((x) => x.reread),
-			[false, false, !!pages[0].text, true],
+			[false, false, true, true],
 		);
 		assert(readFileSync(file, "utf8").startsWith(original));
 		await again.close();
 	});
 }
+test("Pi lifecycle: mark a small pair, fold, summarize, reopen and use the original by tag", async t => {
+	const phase = ["ctx_compress", {id:"work", tags:"#1-4", replacementText:"Report saved, source #3."}];
+	const merge = ["ctx_compress", { id:"review", tags:"Compaction:1,#5-6",
+		replacementText:"Report saved and checked. Original: #3." }];
+	const f = await setup(t, responses, [read, undefined, undefined, phase, undefined,
+		["ctx_expand", {tag:3,tokenLimit:512}], undefined, merge, undefined, undefined]);
+	f.profile({}, { protectedTail:{ steps:2, tokens:1 } });
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	await pi.prompt("Finished reading");
+	await pi.prompt("/ctx-reduce #2-3", "queued");
+	await pi.prompt("/ctx-flush", "applied");
+	await pi.prompt("Record the finished phase");
+	assert.equal(f.rows.length, 5, JSON.stringify(pi.notices));
+	assert(f.rows[3].folded && !f.rows[3].result);
+	const receipt = f.entries().find(e => e.message?.toolName === "ctx_compress").message;
+	assert.equal(JSON.parse(receipt.content[0].text).state, "queued");
+	await pi.prompt("/ctx-flush", "committed");
+	await pi.close();
+	const again = await f.open();
+	await again.prompt("Verify the source");
+	assert.equal(f.rows.length, 7, JSON.stringify(again.notices));
+	assert(f.rows[5].phase && !f.rows[5].folded && !f.rows[5].result);
+	assert.equal(f.rows[5].copies, 1);
+	assert(f.rows[6].phase && f.rows[6].result);
+	await again.prompt("Merge the finished stages");
+	const second = f.entries().filter(e => e.message?.toolName === "ctx_compress").at(-1).message;
+	assert.equal(JSON.parse(second.content[0].text).state, "queued");
+	await again.prompt("/ctx-flush", "committed");
+	await again.close();
+	const next = await f.open();
+	await next.prompt("Continue from the review");
+	assert.equal(f.rows.length, 10, JSON.stringify(next.notices));
+	assert(f.rows[9].merged && !f.rows[9].phase && f.rows[9].result);
+	assert.equal(f.rows[9].copies, 1);
+	assert.equal(f.entries().filter(e => e.message?.toolName === "read").length, 1);
+	await next.close();
+});
+
 test("Pi forwards removal diagnostics to the journal and the next reply replaces them", async t => {
 	const f = await setup(t, responses, [read, undefined, undefined], false, [], n => ({
 		total: 20000, hit: 0, output: 64, reasoning: 43,

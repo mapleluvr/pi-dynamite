@@ -18,7 +18,8 @@ test("direct ranges → merge P1 → rewrite → restart → reduce; retain orig
 	const m = edit("merged", "Compaction:1,Compaction:2");
 	flush();
 	assert.equal(m.blockId, 3);
-	assert.doesNotMatch(wire(), /alpha|beta|source-1"/);
+	assert.doesNotMatch(wire(), /alpha|beta|source-2"/);
+	assert.match(wire(), /source-1.*source-3/);
 	assert.match(wire(), /merged/);
 	assert.equal(f.rt.compression({ id: "alpha" }, f.host).state, "superseded");
 	assert.throws(() => edit("stale", "Compaction:1"), /superseded|unavailable/);
@@ -30,7 +31,8 @@ test("direct ranges → merge P1 → rewrite → restart → reduce; retain orig
 	assert.equal(f.rt.reduce([{ kind: "block", blockId: 2 }], "model", f.host).accepted.length, 0);
 	assert.equal(f.rt.reduce([{ kind: "block", blockId: 4 }], "model", f.host).accepted.length, 1);
 	flush();
-	assert.doesNotMatch(wire(), /rewrite|source-1"/);
+	assert.doesNotMatch(wire(), /rewrite|source-2"/);
+	assert.match(wire(), /source-1.*source-3/);
 	assert.deepEqual(f.entries, orig);
 	assert(
 		f.rt

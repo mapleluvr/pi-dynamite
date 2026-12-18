@@ -32,6 +32,8 @@ export type ContextExpand = {
     limit?: number;
 };
 export type ContextHit = Omit<ContextDocument, "text"> & {
+    /** Present when sourceEntryIds and sourceRefs preview the boundaries only. */
+    sourceCount?: number;
     sourceRefs?: {
         entryId: string;
         id: string;
@@ -62,7 +64,7 @@ export type ReadOptions = {
     /** An open ctx_search call contains its own query, not evidence of a prior match. */
     callingDocument?: string;
     /** Include host provenance before measuring the final wire text. */
-    enrich?: (hit: ContextHit) => Pick<ContextHit, "sourceStatus" | "sourceRefs" | "resident">;
+    enrich?: (hit: ContextHit) => Pick<ContextHit, "sourceStatus" | "sourceRefs" | "resident" | "sourceCount"> & Partial<Pick<ContextHit, "sourceEntryIds">>;
 };
 type Measured = {
     tokenCount: number;
@@ -123,7 +125,25 @@ export type ContextRead = Omit<ContextExpand, "scope" | "id" | "version"> & {
     tag?: number;
     key?: string;
 };
-export declare function createContextReader(index: ContextIndex, data: ContextSnapshot, entries: readonly ToolEntry[], countText?: ReadOptions["countText"], sourceScope?: string): {
+/** Resolve one authorized source. Search, its database and the index frontier are independent. */
+export declare function expandContext(input: ContextRead, data: {
+    scope: string;
+    sourceScope?: string;
+    entries: readonly ToolEntry[];
+    document: (id: string) => Pick<ContextDocument, "version" | "text"> | undefined;
+}, countText?: ReadOptions["countText"]): {
+    id: string;
+    version: string;
+    text: string;
+    offset: number;
+    end: number;
+    nextOffset: number | null;
+    complete: boolean;
+    coordinateUnit: "utf16";
+} & Measured;
+export declare function createContextReader(index: ContextIndex, data: ContextSnapshot & {
+    sourceRefLimit?: number;
+}, entries: readonly ToolEntry[], countText?: ReadOptions["countText"], sourceScope?: string): {
     expand: (input: ContextRead) => {
         id: string;
         version: string;

@@ -373,7 +373,7 @@ test("identical call IDs reused on separate steps bind independently, including 
 	assert.deepEqual(saved.contents.flatMap(row => row.parts.flatMap(p => p.thoughtSignature ?? [])), [dummy, dummy]);
 });
 
-test("a small step only gets a reasoning-backed approval while the evidence is current", async t => {
+test("a small step stays reviewable after a switch or reasoning removal; approval stays bound to current evidence", async t => {
 	const { f, m, wire, send } = signedStep(t);
 	Object.assign(m.usage, { input: 2000, cacheRead: 0, cacheWrite: 0 });
 	m.content[2].thoughtSignature = "QUJD".repeat(1250);
@@ -383,13 +383,17 @@ test("a small step only gets a reasoning-backed approval while the evidence is c
 	const item = f.rt.status(f.host).materials.find(x => x.tag === 2);
 	assert(item.selective);
 	const switched = { ...f.host, feedbackModel: { ...f.host.feedbackModel, model: "gemini-4-carbon" } };
-	assert.deepEqual(f.rt.status(switched).materials, []);
+	const foreign = f.rt.status(switched).materials.find(x => x.tag === 2);
+	assert.equal(foreign.reasoning, 0);
+	assert.equal(foreign.selective, false);
 	assert.throws(() => f.rt.queueMaterial(switched, item.key, "group"), /changed/);
 	const q = f.rt.queueMaterial(f.host, item.key, "reasoning");
 	assert.deepEqual(q.accepted.map(i => i.label), ["Reasoning:2"]);
 	assert.deepEqual(f.rt.status(f.host).materials, []);
 	assert(f.rt.flush(f.host).ok);
-	assert.deepEqual(f.rt.status(f.host).materials, []);
+	const spent = f.rt.status(f.host).materials.find(x => x.tag === 2);
+	assert.equal(spent.reasoning, 0);
+	assert.notEqual(spent.key, item.key);
 	const sent = JSON.stringify(send(await wire()).contents);
 	assert.match(sent, /functionCall/);
 	assert.match(sent, /skip_thought_signature_validator/);
