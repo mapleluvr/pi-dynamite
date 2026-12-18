@@ -44,6 +44,7 @@ export type MessageLike = {
 	toolName?: string;
 	isError?: boolean;
 	stopReason?: string;
+	rawStopReason?: string;
 	timestamp?: number;
 	command?: string;
 	output?: string;
