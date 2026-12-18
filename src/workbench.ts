@@ -6,6 +6,7 @@ import {
 	applyPanelChange, panelCategories, workingTargetRow, cleanupGoalRow, PANEL_ABSOLUTE_TOKENS, PANEL_PERCENTAGES,
 	type PanelCategory, type PanelRow,
 } from "./panel.ts";
+import { budgetAdvice, budgetLabel } from "./output-budget.ts";
 import { cleanupReview, type CleanupRange } from "./vendor/application-policy.js";
 import { policyRange, workingTargetLabel, workingTargetTokens } from "./queue.ts";
 import type { DynamiteStatus } from "./runtime.ts";
@@ -171,6 +172,11 @@ function changesPage(status: DynamiteStatus, { net, review }: ReturnType<typeof 
 				"Additional savings to seek. Only queue spent material. This goal never forces removal."),
 		);
 	}
+	for (const phase of status.phases ?? []) {
+		rows.push(info("phase-" + phase.tags, phase.summaries > 1 ? "Review merge" : "Review phase",
+			phase.tags + " · " + estimate(phase.tokens),
+			"Material before a new summary. Overlaps individual reviews. Use ctx_compress only for finished work; keep decisions, open issues and evidence."));
+	}
 	if (changes.readyReasoning) rows.push(info("reasoning", "Of reductions", changes.readyReasoning + " reasoning only",
 		"These edits keep native calls and results. Other reductions can also affect reasoning."));
 	if (changes.protectedPairs) rows.push(info("protectedPairs", "Waiting pairs", changes.protectedPairs + " protected",
@@ -186,6 +192,21 @@ function changesPage(status: DynamiteStatus, { net, review }: ReturnType<typeof 
 		rows.push(action("triggerNow", "Apply ready changes…", "Review the full batch before applying. No model call."));
 	}
 	rows.push(action("reduceMessages", "Queue reduction…", "Mark messages, summaries or signed reasoning by tag."));
+	if (status.remaining) {
+		const { parts, adjustment } = status.remaining;
+		const labels = { protected: "Protected tail", users: "User messages", summaries: "Summaries",
+			records: "History markers", retained: "Marked steps", work: "Other work", other: "Other history" };
+		rows.push(info("remaining", "Remaining", estimate(status.remaining.tokens),
+			changes.preview === undefined ? "No batch ready; same as current occupancy."
+				: "After all ready edits. The subtotals below include each surviving message once."));
+		for (const key of Object.keys(labels) as (keyof typeof parts)[]) {
+			if (parts[key]) rows.push(info("remaining-" + key, labels[key], estimate(parts[key]),
+				key === "retained" ? "Reduced steps still carrying native arguments or reasoning after the batch."
+					: "After all ready edits. Protected messages are counted only in Protected tail. Local estimate before calibration."));
+		}
+		rows.push(info("remaining-fixed", "System & tools", estimate(status.meter.fixed), "Fixed overhead. See Context for tool declaration cost."));
+		if (adjustment) rows.push(info("remaining-adjustment", "Calibration", n(adjustment), "Correction applied once to the local estimate."));
+	}
 	if (changes.last) rows.push(info("trigger", "Last application", changes.last, "Recorded reason on this branch."));
 	const landing = changes.landing;
 	if (landing) rows.push(info("landing", "Last projection", estimate(landing.before) + " → " + estimate(landing.projected),
@@ -211,6 +232,20 @@ function contextPage(status: DynamiteStatus): PanelCategory {
 		info("blocks", "Summaries", blocks.count + " · through step " + blocks.throughStep, "Summary blocks in the active projection."),
 		info("calibration", "Calibration", occupancy?.state ?? "No sample", "Automatic per-route meter. See /ctx-info --full for detailed evidence."),
 	];
+	const b = status.output;
+	if (b) {
+		if (b.trend.length > 1)
+			rows.push(info("trend", "Recent limits", b.trend.map(n).join(" → "), "Last explicit output limits on this route, oldest first."));
+		if (b.cleanup) rows.push(info("usage-refresh", "Usage after cleanup", b.cleanup,
+			"Confirmed: matched, accepted raw sample. Reported: raw reading only. Waiting: no fresh Usage yet."));
+		if (b.implied !== undefined) rows.push(info("implied", "If window-limited",
+			(b.floor ? "≥ " : "~") + n(b.implied), "Input implied by Pi 1.10 on Responses. Explicit caps can give the same limit. Check /ctx-check."));
+	}
+	if (m.toolTokens !== undefined) rows.splice(6, 0,
+		info("declarations", "Tool declarations", estimate(m.toolTokens), m.toolBasis === "wire"
+			? "Within System & tools. Last matching request, including later tool loads."
+			: "Within System & tools. Local Pi loadout estimate, before provider conversion."),
+		info("system", "System & other", estimate(m.fixed - m.toolTokens), "Remaining fixed overhead including system instructions and response options."));
 	if (m.reported !== undefined) rows.push(info("sample", "Last input", n(m.reported) +
 		(m.accepted === undefined ? " · excluded" : " → " + n(m.accepted)), "Raw provider input → value used for calibration. Historical sample."));
 	if (occupancy?.radius !== undefined) rows.push(info("error", "Recent error", "±" + n(occupancy.radius), "Recent errors do not guarantee a bound on the next request."));
@@ -248,6 +283,7 @@ export function workbenchPanel(
 	settings[0].rows.splice(0, 2, ...policy);
 	rows.push(...policy);
 	if (config.enabled) {
+		if (status.output) rows.push(info("output", "Last output limit", budgetLabel(status.output), budgetAdvice(status.output)));
 		rows.push(link("changes", "Reduce queue", v.pending, v.protectedOnly
 			? "No action needed. Waiting for material to leave the protected tail."
 			: "Inspect waiting reasons, preview the batch or apply ready changes."));

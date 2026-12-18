@@ -24,6 +24,8 @@ export type MeterReceipt = {
 	wire: string;
 	reply: string;
 	fixed: number;
+	/** Subset of fixed, measured from tool arrays in the same payload. */
+	toolTokens?: number;
 	calibration: Calibration;
 	gemini?: GeminiCheckpoint;
 	/** Old offsets were learned with a different cost for signed history. */
@@ -37,7 +39,7 @@ export type MeterReceipt = {
 
 // Keep only the signature of the observed reply; the host writes its entry ID
 // after message_end. Two children of one request anchor can be different replies.
-function signature(m: MessageLike) {
+export function signature(m: MessageLike) {
 	return digest([m.provider, m.api, m.model, m.timestamp, m.stopReason, m.content, m.usage]);
 }
 
@@ -70,7 +72,7 @@ type Sizing = {
 };
 
 function overhead(payload: unknown, count: Sizing["count"]) {
-	if (!object(payload)) return { hash: digest([]), tokens: 0 };
+	if (!object(payload)) return { hash: digest([]), tokens: 0, toolTokens: undefined };
 	const keys = [
 		"tools",
 		"tool_choice",
@@ -83,22 +85,30 @@ function overhead(payload: unknown, count: Sizing["count"]) {
 		"toolConfig",
 	];
 	const parts = keys.map((k) => payload[k]);
-	if (object(payload.config)) parts.push(payload.config.systemInstruction, payload.config.tools);
+	const declarations = new Set([keys.indexOf("tools")]);
+	if (object(payload.config)) {
+		parts.push(payload.config.systemInstruction, payload.config.tools);
+		declarations.add(parts.length - 1);
+	}
 	for (const messages of [payload.input, payload.messages]) {
 		if (!Array.isArray(messages)) continue;
 		for (const m of messages) {
 			if (!object(m)) continue;
 			if (m.role === "system" || m.role === "developer") parts.push(m.content);
-			if (m.type === "additional_tools" || m.type === "tool_search_output") parts.push(m.tools);
+			if (m.type === "additional_tools" || m.type === "tool_search_output") {
+				declarations.add(parts.length);
+				parts.push(m.tools);
+			}
 		}
 	}
-	return {
-		hash: digest(parts),
-		tokens: parts.reduce<number>(
-			(sum, p) => sum + (p === undefined ? 0 : count(typeof p === "string" ? p : JSON.stringify(p))),
-			0,
-		),
-	};
+	let tokens = 0, toolTokens = 0;
+	for (const [i, p] of parts.entries()) {
+		if (p === undefined) continue;
+		const size = count(typeof p === "string" ? p : JSON.stringify(p));
+		tokens += size;
+		if (declarations.has(i)) toolTokens += size;
+	}
+	return { hash: digest(parts), tokens, toolTokens };
 }
 
 function receiptLookup(records: readonly StoreRecord[], scope: string) {
@@ -218,16 +228,17 @@ export function occupancy(
 	const bodyTokens = (messages: MessageLike[]) => messages.reduce((n, m) => n + weight(m), 0);
 	// Include previously delivered labels in the effective prompt. Score a new
 	// label only when it is actually emitted below, after the planner runs.
-	function materialTokens(p: ProjectionOutcome) {
-		let total = bodyTokens(p.messages);
+	function materialWeights(p: ProjectionOutcome) {
+		const weights = p.messages.map(weight);
 		for (const [id, slot] of p.toolSlots) {
 			const hint = hints?.get(id);
 			if (!hint) continue;
 			const shown = tagVisibleText(slot.source, "[#" + slot.ordinal + "] " + hint + " ");
-			total += weight(shown) - weight(p.messages[slot.index]);
+			weights[slot.index] = weight(shown);
 		}
-		return total;
+		return weights;
 	}
+	const materialTokens = (p: ProjectionOutcome) => materialWeights(p).reduce((sum, n) => sum + n, 0);
 	const material = materialTokens(projection);
 	const tokens = predict(prior, material + fixed);
 	const contextWindow = view.contextWindow ?? view.usage()?.contextWindow;
@@ -310,6 +321,9 @@ export function occupancy(
 		foreignSteps,
 		signedTokens,
 		composition,
+		materialWeights,
+		wireFixed: !!latest,
+		toolTokens: latest?.toolTokens,
 		stepCost,
 		retentionKey: digest([sizing.replay, [...completed], [...removed]]),
 		prefixReview,
@@ -336,7 +350,7 @@ export function occupancy(
 			}) : undefined;
 			return (payload: unknown) => {
 				const observeRetention = steps && bindRetention(payload, steps);
-				const { tokens: actual, hash: wire } = overhead(payload, sizing.count);
+				const { tokens: actual, hash: wire, toolTokens } = overhead(payload, sizing.count);
 				const baseline = latest?.wire === wire ? prior : undefined;
 				const gemini = images && sizing.route && prepareGemini({
 					api: sizing.route.api, payload, messages, images, previous: baseline ? latest?.gemini : undefined, prior: baseline,
@@ -381,6 +395,7 @@ export function occupancy(
 						loadout: loadout ?? digest(""),
 						wire,
 						fixed: actual,
+						toolTokens,
 						reply: signature(reply),
 						...result,
 					};

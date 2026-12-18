@@ -72,6 +72,7 @@ export function viewFrom(ctx: ExtensionContext, pi?: ExtensionAPI): HostView {
 		view.feedbackModel = { provider, model, api };
 		view.endpoint = ctx.model.baseUrl;
 		view.contextWindow = ctx.model.contextWindow;
+		view.maxTokens = ctx.model.maxTokens;
 	}
 	if (pi) {
 		const active = pi.getActiveTools();
@@ -80,6 +81,7 @@ export function viewFrom(ctx: ExtensionContext, pi?: ExtensionAPI): HostView {
 		const tools = pi.getAllTools().filter(tool => active.includes(tool.name))
 			.map(({ name, description, parameters }) => ({ name, description, parameters }));
 		view.feedbackScope = JSON.stringify([ctx.getSystemPrompt(), active, tools]);
+		view.toolDeclarations = tools;
 	}
 	return view;
 }

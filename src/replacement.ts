@@ -96,6 +96,31 @@ export function replacement(
 		return { receipt: receipt(prior) };
 	}
 	if (state.pairRecords.some((r) => r.id === input.id)) throw Error("Pair identity reused");
+	const { users, ids, replaces, skipped, selected } = planSpan(snapshot, tags);
+	const block: BlockRecord = {
+		type: "block",
+		id: input.id,
+		blockId,
+		runId: input.id,
+		timestamp: now,
+		atHostEntryId: snapshot.leafId,
+		text: replacementText,
+		verified: true,
+		originalBlockIds: ids,
+		change: {
+			id: input.id,
+			digest: hash,
+			replaces: [...replaces],
+			span: { users, skipped },
+			fingerprint: sourceVersion(snapshot, [...selected]),
+		},
+	};
+	return { record: block, receipt: receipt(block) };
+}
+
+/** Validate the effective span without manufacturing an edit, identity or receipt. */
+export function planSpan(snapshot: Snapshot, tags: string, pendingIds = pairProjection(snapshot).pendingIds) {
+	const { state } = snapshot;
 	const endpoints = new Set<number>();
 	const parsed = parseTags(tags, endpoints);
 	let skipped = 0;
@@ -139,7 +164,6 @@ export function replacement(
 		selected.add(e.entryId);
 	}
 	if (ordered.length !== selected.size) throw Error("Unavailable source in current range");
-	const { pendingIds } = pairProjection(snapshot);
 	if (ordered.some(e => pendingIds.has(e.entryId)))
 		throw Error("Apply the pending Pair before summarizing this phase");
 	// A range can consume an entire active summary. It must not silently
@@ -166,24 +190,7 @@ export function replacement(
 		else ids.push(e.entryId);
 	}
 	if (!ids.length) throw Error("Only user messages selected; include completed work");
-	const block: BlockRecord = {
-		type: "block",
-		id: input.id,
-		blockId,
-		runId: input.id,
-		timestamp: now,
-		atHostEntryId: snapshot.leafId,
-		text: replacementText,
-		verified: true,
-		originalBlockIds: ids,
-		change: {
-			id: input.id,
-			digest: hash,
-			replaces: [...replaces],
-			span: { users, skipped },
-			fingerprint: sourceVersion(snapshot, [...selected]),
-		},
-	};
+	const block = { originalBlockIds: ids, verified: true, blockId: 0, text: "" };
 	const check = blockReadiness(block, snapshot.visibleIds, new Set(), snapshot.boundaryIds, snapshot.visible);
 	if (!check.ready) {
 		const group = check.reason === "incomplete-tool-pair" && splitToolPair(block, snapshot.visible);
@@ -191,7 +198,7 @@ export function replacement(
 			"-" + snapshot.ordinals.get(group.at(-1)!) : "";
 		throw Error("Invalid range: " + check.reason + hint);
 	}
-	return { record: block, receipt: receipt(block) };
+	return { users, ids, replaces, skipped, selected };
 }
 
 /** Replacing a block retires its identity only in the same cursor as adoption. */
