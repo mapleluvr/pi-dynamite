@@ -79,11 +79,13 @@ export declare function originalField(entries: readonly ToolEntry[], tag: number
 export declare function pairProjection(snapshot: PairSnapshot): {
     ready: string[];
     occupied: Set<string>;
+    pendingIds: Set<string>;
     ranges: SpentCallRange[];
 } | {
     ready: string[];
     ranges: SpentCallRange[];
     occupied: Set<string>;
+    pendingIds: Set<string>;
     submit: (input: PairSubmission, timestamp: string) => {
         receipt: PairReceipt;
         record?: PairRecord;
@@ -94,6 +96,7 @@ export declare function pairView(snapshot: PairSnapshot): {
     ready: string[];
     ranges: SpentCallRange[];
     occupied: Set<string>;
+    pendingIds: Set<string>;
     submit: (input: PairSubmission, timestamp: string) => {
         receipt: PairReceipt;
         record?: PairRecord;

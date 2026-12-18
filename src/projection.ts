@@ -28,6 +28,8 @@ import type { FeedbackModel } from "./feedback.ts";
 import { intersectsProtected } from "./protected-tail.ts";
 
 export type ProjectionBlock = {
+	/** Direct phases report the outcome after the last covered action. */
+	atEnd?: boolean;
 	blockId: number;
 	originalBlockIds: string[];
 	text: string;
@@ -46,7 +48,7 @@ export type ProjectionState = {
 	reducedBlocks: ReadonlySet<number>;
 	/** Raw entry ids blanked by a reduce trigger. */
 	reducedEntries: ReadonlySet<string>;
-	/** Only new assistant marks may carry a proof for a complete interaction. */
+	/** Proofs are recorded with new marks or derived from original Session entries. */
 	callMarks?: readonly Exclude<ReduceTargetRecord, { kind: "reasoning" }>[];
 	reducedReasoning?: ReadonlySet<string>;
 	selective?: FeedbackModel;
@@ -180,10 +182,10 @@ function nativeToolResultId(message: MessageLike): string | undefined {
  * Checks Pi-native call/result associations in the current visible projection.
  * A block must cover both sides of every association it touches.
  */
-function hasCompleteNativeToolPairs(
+export function splitToolPair(
 	block: ProjectionBlock,
 	visible: readonly VisibleEntry[],
-): boolean {
+): string[] | undefined {
 	const covered = new Set(block.originalBlockIds);
 	const calls = new Map<string, Set<string>>();
 	const results = new Map<string, Set<string>>();
@@ -209,9 +211,14 @@ function hasCompleteNativeToolPairs(
 		if (callEntries.size === 0 || resultEntries.size === 0) continue;
 		const associated = [...callEntries, ...resultEntries];
 		const coveredCount = associated.filter((entryId) => covered.has(entryId)).length;
-		if (coveredCount > 0 && coveredCount < associated.length) return false;
+		if (coveredCount > 0 && coveredCount < associated.length) {
+			const group = new Set(associated);
+			for (const [call, entries] of calls)
+				if ([...entries].some(entry => callEntries.has(entry)))
+					for (const result of results.get(call) ?? []) group.add(result);
+			return visible.filter(e => group.has(e.entryId)).map(e => e.entryId);
+		}
 	}
-	return true;
 }
 
 export function blockReadiness(
@@ -230,7 +237,7 @@ export function blockReadiness(
 		return { ready: false, reason: "boundary-source" };
 	if (intersectsProtected(block.originalBlockIds, protectedIds))
 		return { ready: false, reason: "protected" };
-	if (!hasCompleteNativeToolPairs(block, visible))
+	if (splitToolPair(block, visible))
 		return { ready: false, reason: "incomplete-tool-pair" };
 	return { ready: true };
 }
@@ -436,6 +443,7 @@ export function project(input: LegacyDisplay & {
 
 		const block = blockByEntry.get(entryId);
 		if (block) {
+			if (block.atEnd && block.originalBlockIds.at(-1) !== entryId) continue;
 			if (emittedBlocks.has(block.blockId)) continue;
 			emittedBlocks.add(block.blockId);
 			if (reducedApplied.has(block.blockId)) continue;

@@ -34,7 +34,7 @@ import {
 	type VisibleEntry,
 } from "./projection.ts";
 import { estimateMessageTokens } from "./tokenizer.ts";
-import { queueTokenWeights } from "./vendor/step-feedback.js";
+import { planReduction, queueTokenWeights } from "./vendor/step-feedback.js";
 import { type QueueItemState, surveyQueue } from "./queue.ts";
 import {
 	type BlockRecord,
@@ -176,6 +176,23 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
 			throw Error("History Cut source changed; check the Session branch before continuing");
 	}
 
+	// Old journals may have a whole mark without a group digest. Rebuild
+	// proofs only from original Session messages, never from the mutable
+	// hook. The normal projection verifies them against the actual request.
+	const legacy = [...state.applied, ...state.pending].flatMap(target =>
+		target.kind === "message" && !target.callGroup &&
+		byId.get(target.entryId)?.message?.role === "assistant"
+			? [{ label: target.entryId, target }] : []);
+	if (legacy.length) {
+		const originals = alignmentEntries.map(e => ({ ...e, messages: messagesFor(byId.get(e.entryId)!) }));
+		const fresh = planReduction(legacy, [], { pending: [], applied: [] }, new Set(), originals);
+		const proofs = new Map(fresh.accepted.flatMap(({target}) =>
+			target.kind === "message" && target.callGroup ? [[target.entryId, target] as const] : []));
+		// Only the derived snapshot changes. Do not mutate the journal records.
+		for (const key of ["pending", "applied"] as const)
+			state[key] = state[key].map(t => t.kind === "message" && !t.callGroup ? proofs.get(t.entryId) ?? t : t);
+	}
+
 	// Billing remains diagnostic: an outlier must not evict the protected tail.
 	const accounting = accountTokens({ entries: accountingEntries });
 	const weight = input.weight ?? estimateMessageTokens;
@@ -236,6 +253,7 @@ export function projectionBlocks(
 	blocks: readonly BlockRecord[],
 ): ProjectionBlock[] {
 	return blocks.map((block) => ({
+		...(block.change?.span ? { atEnd: true } : {}),
 		blockId: block.blockId,
 		originalBlockIds: block.originalBlockIds,
 		text: block.text,
@@ -277,7 +295,7 @@ export function projectionState(snapshot: Snapshot): ProjectionState {
  * later block can never overtake an earlier one.
  */
 export function candidates(snapshot: Snapshot): BlockRecord[] {
-	const paired = pairProjection(snapshot).occupied;
+	const { occupied, pendingIds } = pairProjection(snapshot);
 	const all = [...snapshot.state.blocks.values()].sort(
 		(a, b) => a.blockId - b.blockId,
 	);
@@ -291,7 +309,8 @@ export function candidates(snapshot: Snapshot): BlockRecord[] {
 		if (snapshot.state.retiredBlockIds.has(block.blockId) || !currentSource(block, snapshot)) continue;
 		if (block.originalBlockIds.some((id) => snapshot.state.cut?.ids.includes(id))) continue;
 		if (!block.change && block.originalBlockIds.some((id) => claimed.has(id))) continue;
-		if (block.originalBlockIds.some((id) => paired.has(id))) continue;
+		const unavailable = block.change ? pendingIds : occupied;
+		if (block.originalBlockIds.some((id) => unavailable.has(id))) continue;
 		if (snapshot.state.committedBlockIds.has(block.blockId)) continue;
 		const readiness = blockReadiness(
 			block,

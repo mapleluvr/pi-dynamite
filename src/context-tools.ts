@@ -34,14 +34,14 @@ export function registerContextTools(
 		),
 		async execute(_id, args, signal, _update, ctx) {
 			signal?.throwIfAborted();
-			return result(runtime.reader(view(ctx), args).search(args));
+			return result(runtime.reader(view(ctx)).search(args));
 		},
 	});
 	pi.registerTool({
 		name: "ctx_expand",
 		label: "Read original evidence",
 		description:
-			"Read by id + version or current integer tag. Optional key for a result tag: /call/path or whole /result. UTF-16 offset; tokenLimit bounds all returned JSON. Continue by returned id + version and nextOffset. Incomplete coverage: retry later.",
+			"Read by id + version or current integer tag. Optional key for a result tag: /call/path or whole /result. UTF-16 offset; tokenLimit bounds all returned JSON. Continue by returned id + version and nextOffset. Direct reads work before search indexing.",
 		parameters: Type.Object(
 			{
 				id: Type.Optional(Type.String()),
@@ -63,7 +63,7 @@ export function registerContextTools(
 		name: "ctx_compress",
 		label: "Replace history or edit completed tools",
 		description:
-			"Use id + tags + replacementText to replace a contiguous range of complete messages (#2-3) or rewrite or merge current P1 blocks (Compaction:1,Compaction:2). Preserve decisions, corrections and IDs. Alternatively use id + edits for completed tool pairs. Pass id alone to inspect the receipt. Each resultTag is atomic. Set string value or keep:true by JSON Pointer under /call or whole /result. patch preserves other fields. replace masks unspecified strings with <dynamite-holder>. You can still edit /call after ctx_reduce on results; marked results stay omitted when applied. Read originals via ctx_expand.",
+			"Summarize a finished phase with id + tags (#2-300) + replacementText. Include complete calls. Earlier reductions, edited pairs and whole summaries can be consolidated. User instructions stay in place; hidden gaps are skipped. A protected phase waits as one unit. Merge summaries with Compaction:1,Compaction:2. Preserve decisions, corrections and IDs. Alternatively use id + edits for completed tool pairs. Pass id alone to inspect the receipt. Each resultTag is atomic. Set string value or keep:true by JSON Pointer under /call or whole /result. patch preserves other fields. replace masks unspecified strings with <dynamite-holder>. You can still edit /call after ctx_reduce on results; marked results stay omitted when applied. Read originals via ctx_expand.",
 		parameters: Type.Object(
 			{
 				id: Type.String(),

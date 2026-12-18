@@ -78,7 +78,11 @@ export type RunRecord = {
 };
 
 export type BlockRecord = {
-	change?: { digest: string; id: string; replaces: number[]; fingerprint: string };
+	change?: {
+		digest: string; id: string; replaces: number[]; fingerprint: string;
+		/** Direct phase summaries bind the whole span but leave user entries in place. */
+		span?: { users: string[]; skipped: number };
+	};
 	type: "block";
 	id: string;
 	timestamp: string;

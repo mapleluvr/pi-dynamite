@@ -160,18 +160,22 @@ test("queue pressure credits the large arguments only when their entire group ca
   assert.equal(runtime.status(view).queue.tokens,0);
 });
 
-test("a small complete plugin group keeps its exact native identity and arguments", () => {
+test("a small complete plugin group folds only after the last result is spent", () => {
   const entries = graphHistory();
   entries[1].message.content[1].arguments = {path:"no rewrite"};
   const {runtime,view} = setup({entries});
-  runtime.reduce([2,3,4].map(ordinal=>({kind:"message",ordinal})),"model",view);
+  const project = () => runtime.onContext(entries.map(e=>e.message),view);
+  runtime.reduce([2,3].map(ordinal=>({kind:"message",ordinal})),"model",view);
   runtime.flush(view);
-  const projected = runtime.onContext(entries.map(e=>e.message),view);
-  assert.equal(projected.length,entries.length);
-  assert.deepEqual(projected[1].content,entries[1].message.content.slice(1));
+  assert.deepEqual(project()[1].content,entries[1].message.content.slice(1));
+  runtime.reduce([{kind:"message",ordinal:4}],"model",view);
+  runtime.flush(view);
+  assert.match(project()[1].content[0].text,/completed tools #2/);
+  assert.equal(runtime.reader(view).expand({tag:4,key:"/call/path"}).text, "no rewrite");
+  runtime.shutdown();
 });
 
-test("no widening from legacy marks, unknown extra tail or a plugin-modified hook result", () => {
+test("recover legacy whole marks from immutable entries, never from a modified hook or unknown tail", () => {
   const entries = graphHistory();
   const {runtime,view,storePath} = setup({entries});
   appendRecords(storePath,[{
@@ -180,7 +184,13 @@ test("no widening from legacy marks, unknown extra tail or a plugin-modified hoo
   }],{header:makeHeader(view.session(),"0.1.0","2026-09-17T06:37:00.000Z")});
   const raw = entries.map(e=>e.message);
   const legacy = runtime.onContext(raw,view);
-  assert.deepEqual(legacy[1].content,entries[1].message.content.slice(1));
+  assert.match(legacy[1].content[0].text,/completed tools #2/);
+  const changed = structuredClone(raw);
+  changed[1].content[1].arguments = { path:"edited" };
+  const canonical = { ...view, toContextMessages:e=>[changed[entries.indexOf(e)]] };
+  assert.match(JSON.stringify(runtime.onContext(changed, canonical)), /"path":"edited"/);
+  assert.doesNotMatch(JSON.stringify(readRecords(storePath)),/callGroup/);
+  runtime.shutdown();
   const next = setup({entries});
   next.runtime.reduce([2,3,4].map(ordinal=>({kind:"message",ordinal})),"model",next.view);
   next.runtime.flush(next.view);

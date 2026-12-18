@@ -1,6 +1,6 @@
 import { digest } from "./journal.ts";
 import { parseTags } from "./tags.ts";
-import { blockReadiness } from "./projection.ts";
+import { blockReadiness, splitToolPair } from "./projection.ts";
 import type { Snapshot } from "./snapshot.ts";
 import type { BlockRecord } from "./store.ts";
 import { pairProjection } from "./reduction.ts";
@@ -12,8 +12,50 @@ export function sourceVersion(snapshot: Pick<Snapshot, "visible">, ids: string[]
 	return digest(snapshot.visible.filter((e) => wanted.has(e.entryId)).map((e) => [e.entryId, e.messages]));
 }
 
+function spanIds(block: BlockRecord) {
+	return block.change?.span
+		? [...block.originalBlockIds, ...block.change.span.users]
+		: block.originalBlockIds;
+}
+
 export function currentSource(block: BlockRecord, snapshot: Snapshot) {
-	return !block.change || block.change.fingerprint === sourceVersion(snapshot, block.originalBlockIds);
+	if (!block.change) return true;
+	const ids = spanIds(block);
+	if (block.change.span) {
+		// Bind visible adjacency too: a host edit can restore a formerly hidden
+		// message inside a pending phase without modifying either endpoint.
+		const members = new Set(ids);
+		const start = snapshot.visible.findIndex(e => members.has(e.entryId));
+		if (start < 0 || !snapshot.visible.slice(start, start + ids.length).every(e => members.has(e.entryId)))
+			return false;
+	}
+	return block.change.fingerprint === sourceVersion(snapshot, ids);
+}
+
+function coverage(b: BlockRecord, s: Snapshot) {
+	const ids = b.originalBlockIds;
+	const tail = ids.filter(id => s.protectedIds.has(id));
+	const before = tail.length ? ids.slice(0, ids.indexOf(tail[0])) : [];
+	// Report a possible earlier boundary, never split a Tool Pair or an
+	// existing summary. This does not authorize a partial application.
+	if (before.length) {
+		const split = splitToolPair({ ...b, originalBlockIds: before }, s.visible);
+		if (split) before.splice(Math.max(0, before.indexOf(split[0])));
+		for (const prior of b.change?.replaces ?? []) {
+			const covered = s.state.blocks.get(prior)?.originalBlockIds;
+			if (!covered) continue;
+			const start = before.indexOf(covered[0]);
+			if (start >= 0 && !before.includes(covered.at(-1)!)) before.splice(start);
+		}
+	}
+	return {
+		first: s.ordinals.get(ids[0]), last: s.ordinals.get(ids.at(-1)!),
+		sources: ids.length, preservedUsers: b.change?.span?.users.length ?? 0,
+		skipped: b.change?.span?.skipped ?? 0, protected: tail.length,
+		...(tail.length && !s.state.committedBlockIds.has(b.blockId) && !s.state.retiredBlockIds.has(b.blockId)
+			? { waiting: "protected tail; entire phase queued", firstProtected: s.ordinals.get(tail[0]),
+				readyThrough: before.length ? s.ordinals.get(before.at(-1)!) : undefined } : {}),
+	};
 }
 
 export function replacement(
@@ -28,7 +70,9 @@ export function replacement(
 	const receipt = (b: BlockRecord) => ({
 		id: input.id,
 		blockId: b.blockId,
-		sourceEntryIds: b.originalBlockIds,
+		// A long phase should not spend the next request listing thousands of opaque IDs.
+		...(b.originalBlockIds.length <= 12 ? { sourceEntryIds: b.originalBlockIds } : {}),
+		coverage: coverage(b, snapshot),
 		state: state.retiredBlockIds.has(b.blockId)
 			? "superseded"
 			: !currentSource(b, snapshot)
@@ -52,7 +96,9 @@ export function replacement(
 		return { receipt: receipt(prior) };
 	}
 	if (state.pairRecords.some((r) => r.id === input.id)) throw Error("Pair identity reused");
-	const parsed = parseTags(tags);
+	const endpoints = new Set<number>();
+	const parsed = parseTags(tags, endpoints);
+	let skipped = 0;
 	if (!parsed.targets.length || parsed.invalid.length) throw Error("Invalid targets");
 	const selected = new Set<string>(),
 		replaces = new Set<number>();
@@ -60,7 +106,12 @@ export function replacement(
 		if (t.kind === "reasoning") throw Error("Use Reasoning:N with ctx_reduce only");
 		if (t.kind === "message") {
 			const source = snapshot.entryIdByOrdinal.get(t.ordinal);
-			if (!source || !snapshot.visibleIds.has(source)) throw Error("Unavailable source");
+			if (!source || (!snapshot.visibleIds.has(source) && endpoints.has(t.ordinal)))
+				throw Error("Unavailable source #" + t.ordinal + "; choose visible endpoints");
+			if (!snapshot.visibleIds.has(source)) {
+				skipped++;
+				continue;
+			}
 			selected.add(source);
 		} else {
 			const b = state.blocks.get(t.blockId);
@@ -72,35 +123,49 @@ export function replacement(
 			)
 				throw Error("P1 unavailable or superseded");
 			replaces.add(b.blockId);
-			for (const id of b.originalBlockIds) selected.add(id);
+			for (const id of spanIds(b)) selected.add(id);
 		}
 	}
-	const ordered = snapshot.visible.filter((e) => selected.has(e.entryId));
-	if (
-		ordered.length !== selected.size ||
-		snapshot.visible.indexOf(ordered.at(-1)!) - snapshot.visible.indexOf(ordered[0]) + 1 !== selected.size
-	)
-		throw Error("Select a contiguous current range");
-	const ids = ordered.map((e) => e.entryId);
-	const paired = pairProjection(snapshot).occupied;
-	// A direct replacement supplies its entire body. A result mask remains
-	// on the original and still applies if the block ever stops covering it.
-	const results = new Set(ordered.filter(e => e.messages.length === 1 &&
-		e.messages[0].role === "toolResult").map(e => e.entryId));
-	if (
-		ids.some((id) => paired.has(id)) ||
-		state.pending.some(x => x.kind !== "block" && selected.has(x.entryId) && !results.has(x.entryId)) ||
-		state.applied.some(x => x.kind === "message" && selected.has(x.entryId) && !results.has(x.entryId))
-	)
-		throw Error("Range overlaps a Pair or reduction");
-	for (const b of state.blocks.values()) {
-		if (state.retiredBlockIds.has(b.blockId) || replaces.has(b.blockId)) continue;
-		if (
-			b.originalBlockIds.some((id) => selected.has(id)) &&
-			(b.change || state.committedBlockIds.has(b.blockId))
-		)
-			throw Error("Range overlaps an existing change; specify the active Compaction:N");
+	const start = snapshot.visible.findIndex(e => selected.has(e.entryId));
+	let stop = snapshot.visible.length - 1;
+	while (stop >= 0 && !selected.has(snapshot.visible[stop].entryId)) stop--;
+	const ordered = snapshot.visible.slice(start, stop + 1);
+	// Two summaries can be adjacent in the work history with an intervening
+	// user correction. Bind the correction to the span but leave it in place.
+	for (const e of ordered) {
+		if (selected.has(e.entryId)) continue;
+		if (!replaces.size || !e.messages.every(m => m.role === "user"))
+			throw Error("Select a contiguous current range");
+		selected.add(e.entryId);
 	}
+	if (ordered.length !== selected.size) throw Error("Unavailable source in current range");
+	const { pendingIds } = pairProjection(snapshot);
+	if (ordered.some(e => pendingIds.has(e.entryId)))
+		throw Error("Apply the pending Pair before summarizing this phase");
+	// A range can consume an entire active summary. It must not silently
+	// extend a partial selection to include the rest of a previous phase.
+	const inherited = new Set<string>();
+	for (const b of state.blocks.values()) {
+		if (state.retiredBlockIds.has(b.blockId) || !currentSource(b, snapshot) ||
+			!b.originalBlockIds.some(id => selected.has(id))) continue;
+		if (!state.committedBlockIds.has(b.blockId)) {
+			if (b.change) throw Error("Range overlaps pending change " + b.change.id);
+			continue;
+		}
+		if (!b.originalBlockIds.every(id => selected.has(id)) ||
+			state.pending.some(t => t.kind === "block" && t.blockId === b.blockId))
+			throw Error("Range overlaps Compaction:" + b.blockId + "; include the entire settled block");
+		replaces.add(b.blockId);
+		for (const id of b.originalBlockIds) inherited.add(id);
+	}
+	const users: string[] = [], ids: string[] = [];
+	for (const e of ordered) {
+		// A legacy block may itself have replaced a user message. Rewriting
+		// that block must not independently restore any of its hidden sources.
+		if (!inherited.has(e.entryId) && e.messages.some(m => m.role === "user")) users.push(e.entryId);
+		else ids.push(e.entryId);
+	}
+	if (!ids.length) throw Error("Only user messages selected; include completed work");
 	const block: BlockRecord = {
 		type: "block",
 		id: input.id,
@@ -115,11 +180,17 @@ export function replacement(
 			id: input.id,
 			digest: hash,
 			replaces: [...replaces],
-			fingerprint: sourceVersion(snapshot, ids),
+			span: { users, skipped },
+			fingerprint: sourceVersion(snapshot, [...selected]),
 		},
 	};
 	const check = blockReadiness(block, snapshot.visibleIds, new Set(), snapshot.boundaryIds, snapshot.visible);
-	if (!check.ready) throw Error("Invalid range: " + check.reason);
+	if (!check.ready) {
+		const group = check.reason === "incomplete-tool-pair" && splitToolPair(block, snapshot.visible);
+		const hint = group ? "; include the full call group #" + snapshot.ordinals.get(group[0]) +
+			"-" + snapshot.ordinals.get(group.at(-1)!) : "";
+		throw Error("Invalid range: " + check.reason + hint);
+	}
 	return { record: block, receipt: receipt(block) };
 }
 
