@@ -566,7 +566,7 @@ export function groups(
 			g!.ids.push(...owners);
 			g!.positions++;
 			g!.fixed ||= owners.some(
-				(id) => id === user || snapshot.protectedIds.has(id) || snapshot.boundaryIds.has(id),
+				(id) => snapshot.state.notes?.delivered.has(id) || id === user || snapshot.protectedIds.has(id) || snapshot.boundaryIds.has(id),
 			);
 		};
 		own(ids);

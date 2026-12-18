@@ -128,6 +128,7 @@ export function planSpan(snapshot: Snapshot, tags: string, pendingIds = pairProj
 	const selected = new Set<string>(),
 		replaces = new Set<number>();
 	for (const t of parsed.targets) {
+		if (t.kind === "write") throw Error("Merge Write notes separately");
 		if (t.kind === "reasoning") throw Error("Use Reasoning:N with ctx_reduce only");
 		if (t.kind === "message") {
 			const source = snapshot.entryIdByOrdinal.get(t.ordinal);

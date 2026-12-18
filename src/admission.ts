@@ -430,6 +430,8 @@ export function admitRequest(input: {
 	authorized: boolean;
 	cutTarget?: number;
 	ready?: boolean;
+	/** A still-editable draft must not silently authorize a larger history cut. */
+	appending?: boolean;
 	timestamp: string;
 }): { payload: unknown; tokens: number; outputLimit?: number; cut?: CutRecord } {
 	const { snapshot, projected, config, route, authorized } = input;
@@ -469,6 +471,10 @@ export function admitRequest(input: {
 	// Pi and the provider negotiate output. Only an operator policy can
 	// turn a local measurement into an input ceiling.
 	const limit = profile?.hardInputTokens ?? Infinity;
+	if (input.appending && total > limit)
+		throw new AdmissionError("CAPACITY",
+			"Prepared input ~" + total + " exceeds hardInputTokens " + limit +
+			". Shorten or withdraw pending Writes in /dynamite → Changes, then /ctx-continue.");
 	const target = Math.min(
 		limit,
 		authorized ? input.cutTarget ?? Infinity : Infinity,

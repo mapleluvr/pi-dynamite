@@ -21,8 +21,10 @@ function distance(delta: number) {
 	return delta === 0 ? "at trigger" : n(Math.abs(delta)) + (delta > 0 ? " over trigger" : " below trigger");
 }
 
-function replacements({ blocks, pairs }: DynamiteStatus["changes"]) {
-	return blocks + (blocks === 1 ? " summary" : " summaries") + " · " + pairs + (pairs === 1 ? " pair edit" : " pair edits");
+function replacements({ blocks, pairs, writes = [] }: DynamiteStatus["changes"]) {
+	const notes = writes.filter(w => w.ready).length;
+	return blocks + (blocks === 1 ? " summary" : " summaries") + " · " + pairs + (pairs === 1 ? " pair edit" : " pair edits") +
+		(notes ? " · " + notes + (notes === 1 ? " Write" : " Writes") : "");
 }
 
 function goalLabel(config: DynamiteConfig, range?: CleanupRange) {
@@ -115,7 +117,7 @@ export function sessionView(status: DynamiteStatus, config: DynamiteConfig) {
 	const other = queue.count - queue.ready - protectedCount;
 	const pending = [queue.ready + " ready", protectedCount && protectedCount + " protected", other && other + " other"]
 		.filter(Boolean).join(" · ");
-	const more = changes.blocks || changes.pairs ? replacements(changes) : undefined;
+	const more = changes.blocks || changes.pairs || changes.writes?.some(w => w.ready) ? replacements(changes) : undefined;
 	const window = usage?.contextWindow && usage.percent !== undefined
 		? n(usage.contextWindow) + " · " + Math.round(usage.percent) + "%" : "Unknown";
 	const preview = changes.preview === undefined ? undefined : estimate(changes.preview) + " tokens";
@@ -177,6 +179,11 @@ function changesPage(status: DynamiteStatus, { net, review }: ReturnType<typeof 
 			phase.tags + " · " + estimate(phase.tokens),
 			"Material before a new summary. Overlaps individual reviews. Use ctx_compress only for finished work; keep decisions, open issues and evidence."));
 	}
+	for (const [index, w] of (changes.writes ?? []).entries()) {
+		rows.push({ ...action(w.id, "Pending Write " + (index + 1) + "…",
+			"Review the full Agent note locally or withdraw this revision. Applies with the next ready cleanup."),
+			currentValue: "v" + w.revision + " · " + estimate(w.tokens) + (w.ready ? " ready" : " waiting") });
+	}
 	if (changes.readyReasoning) rows.push(info("reasoning", "Of reductions", changes.readyReasoning + " reasoning only",
 		"These edits keep native calls and results. Other reductions can also affect reasoning."));
 	if (changes.protectedPairs) rows.push(info("protectedPairs", "Waiting pairs", changes.protectedPairs + " protected",
@@ -194,7 +201,7 @@ function changesPage(status: DynamiteStatus, { net, review }: ReturnType<typeof 
 	rows.push(action("reduceMessages", "Queue reduction…", "Mark messages, summaries or signed reasoning by tag."));
 	if (status.remaining) {
 		const { parts, adjustment } = status.remaining;
-		const labels = { protected: "Protected tail", users: "User messages", summaries: "Summaries",
+		const labels = { protected: "Protected tail", users: "User messages", summaries: "Summaries", notes: "Agent notes",
 			records: "History markers", retained: "Marked steps", work: "Other work", other: "Other history" };
 		rows.push(info("remaining", "Remaining", estimate(status.remaining.tokens),
 			changes.preview === undefined ? "No batch ready; same as current occupancy."
@@ -222,7 +229,7 @@ function contextPage(status: DynamiteStatus): PanelCategory {
 	const rows = [
 		info("material", "Local materials", estimate(m.material), "Projected messages, including counted reasoning. Before calibration."),
 		info("args", "Tool arguments", estimate(m.components.arguments), "Estimated argument bodies, bounded by each step's remaining weight after signed reasoning."),
-		info("signed", "Signed reasoning", estimate(m.components.reasoning), "Counted from matched steps. Unverified summaries stay in other materials."),
+		info("signed", "Reasoning in use", estimate(m.components.reasoning), "Counted from matched steps. Unverified summaries stay in other materials."),
 		info("results", "Tool results", estimate(m.components.results), "Includes visible results, labels, images and omission markers."),
 		info("other", "Other materials", estimate(m.components.other), "Remaining messages, summaries and framing."),
 		info("fixed", "System & tools", estimate(m.fixed), "Separate overhead before calibration. The headline includes automatic calibration."),
@@ -250,7 +257,9 @@ function contextPage(status: DynamiteStatus): PanelCategory {
 		(m.accepted === undefined ? " · excluded" : " → " + n(m.accepted)), "Raw provider input → value used for calibration. Historical sample."));
 	if (occupancy?.radius !== undefined) rows.push(info("error", "Recent error", "±" + n(occupancy.radius), "Recent errors do not guarantee a bound on the next request."));
 	if (m.removed) rows.push(info("removed", "Last GPT report", m.removed.items + " removed · " + m.removed.partial + " partial steps",
-		m.removed.tail + " removed items in the protected tail. Only this report applies."));
+		m.removed.tail + " removed items in the protected tail." + (m.removed.bound === undefined
+			? " Only this report applies."
+			: " " + m.removed.bound + " matched in prepared input. Retention of other items is unconfirmed, even on a cache hit.")));
 	if (m.lastReview) rows.push(info("review", "Last prefix review", m.lastReview.held ? "Batched" : "Eligible",
 		"Then at risk: " + estimate(m.lastReview.exposed) + " reasoning tokens. Past review, not a current hold."));
 	if (m.possibleReasoningDrop) rows.push(info("drop", "Possible drop", estimate(m.possibleReasoningDrop), "Prior-turn reasoning may be missing. Sample excluded."));
@@ -287,6 +296,11 @@ export function workbenchPanel(
 		rows.push(link("changes", "Reduce queue", v.pending, v.protectedOnly
 			? "No action needed. Waiting for material to leave the protected tail."
 			: "Inspect waiting reasons, preview the batch or apply ready changes."));
+		rows.push(action("history", "Working history…", "Read recent user instructions, tool receipts, summaries and Agent notes locally. Verify live status separately."));
+		if (changes.writes?.length) rows.push({
+			...link("changes", "Pending Writes", String(changes.writes.length), "Review the drafts in Changes."),
+			id: "pendingWrites", field: changes.writes[0].id,
+		});
 		if (v.more) rows.push(info("more", "Also ready", v.more, "These changes apply with ready reductions."));
 		if (v.preview) rows.push(info("preview", "After applying", v.preview, "All ready changes · still pending. See Changes for the batch."));
 		if (changes.exposed) rows.push(info("risk", changes.hold ? "Batching" : "Prefix risk", estimate(changes.exposed) + " reasoning at risk", "Early edits may affect protected GPT reasoning."));
@@ -303,7 +317,7 @@ export function workbenchPanel(
 	if (route) categories.push(route);
 	categories.push(...settings);
 	const name = (id: string) => route?.rows.find(r => r.id === id)?.currentValue;
-	let focus = "workingTarget";
+	let focus = "go-changes";
 	if (alert) focus = "attention";
 	else if (!config.enabled) focus = "go-settings";
 	else if (v.over) focus = changes.key || v.protectedOnly ? "go-changes" : "go-context";

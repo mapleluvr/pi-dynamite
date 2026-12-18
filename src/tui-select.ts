@@ -11,7 +11,7 @@ import type {
 	KeybindingsManager,
 	Theme,
 } from "@earendil-works/pi-coding-agent";
-import { fuzzyFilter, Input, Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import { fuzzyFilter, Input, Key, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Component, Focusable } from "@earendil-works/pi-tui";
 
 export type SelectOption = {
@@ -57,7 +57,12 @@ export function filterOptions(
 ): SelectOption[] {
 	const trimmed = query.trim();
 	if (!trimmed) return options;
-	return fuzzyFilter(options, trimmed, searchableText);
+	const matches = fuzzyFilter(options, trimmed, searchableText);
+	// The recovery prompt quotes the field label. A hidden id such as
+	// "signed" combined with a different row's label can also fuzzy-match it.
+	const normalize = (s: string) => s.replace(/…$/, "").toLowerCase();
+	const exact = (o: SelectOption) => normalize(o.label?.split(" › ").at(-1) ?? "") === normalize(trimmed);
+	return matches.sort((a, b) => Number(exact(b)) - Number(exact(a)));
 }
 
 function clamp(value: number, minimum: number, maximum: number): number {
@@ -144,7 +149,7 @@ export class SearchableSelect implements Component, Focusable {
 		const border = this.theme.fg("borderMuted", "─".repeat(safeWidth));
 		lines.push(border);
 		lines.push(this.line(this.theme.fg("accent", this.title), safeWidth));
-		lines.push(this.line(this.theme.fg("muted", this.hint), safeWidth));
+		lines.push(...wrapTextWithAnsi(this.theme.fg("muted", this.hint), safeWidth));
 		lines.push(
 			this.line(
 				this.theme.fg(
@@ -170,7 +175,8 @@ export class SearchableSelect implements Component, Focusable {
 					? this.theme.fg("muted", `  ${option.description}`)
 					: "";
 				const value = `${selected ? this.theme.fg("accent", "→ ") : "  "}${selected ? this.theme.fg("accent", label) : label}${description}`;
-				lines.push(this.line(value, safeWidth));
+				if (selected) lines.push(...wrapTextWithAnsi(value, safeWidth));
+				else lines.push(this.line(value, safeWidth));
 			}
 			if (startIndex > 0 || endIndex < this.filtered.length) {
 				lines.push(
@@ -211,7 +217,7 @@ export class SearchableSelect implements Component, Focusable {
 	}
 
 	private line(text: string, width: number): string {
-		return truncateToWidth(text, width, "");
+		return truncateToWidth(text, width, "…");
 	}
 
 	private applyFilter(): void {
@@ -363,7 +369,7 @@ export class SearchableMultiSelect implements Component, Focusable {	private rea
 		const border = this.theme.fg("borderMuted", "─".repeat(safeWidth));
 		lines.push(border);
 		lines.push(this.line(this.theme.fg("accent", this.title), safeWidth));
-		lines.push(this.line(this.theme.fg("muted", this.hint), safeWidth));
+		lines.push(...wrapTextWithAnsi(this.theme.fg("muted", this.hint), safeWidth));
 		lines.push(
 			this.line(
 				this.theme.fg(
@@ -389,12 +395,9 @@ export class SearchableMultiSelect implements Component, Focusable {	private rea
 				const description = option.description
 					? this.theme.fg("muted", `  ${option.description}`)
 					: "";
-				lines.push(
-					this.line(
-						`${isCursor ? this.theme.fg("accent", "> ") : "  "}${checkbox}${isCursor ? this.theme.fg("accent", label) : label}${description}`,
-						safeWidth,
-					),
-				);
+				const value = `${isCursor ? this.theme.fg("accent", "> ") : "  "}${checkbox}${isCursor ? this.theme.fg("accent", label) : label}${description}`;
+				if (isCursor) lines.push(...wrapTextWithAnsi(value, safeWidth));
+				else lines.push(this.line(value, safeWidth));
 			}
 			if (startIndex > 0 || endIndex < this.filtered.length) {
 				lines.push(
@@ -452,7 +455,7 @@ export class SearchableMultiSelect implements Component, Focusable {	private rea
 	}
 
 	private line(text: string, width: number): string {
-		return truncateToWidth(text, width, "");
+		return truncateToWidth(text, width, "…");
 	}
 
 	private applyFilter(): void {

@@ -7,7 +7,7 @@ import type { CleanupReview } from "./vendor/application-policy.js";
 
 type Reading = ReturnType<typeof occupancy>;
 export type Phase = { tags: string; tokens: number; summaries: number };
-const empty = () => ({ protected: 0, users: 0, summaries: 0, records: 0, retained: 0, work: 0, other: 0 });
+const empty = () => ({ protected: 0, users: 0, summaries: 0, notes: 0, records: 0, retained: 0, work: 0, other: 0 });
 export type Remaining = { tokens: number; parts: ReturnType<typeof empty>; adjustment: number };
 
 /** Charge every surviving message exactly once, using projection ownership,
@@ -25,7 +25,9 @@ export function inventory(s: Snapshot, p: ProjectionOutcome, meter: Reading, tok
 	for (const [i, message] of p.messages.entries()) {
 		const id = p.owners[i]?.[0];
 		const size = weights[i];
-		if (!id || s.boundaryIds.has(id) || !s.visibleIds.has(id)) parts.other += size;
+		// A ready preview can contain both delivered notes and pending drafts.
+		if (id && (s.state.notes.delivered.has(id) || s.state.notes.queued.has(id))) parts.notes += size;
+		else if (!id || s.boundaryIds.has(id) || !s.visibleIds.has(id)) parts.other += size;
 		else if (s.protectedIds.has(id)) parts.protected += size;
 		else {
 			if (summaries.has(id)) parts.summaries += size;

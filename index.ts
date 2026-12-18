@@ -1,3 +1,4 @@
+import { localCommand } from "./src/command.ts";
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,7 +51,7 @@ import {
 	makeSummarizer,
 } from "./src/summarizer.ts";
 import { parseTags } from "./src/tags.ts";
-import { chooseMaterial } from "./src/material-dialog.ts";
+import { browseHistory, chooseMaterial, readOriginal } from "./src/material-dialog.ts";
 import { openDynamitePanel, type PanelState } from "./src/tui-panel.ts";
 import { searchableMultiSelect, searchableSelect } from "./src/tui-select.ts";
 import { registerContextTools } from "./src/context-tools.ts";
@@ -189,7 +190,7 @@ async function searchPanelFields(
 		category.rows.map((row) => ({ category, row })),
 	);
 	const label = (category: PanelCategory, row: PanelRow) =>
-		`${category.label} › ${row.label}`;
+		`${row.kind === "readonly" ? "View " : row.kind === "link" || row.kind === "action" ? "" : "Edit "}${category.label} › ${row.label}`;
 	if (!isTui(ctx)) {
 		const choices = entries.map(({ category, row }) =>
 			`${label(category, row)}: ${row.currentValue || "-"}`,
@@ -227,6 +228,19 @@ async function runPanelAction(
 	pi: ExtensionAPI, ctx: ExtensionCommandContext, runtime: DynamiteRuntime, rowId: string,
 	status: Report, config: DynamiteConfig,
 ): Promise<void> {
+	if (rowId === "history") return browseHistory(ctx, runtime, () => viewFrom(ctx, pi));
+	if (rowId.startsWith("Write:")) {
+		const row = status.changes.writes.find(w => w.id === rowId);
+		if (!row) return;
+		const { id, version, revision } = row;
+		const source = runtime.localHistory(viewFrom(ctx, pi), { id, version });
+		await readOriginal(ctx, "Pending Write v" + revision, source);
+		const withdraw = "Withdraw this revision";
+		if (await ctx.ui.select("Pending Write v" + revision, ["Keep draft", withdraw]) !== withdraw) return;
+		runtime.queueNote(viewFrom(ctx, pi), { withdraw:id, version }, "workbench");
+		notify(ctx, "Pending Write withdrawn. Original revision retained locally.");
+		return;
+	}
 	if (rowId === "triggerNow") {
 		const { key, preview, exposed } = status.changes;
 		if (!key || preview === undefined) return;
@@ -379,7 +393,7 @@ async function queueReduction(
 	if (parsed.targets.length === 0) {
 		notify(
 			ctx,
-			`Nothing to queue in "${args.trim()}". Use #N (ranges like 3-5), Compaction:N or Reasoning:N.`,
+			`Nothing to queue in "${args.trim()}". Use #N (ranges like 3-5), Compaction:N, an applied Write ID or Reasoning:N.`,
 			"warning",
 		);
 		return;
@@ -634,20 +648,20 @@ export function registerDynamite(
 		),
 	});
 
-	pi.registerCommand("ctx-reduce", {
-		description: "Queue messages, summary blocks or signed Gemini call reasoning for removal",
+	localCommand(pi, "ctx-reduce", {
+		description: "Queue messages, summaries, applied notes or eligible signed reasoning for removal",
 		handler: async (args, ctx) => queueReduction(ctx, runtime, args),
 	});
 
-	pi.registerCommand("ctx-flush", {
-		description: "Apply ready blocks and queued reductions now",
+	localCommand(pi, "ctx-flush", {
+		description: "Apply ready edits now, including pending Agent notes when a batch is ready",
 		handler: async (_args, ctx) => {
 			const result = runtime.flush(viewFrom(ctx));
 			notify(ctx, result.message, result.ok ? "info" : "warning");
 		},
 	});
 
-	pi.registerCommand("ctx-info", {
+	localCommand(pi, "ctx-info", {
 		description: "Show context usage and queue. Add --full for the ledger or a Session ID for its stored report.",
 		handler: async (args, ctx) => {
 			const sessionId = args.trim();
@@ -669,7 +683,7 @@ export function registerDynamite(
 		},
 	});
 
-	pi.registerCommand("dynamite", {
+	localCommand(pi, "dynamite", {
 		description: "Open the Session workbench. Use /dynamite route for model metering and send checks.",
 		handler: async (args, ctx) => openPanel(pi, ctx, runtime, args.trim() === "route", recovery.attention),
 	});

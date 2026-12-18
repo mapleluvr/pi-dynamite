@@ -1,16 +1,18 @@
 /**
  * Tag syntax shared by `/ctx-reduce` and the model-side reduce tool.
  *
- * Two numbering spaces:
+ * Supported addresses:
  *   `#N`              raw message blocks, N = host entry ordinal (see entries.ts)
  *   `Reasoning:N`     reasoning only, on an eligible signed call step at #N
  *   `Compaction:N`    finished compaction blocks, N = blockId
+ *   `Write:<uuid>`     one applied Agent note
  *
  * Ranges expand over the numbering space (`3-5` = 3,4,5); a compaction block is
  * an atomic unit and has no in-text range. See docs/ctx-runtime-model.md.
  */
 
 export type TagTarget =
+	| { kind: "write"; entryId: string }
 	| { kind: "message"; ordinal: number }
 	| { kind: "reasoning"; ordinal: number }
 	| { kind: "block"; blockId: number };
@@ -24,7 +26,7 @@ export type ParsedTags = {
 const COMPACTION_PREFIX = "compaction:";
 
 function parseSpace(
-	space: TagTarget["kind"],
+	space: Exclude<TagTarget["kind"], "write">,
 	range: { from: number; to: number },
 	targets: TagTarget[],
 ): void {
@@ -42,6 +44,10 @@ function parseFragment(fragment: string, targets: TagTarget[]): boolean {
 	let space: TagTarget["kind"] = "message";
 	let body = trimmed;
 	const lower = trimmed.toLowerCase();
+	if (/^write:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(lower)) {
+		targets.push({ kind: "write", entryId: "Write:" + lower.slice(6) });
+		return true;
+	}
 	if (lower.startsWith(COMPACTION_PREFIX)) {
 		space = "block";
 		body = trimmed.slice(COMPACTION_PREFIX.length).trim();
@@ -57,7 +63,7 @@ function parseFragment(fragment: string, targets: TagTarget[]): boolean {
 	if (rangeMatch) {
 		const from = Number(rangeMatch[1]);
 		const to = Number(rangeMatch[2]);
-		if (from > to) return false;
+		if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 1 || from > to) return false;
 		if (to - from > 10000) return false;
 		parseSpace(space, { from, to }, targets);
 		return true;
@@ -65,6 +71,7 @@ function parseFragment(fragment: string, targets: TagTarget[]): boolean {
 	const single = /^(\d+)$/.exec(body);
 	if (!single) return false;
 	const value = Number(single[1]);
+	if (!Number.isSafeInteger(value) || value < 1) return false;
 	parseSpace(space, { from: value, to: value }, targets);
 	return true;
 }
@@ -107,6 +114,7 @@ export function parseTags(input: string, endpoints?: Set<number>): ParsedTags {
 }
 
 export function formatTarget(target: TagTarget): string {
+	if (target.kind === "write") return target.entryId;
 	if (target.kind === "block") return `Compaction:${target.blockId}`;
 	return target.kind === "reasoning" ? `Reasoning:${target.ordinal}` : `#${target.ordinal}`;
 }

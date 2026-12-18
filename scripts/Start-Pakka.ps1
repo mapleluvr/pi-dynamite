@@ -88,8 +88,8 @@ try {
        $report.provider -ne 'openai' -or $report.model -ne 'gpt-6.3-astra' -or $report.api -ne 'openai-responses' -or
        $state.thinkingLevel -ne 'xhigh' -or $report.encoding -ne 9001 -or
        $report.target.mode -ne 'tokens' -or $report.target.tokens -gt 0.8*$report.contextWindow) {throw 'Check model, context window, tokenizer and auto compaction settings.'}
-    $expected='ctx_compress,ctx_expand,ctx_reduce,ctx_search'
-    $registered='ctx_compress,ctx_dig,ctx_expand,ctx_reduce,ctx_search'
+    $expected='ctx_compress,ctx_expand,ctx_reduce,ctx_search,ctx_write'
+    $registered='ctx_compress,ctx_dig,ctx_expand,ctx_reduce,ctx_search,ctx_write'
     if(($report.owners -join ',') -ne $registered -or 'ctx_dig' -in $report.tools -or $report.stray -or
        'ctx-dig' -notin $commands -or 'ctx-check' -notin $commands -or 'ctx-continue' -notin $commands -or
        'ctx-cancel' -notin $commands -or 'ctx-takeover' -notin $commands -or 'dynamite' -notin $commands) {throw 'Unexpected context tools or global prompt. Trial halted.'}

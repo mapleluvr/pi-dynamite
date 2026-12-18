@@ -21,28 +21,37 @@ import {
 
 const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 
+export function phaseAddress(s: Snapshot, id: number) {
+	const scope = JSON.stringify([s.identity.sessionId, s.path]);
+	const block = s.state.blocks.get(id);
+	if (!block) throw Error("Summary unavailable");
+	return { id:"block:" + id, version:digest([scope, block]) };
+}
+
 /** A disposable, path-scoped cache. The Pi session remains the only raw source. */
 export class PiReader {
-	private active?: { scope: string; db: DatabaseSync; index: ContextIndex };
+	private indexes = new Map<string, { scope: string; db: DatabaseSync; index: ContextIndex }>();
 
 	close() {
-		this.active?.db.close();
-		this.active = undefined;
+		for (const { db } of this.indexes.values()) db.close();
+		this.indexes.clear();
 	}
 
-	private indexFor(scope: string) {
-		if (this.active?.scope !== scope) {
-			this.close();
-			const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
-			const db = new DatabaseSync(":memory:");
-			try {
-				this.active = { scope, db, index: createContextIndex(db) };
-			} catch (error) {
-				db.close();
-				throw error;
-			}
+	private indexFor(scope: string, mode: string) {
+		const slot = this.indexes.get(mode);
+		if (slot?.scope === scope) return slot.index;
+		slot?.db.close();
+		this.indexes.delete(mode);
+		const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+		const db = new DatabaseSync(":memory:");
+		try {
+			const index = createContextIndex(db);
+			this.indexes.set(mode, { scope, db, index });
+			return index;
+		} catch (error) {
+			db.close();
+			throw error;
 		}
-		return this.active.index;
 	}
 
 	open(snapshot: Snapshot, view: HostView, config: DynamiteConfig) {
@@ -64,12 +73,27 @@ export class PiReader {
 			text: e.messages.map(rawContextText).join("\n"),
 		});
 		const summary = (b: typeof blocks[number]) => ({
-			id: "block:" + b.blockId, version: digest([scope, b]), text: b.text,
+			...phaseAddress(snapshot, b.blockId), text: b.text,
 		});
 
-		// Resolve an address against the same on-path entries as search. Render
-		// and hash only its document, without opening the search database.
-		const document = (id: string) => {
+		// Only committed notes are searchable. A known draft revision is
+		// readable by exact identity within its own Session branch.
+		const history = new Map<string, ContextDocument>();
+		for (const d of state.decisions) {
+			const id = "decision:" + d.id;
+			history.set(id, { id, version:d.id, kind:"raw", text:d.reason!, role:"decision", resident:false,
+				sourceEntryIds:d.atHostEntryId ? [d.atHostEntryId] : [] });
+		}
+		const retired = new Set(state.applied.flatMap(t => t.kind === "write" ? [t.entryId] : []));
+		for (const { draft:d } of state.notes.delivered.values()) {
+			history.set(d.note, { id:d.note, version:d.id, kind:"raw", role:"agent-note", text:d.text,
+				resident:!retired.has(d.note),
+				sourceEntryIds:[d.atHostEntryId] });
+		}
+		const document = (id: string, version?: string) => {
+			const d = version && state.notes.revisions.get(version);
+			if (d && d.note === id) return { version:d.id, text:d.text };
+			if (history.has(id)) return history.get(id);
 			if (id.startsWith("entry:")) {
 				const entry = entries.find(e => e.entryId === id.slice(6));
 				return entry && raw(entry);
@@ -90,7 +114,7 @@ export class PiReader {
 			const hidden = new Set(state.applied.flatMap((t) => (t.kind === "message" ? [t.entryId] : [])));
 			const omitted = projection.reducedBlocks;
 			for (const r of pairProjection(snapshot).ranges) for (const id of r.sourceEntryIds) hidden.add(id);
-			const documents: ContextDocument[] = [];
+			const documents: ContextDocument[] = [...history.values()];
 			for (const b of blocks) {
 				if (applied.has(b.blockId)) for (const id of b.originalBlockIds) hidden.add(id);
 			}
@@ -105,15 +129,47 @@ export class PiReader {
 			const revision = digest(documents.map(d => [d.id, d.version, d.resident]));
 			// Keep complete membership in the journal. A long phase can have thousands of sources.
 			const data = { scope, revision, documents, complete: true, sourceRefLimit: 4 };
-			const index = this.indexFor(scope);
-			index.synchronize(data, {
-				continuation: !!input.cursor,
-				filterResident: input.includeResident === false,
-			});
-			return measured(createContextReader(index, data, entries, count).search(input));
+			// An exact query already has the complete raw text available. Apply the
+			// reader's literal predicate once before building FTS chunks. Keep all
+			// source metadata for enrichment and the canonical reader for budgets,
+			// cursor validation, positions and the final match.
+			const literal = input.mode === "exact" && input.query?.length <= 2048 && input.query.trim()
+				? new RegExp(input.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu") : undefined;
+			const candidates = literal ? { ...data, documents: documents.filter(d => literal.test(d.text)),
+				revision: digest([revision, input.query]) } : data;
+			const index = this.indexFor(scope, literal ? "exact" : "lexical");
+			// Keep ranking fixed across pages. On a cold branch, advance a bounded
+			// number of slices per request instead of charging a model turn per slice.
+			for (let i = 0; i < 8; i++) {
+				const progress = index.synchronize(candidates, {
+					chunkBudget: 1024,
+					continuation: !!input.cursor,
+					filterResident: input.includeResident === false,
+				});
+				if (input.cursor || progress.complete || !progress.writtenChunks) break;
+			}
+			// The shared reader excludes the open search invocation, including on
+			// continuation pages. A nested call has a Codemode carrier in Pi.
+			// Adapt only that invocation view, never the indexed evidence or versions.
+			const calls = entries.slice();
+			for (let i = calls.length - 1; i >= 0; --i) {
+				const e = calls[i];
+				if (e.messages.every(m => m.role === "toolResult")) continue;
+				calls[i] = { ...e, messages: e.messages.map(m => m.role === "assistant" && Array.isArray(m.content)
+					? { ...m, content: m.content.map(p => p.type === "toolCall" && p.name === "codemode"
+						? { ...p, name: "ctx_search" } : p) } : m) };
+				break;
+			}
+			const reader = createContextReader(index, data, calls, count);
+			let page = reader.search(input);
+			// Literal scan positions can cross many empty slices, even after
+			// indexing finished. Keep the first real page and its exact budget.
+			for (let i = 0; i < 31 && page.cursor && !page.hits.length; i++)
+				page = reader.search({ ...input, cursor: page.cursor });
+			return measured(page);
 		};
 		return {
-			expand: (input: ContextRead) => measured(expandContext(input, { scope, entries, document }, count)),
+			expand: (input: ContextRead) => measured(expandContext(input, { scope, entries, document: id => document(id, input.version) }, count)),
 			search,
 		};
 	}

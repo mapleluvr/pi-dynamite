@@ -24,6 +24,7 @@ import {
 	readdirSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { emptyNotes, foldWrite, parseWrite, type WriteRecord } from "./notes.ts";
 
 export const DYNAMITE_DIR_NAME = "dynamite";
 export const DYNAMITE_SESSIONS_DIR_NAME = "sessions";
@@ -97,6 +98,7 @@ export type BlockRecord = {
 export type ReduceOperation = "queue" | "unqueue" | "apply";
 
 export type ReduceTargetRecord =
+	| { kind: "write"; entryId: string }
 	| { kind: "message"; entryId: string; callGroup?: string }
 	| { kind: "reasoning"; entryId: string; selective?: true }
 	| { kind: "block"; blockId: number };
@@ -110,6 +112,7 @@ export type ReduceRecord = {
 	targets: ReduceTargetRecord[];
 	/** Who queued it; `apply` records are written by the engine itself. */
 	source?: "user" | "model";
+	reason?: string;
 	trigger?: string;
 	releasedTokens?: number;
 };
@@ -187,7 +190,9 @@ export type PauseRecord = Anchored & {
 	cutTarget?: number;
 	fingerprint: string;
 };
+
 export type StoreRecord =
+	| WriteRecord
 	| PauseRecord
 	| PrefixRecord
 	| CutRecord
@@ -200,6 +205,8 @@ export type StoreRecord =
 	| CursorRecord;
 
 export type StoreState = {
+	notes: ReturnType<typeof emptyNotes>;
+	decisions: ReduceRecord[];
 	prefix: Map<string, import("./vendor/step-feedback.js").PrefixDecision>;
 	retiredBlockIds: Set<number>;
 	cut?: CutRecord;
@@ -333,6 +340,7 @@ function asStringArray(value: unknown): string[] | undefined {
 function parseTarget(value: unknown): ReduceTargetRecord | undefined {
 	const raw = fields(value);
 	if (!raw) return undefined;
+	if (raw.kind === "write" && typeof raw.entryId === "string") return {kind:"write", entryId:raw.entryId};
 	if (raw.kind === "reasoning") {
 		const entryId = asString(raw.entryId);
 		if (raw.selective !== undefined && raw.selective !== true) return undefined;
@@ -515,6 +523,7 @@ function parseReduce(raw: Record<string, unknown>): ReduceRecord | undefined {
 	};
 	if (raw.source === "user" || raw.source === "model")
 		record.source = raw.source;
+	if (typeof raw.reason === "string") record.reason = raw.reason;
 	const trigger = asString(raw.trigger);
 	if (trigger) record.trigger = trigger;
 	const releasedTokens = asNumber(raw.releasedTokens);
@@ -593,6 +602,7 @@ function parseCursor(raw: Record<string, unknown>): CursorRecord | undefined {
 export function asRecord(value: unknown): StoreRecord | undefined {
 	const raw = fields(value);
 	if (!raw) return undefined;
+	if (raw.type === "write") return parseWrite(raw);
 	if (raw.type === "pair-edit") return decodePairRecord(raw);
 	switch (raw.type) {
 		case "dynamite-header":
@@ -689,6 +699,7 @@ export function foldRecords(
 	ancestors: ReadonlySet<string> | null,
 ): StoreState {
 	const state: StoreState = {
+		notes: emptyNotes(), decisions: [],
 		prefix: new Map(),
 		legacyAppliedCount: 0,
 		retiredBlockIds: new Set(),
@@ -740,7 +751,14 @@ export function foldRecords(
 			state.runs.push(record);
 			continue;
 		}
+		if (record.type === "write") {
+			// A cross-session count has no selected branch. Mutually exclusive
+			// revisions may share the same parent draft on sibling branches.
+			if (ancestors !== null) foldWrite(state.notes, record);
+			continue;
+		}
 		if (record.type === "reduce") {
+			if (record.op === "queue" && record.reason) state.decisions.push(record);
 			for (const target of record.targets) {
 				if (record.op === "queue") {
 					// A whole Gemini mark subsumes a waiting reasoning mark.

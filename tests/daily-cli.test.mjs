@@ -27,6 +27,7 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 		sessions = join(cwd, "sessions"),
 		session = join(sessions, "active.jsonl");
 	const transport = protocolFixture(api);
+	const codemode = actions.some(a => a?.[0] === "codemode");
 	const service = await start({
 		actions,
 		reply: tour.length
@@ -47,6 +48,10 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 				resultSizes: Array.from(history.matchAll(/\[text (~?\d+) tok\]/g), match => match[1]),
 				layout: body.contents ? "contents" : body.input ? "input" : body.messages ? "messages" : undefined,
 				readResults: history.split("SOURCE_572").length - 1,
+				lastRole: (body.input ?? body.messages ?? body.contents ?? []).at(-1)?.role,
+				latestAfterNote: history.lastIndexOf("LOCAL_ONLY_572") > history.lastIndexOf(" · Agent note · "),
+				notes: (history.match(/ · Agent note · /g) ?? []).length,
+				noteRole: (body.input ?? body.messages ?? body.contents ?? []).find?.(m => JSON.stringify(m.content ?? m.parts ?? "").includes(" · Agent note · "))?.role,
 				folded: history.includes("completed tools #2"),
 				phase: history.includes("[Compaction:1]"),
 				merged: history.includes("[Compaction:2]"),
@@ -102,6 +107,7 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 		join(agent, "settings.json"),
 		JSON.stringify({
 			packages: [pkg],
+			...(codemode ? { defaultTools: ["read", "write", "codemode", "ctx_write", "ctx_reduce", "ctx_expand"] } : {}),
 			transport: "sse",
 			compaction: { enabled: false },
 			retry: { enabled: false },
@@ -198,6 +204,7 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 				"--no-approve",
 				"--no-skills",
 				"--no-context-files",
+				...(codemode ? ["-e", "builtin:codemode"] : []),
 				"--model",
 				provider + "/" + model,
 				"--session-dir",
@@ -270,6 +277,11 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 			async nextRun() {
 				await until(e => e.type === "agent_end");
 				service.check();
+			},
+			async interrupt() {
+				const closed = once(child, "close");
+				assert(child.kill("SIGKILL"));
+				await closed;
 			},
 			async close() {
 				// Separate the Windows native RPC close race from request observations.
@@ -436,12 +448,16 @@ test("Responses: corroborate 1.9×, return to 1× and exclude a spike in the sam
 
 for (const api of [responses, chat]) {
 	test(api + ": calibration follows saved replies across restarts with legacy trust disabled", async t => {
-		const f = await setup(t, api, [undefined, undefined, undefined]);
+		// Synthetic aligned usage for the ~2.5k tool loadout. The signed
+		// Responses fixture cannot be counted by the text-only prefix simulator.
+		const f = await setup(t, api, [undefined, undefined, undefined], false, [],
+			n => ({total: 2450 + 48 * n, hit: 0}));
 		f.profile({trustUsage:false});
 		const pi = await f.open();
 		await pi.prompt("TASK_572");
 		await pi.prompt("again");
 		await pi.prompt("/ctx-info --full", "adaptive occupancy");
+		assert.match(pi.notices.at(-1), /branch usage: 2\/2 matched/);
 		const reading = pi.notices.at(-1).match(/adaptive occupancy: [^\n]+/)?.[0];
 		assert.match(reading, /aligned/);
 		await pi.close();
@@ -1141,6 +1157,161 @@ for (const api of [responses, chat, "anthropic-messages", "google-generative-ai"
 		await again.close();
 	});
 }
+for (const api of [responses, chat, "openai-codex-responses", "anthropic-messages", "google-generative-ai"]) test(api + ": actual Pi Write joins a cleanup once across reopens, with local help", async t => {
+	const write = ["ctx_write", { text: "Check job id. Verify live state.", key: "handoff" }];
+	const f = await setup(t, api, [read, undefined, write, undefined, undefined, undefined]);
+	f.profile({}, {protectedTail:{steps:2,tokens:1}});
+	const pi = await f.open();
+	await pi.prompt("/ctx-dig --help", "Usage: /ctx-dig");
+	assert.equal(f.rows.length, 0);
+	await pi.prompt("TASK_572");
+	await pi.prompt("Record next step");
+	assert(f.rows.length === 4, JSON.stringify(pi.notices));
+	assert(f.rows.every(row => row.notes === 0));
+	await pi.prompt("/ctx-reduce #2-3", "queued");
+	const before=f.journal().length;
+	await pi.prompt("/ctx-flush --help", "Usage: /ctx-flush");
+	await pi.prompt("/ctx-info --help", "Usage: /ctx-info");
+	assert.equal(f.journal().length,before);
+	await pi.prompt("/ctx-flush","Agent note");
+	await pi.close();
+	for (let n=4;n<=5;n++) {
+		const next=await f.open();
+		await next.prompt("continue");
+		assert.equal(f.rows.length,n+1,JSON.stringify(next.notices));
+		assert.equal(f.rows[n].notes,1);
+		assert.equal(f.rows[n].noteRole,api === "google-generative-ai" ? "model" : "assistant");
+		assert(f.rows[n].folded);
+		await next.close();
+	}
+	assert.equal(f.entries().filter(e=>e.message?.toolName==="read").length,1);
+	assert.equal(f.journal().filter(e=>e.type==="write"&&e.op==="apply").length,1);
+});
+
+for (const api of [responses, chat, "openai-codex-responses", "anthropic-messages", "google-generative-ai"]) {
+	test(api + ": pressure on a new user correction keeps that input after the Agent note", async t => {
+		const write = ["ctx_write", { text: "Check remote access first", key: "handoff" }];
+		const f = await setup(t, api, [read, undefined, write, undefined, undefined, undefined]);
+		writeFileSync(join(f.cwd, "source.txt"), "SOURCE_572 ".repeat(2400));
+		f.profile({}, {protectedTail:{steps:2,tokens:1}});
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		await pi.prompt("Prepare the handoff");
+		await pi.prompt("/ctx-reduce #2-3", "queued");
+		f.profile({}, {threshold:{mode:"tokens",tokens:1200}, protectedTail:{steps:2,tokens:1}});
+		await pi.prompt("LOCAL_ONLY_572");
+		const next = f.rows[4];
+		assert.equal(next?.notes, 1, JSON.stringify(pi.notices));
+		assert.equal(next.lastRole, "user");
+		assert(next.latestAfterNote);
+		await pi.close();
+		const again = await f.open();
+		await again.prompt("continue");
+		assert.equal(f.rows[5].notes, 1);
+		assert(f.rows[5].latestAfterNote);
+		await again.close();
+	});
+}
+
+for (const api of ["anthropic-messages", "google-generative-ai"]) {
+	test(api + ": a mid-turn automatic Write leaves tool results at the end rather than generating a prefill", async t => {
+		const f = await setup(t, api, [read, undefined, ["ctx_write",{text:"Check the receipt"}], undefined,
+			["ctx_reduce", {tags:"#2-3"}], undefined, undefined]);
+		writeFileSync(join(f.cwd, "source.txt"), "SOURCE_572 ".repeat(2400));
+		f.profile({}, {threshold:{mode:"tokens",tokens:1200}, protectedTail:{steps:2,tokens:1}});
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		await pi.prompt("Prepare");
+		await pi.prompt("mark");
+		assert.equal(f.rows[5]?.notes, 1, JSON.stringify(pi.notices));
+		assert.equal(f.rows[5].lastRole, "user");
+		await pi.prompt("continue");
+		assert.equal(f.rows[6].notes, 1);
+		assert.equal(f.entries().filter(e=>e.message?.toolName==="ctx_reduce").length,1);
+		await pi.close();
+	});
+}
+
+test("Pi Codemode: inspect a failed wrapper after restarting and recover its committed effects without replay", async t => {
+	const fail = ["codemode", {code:`
+		await tools.read({path:"source.txt",offset:null,limit:null});
+		await tools.ctx_write({key:"job",text:"pilot"});
+		await tools.ctx_write({key:"job",text:"check the receipt first"});
+		store("unfinished",1);
+		throw Error("wrapper failed");
+		await tools.ctx_reduce({tags:"#1",reason:"not executed"});
+	`}];
+	const check = ["codemode", {code:`
+		const {results} = JSON.parse(await tools.ctx_expand({view:"failures"}));
+		const {writes} = JSON.parse(await tools.ctx_expand({view:"preview"}));
+		return [results[0].nested.map(c=>c.tool).join(","),writes[0].text,load("unfinished")===undefined?"not stored":"unexpected"];
+	`}];
+	const f = await setup(t, responses, [fail, undefined, check, undefined]);
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	await pi.close();
+	const next = await f.open();
+	await next.prompt("inspect only");
+	await next.close();
+	const results = f.entries().filter(e=>e.message?.toolName==="codemode").map(e=>e.message);
+	assert.equal(results.length,2);
+	assert(results[0].isError, JSON.stringify(results[0].content));
+	const text=JSON.stringify(results[1].content);
+	assert.match(text,/read,ctx_write,ctx_write/);
+	assert.match(text,/check the receipt first/);
+	assert.match(text,/not stored/);
+	assert.equal(f.journal().filter(r=>r.type==="write").length,2);
+	assert.equal(f.journal().filter(r=>r.type==="reduce").length,0);
+});
+
+test("abrupt Pi exit: verify partial effects, correct a stale job status and finish only the missing report", async t => {
+	const script = code => ["codemode", { code }];
+	const reserve = script(`
+		await tools.write({path:"reservation", content:"reserved"})
+		await tools.ctx_write({key:"job", text:"Remote job was running. Check before retry."})
+		throw Error("interrupted between reservation and report")
+	`);
+	const recover = script(`
+		const {users} = JSON.parse(await tools.ctx_expand({view:"resume"}))
+		const {results:[failed]} = JSON.parse(await tools.ctx_expand({view:"failures"}))
+		const {text} = JSON.parse(await tools.ctx_expand({tag:failed.callTag}))
+		if (!users[0].text.includes("LOCAL_ONLY_572") || !text.includes("reservation") ||
+			!failed.nested.some(c => c.tool==="write" && c.status==="ok")) throw Error("missing evidence")
+		const job = await tools.read({path:"reservation", offset:null, limit:null})
+		if (!job.includes("stopped-127")) throw Error("missing or replayed reservation")
+		return tools.write({path:"report", content:"127 done; stopped; local only"})
+	`);
+	const f = await setup(t, responses, [read, undefined, reserve, undefined, recover, undefined, undefined]);
+	const reservation = join(f.cwd, "reservation"), report = join(f.cwd, "report");
+	writeFileSync(join(f.cwd, "source.txt"), "SOURCE_572 ".repeat(2400));
+	const protectedTail = { steps: 2, tokens: 1 };
+	f.profile({}, { protectedTail });
+	const first = await f.open();
+	await first.prompt("TASK_572");
+	await first.prompt("Reserve a remote job");
+	assert.equal(readFileSync(reservation, "utf8"), "reserved");
+	assert(!existsSync(report));
+	await first.prompt("/ctx-reduce #2-3", "queued");
+	await first.interrupt();
+
+	writeFileSync(reservation, "stopped-127");
+	f.profile({}, { protectedTail, threshold: { mode: "tokens", tokens: 1200 } });
+	const next = await f.open();
+	await next.prompt("LOCAL_ONLY_572");
+	assert.equal(f.rows[4].notes, 1);
+	assert(f.rows[4].latestAfterNote);
+	assert.equal(readFileSync(report, "utf8"), "127 done; stopped; local only");
+	await next.interrupt();
+
+	const again = await f.open();
+	await again.prompt("Continue");
+	await again.close();
+	assert.equal(f.rows[6].notes, 1);
+	assert.equal(readFileSync(reservation, "utf8"), "stopped-127");
+	assert.equal(f.entries().filter(e => e.message?.toolName === "codemode").length, 2);
+	assert.equal(f.journal().filter(e => e.type === "write" && e.op === "apply").length, 1);
+});
+
 test("Pi lifecycle: mark a small pair, fold, summarize, reopen and use the original by tag", async t => {
 	const phase = ["ctx_compress", {id:"work", tags:"#1-4", replacementText:"Report saved, source #3."}];
 	const merge = ["ctx_compress", { id:"review", tags:"Compaction:1,#5-6",

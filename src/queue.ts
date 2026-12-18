@@ -76,6 +76,7 @@ export function surveyQueue(input: {
 	tokensByEntry: ReadonlyMap<string, number>;
 	/** Separate from message credit. Missing means replay is suspended on this route. */
 	reasoningByEntry?: ReadonlyMap<string, number>;
+	noteTokens?: (id: string) => number | undefined;
 	/** Blocks that exist and passed verification. */
 	availableBlockIds: ReadonlySet<number>;
 	reducedBlockIds: ReadonlySet<number>;
@@ -84,6 +85,13 @@ export function surveyQueue(input: {
 	let queuedTokens = 0;
 
 	for (const target of input.pending) {
+		if (target.kind === "write") {
+			const tokens = input.noteTokens?.(target.entryId);
+			items.push({ target, tokens: tokens ?? 0, countable: tokens !== undefined,
+				reason: tokens === undefined ? "gone" : undefined });
+			queuedTokens += tokens ?? 0;
+			continue;
+		}
 		if (target.kind === "block") {
 			const ready =
 				input.availableBlockIds.has(target.blockId) &&

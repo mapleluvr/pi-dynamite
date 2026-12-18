@@ -16,7 +16,7 @@ import { SessionJournal, journalPath, previewJournal, inspectJournal, digest } f
 import { AdmissionError, admitRequest, type Route } from "./admission.ts";
 import { budgetAdvice, budgetReport, canInferInput, outputBudget, type OutputBudget } from "./output-budget.ts";
 import { capacityReport, type OutputFit } from "./provider-capacity.ts";
-import { object } from "./transcript.ts";
+import { anthropic, google, object } from "./transcript.ts";
 import type { Admission, CleanupLanding, CutRecord, PauseRecord } from "./store.ts";
 import { stableHints, type PrefixDecision } from "./vendor/step-feedback.js";
 import { PiReader } from "./reader.ts";
@@ -72,7 +72,9 @@ import {
 	type CursorRecord,
 	totalUsage,
 } from "./store.ts";
-import { formatTarget, type TagTarget } from "./tags.ts";
+import { applyWrites, agentNote, foldWrite, receipt as noteReceipt, submitWrite, type WriteInput } from "./notes.ts";
+import { workingHistory, excerpt, safeLocalText, type HistoryView } from "./working-history.ts";
+import { formatTarget, parseTags, type TagTarget } from "./tags.ts";
 import {
 	contextStepsBefore,
 	selectCompressionWindows,
@@ -169,10 +171,11 @@ export type DynamiteStatus = {
 		"imageBudget" | "possibleReasoningDrop" | "material" | "fixed" | "toolTokens"> & ReturnType<Reading["composition"]> & {
 		text: string;
 		toolBasis?: "wire" | "loadout";
-		removed?: { items: number; partial: number; tail: number };
+		removed?: { items: number; partial: number; tail: number; bound?: number };
 	};
 	changes: {
 		blocks: number; pairs: number; protectedPairs: number;
+		writes: { id: string; version: string; revision: number; tokens: number; ready: boolean }[];
 		readyReasoning: number; appliedReasoning: number;
 		landing?: CleanupLanding;
 		key?: string; preview?: number; exposed?: number; hold?: boolean; last?: string;
@@ -353,6 +356,7 @@ export class DynamiteRuntime {
 			authorized,
 			cutTarget,
 			ready: delivery.ready,
+			appending: delivery.staged.some(r => r.type === "write" && r.op === "apply"),
 			timestamp: this.now(),
 		});
 		if (fit) {
@@ -449,6 +453,20 @@ export class DynamiteRuntime {
 		const config = this.config(view);
 		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
 		const snapshot = this.snapshot(view, config);
+		const existing = [...snapshot.state.notes.revisions.values()].find(d => d.compression === input.id);
+		if (existing && !("tags" in input)) return { ...noteReceipt(existing, snapshot.state), id: input.id, note: existing.note };
+		if ("tags" in input && (existing || /write:/i.test(input.tags))) {
+			const parsed = parseTags(input.tags);
+			const replaces = parsed.targets.flatMap(t => t.kind === "write" ? [t.entryId] : []);
+			if (!input.id.trim() || input.id.length > 128 || Buffer.byteLength(input.replacementText) > 65536 ||
+				(input.reason?.length ?? 0) > 2000 || !replaces.length || parsed.invalid.length || replaces.length !== parsed.targets.length ||
+				snapshot.state.pairRecords.some(p => p.id === input.id) ||
+				[...snapshot.state.blocks.values()].some(b => b.change?.id === input.id))
+				throw Error("Use a unique compression id and only applied Write IDs for a note merge");
+			const reply = this.queueNote(view, { text: input.replacementText }, input.id, { id: input.id, replaces, reason: input.reason });
+			const { tokens: _tokens, ...rest } = reply;
+			return { ...rest, id: input.id, note: reply.id };
+		}
 		if ("tags" in input && this.inFlight.has(snapshot.path))
 			throw Error("Compression in flight; inspect its result first");
 		const { record, receipt } = replacement(snapshot, input, this.nextBlockId(snapshot), this.now());
@@ -526,8 +544,8 @@ export class DynamiteRuntime {
 	}
 
 	/** Side-effect-free preview shared by the request planner and the workbench. */
-	private readyProjection(snapshot: Snapshot, messages: MessageLike[], legacy: LegacyDisplay, first: ProjectionOutcome) {
-		const survey = surveyFor(snapshot, committedBlocks(snapshot));
+	private readyProjection(snapshot: Snapshot, messages: MessageLike[], legacy: LegacyDisplay, first: ProjectionOutcome, forecast = false) {
+		const survey = surveyFor(snapshot, committedBlocks(snapshot), forecast);
 		const blocks = candidateBlocks(snapshot);
 		const targets = selectTriggerTargets(survey.items);
 		const pairs = pairProjection(snapshot);
@@ -540,6 +558,12 @@ export class DynamiteRuntime {
 				appliedPairIds: new Set([...snapshot.state.appliedPairIds, ...pairIds]),
 				committedBlockIds: adopt(snapshot.state, blocks),
 			};
+			const writes = applyWrites(snapshot, forecast);
+			if (writes) {
+				// Only the pending and delivered maps change during application.
+				state.notes = { ...state.notes, queued: new Map(state.notes.queued), delivered: new Map(state.notes.delivered) };
+				for (const event of writes) foldWrite(state.notes, event);
+			}
 			after = this.projectOnce({ ...snapshot, state }, messages, legacy);
 		}
 		return { survey, blocks, targets, pairs, pairIds, after };
@@ -771,6 +795,79 @@ export class DynamiteRuntime {
 
 	private readonly reads = new PiReader();
 
+	queueNote(view: HostView, input: WriteInput, request: string, merge?: { id: string; replaces: string[]; reason?: string }) {
+		const config = this.config(view);
+		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
+		const s = this.snapshot(view, config);
+		// Providers may recycle call IDs on a later Assistant step. Parallel
+		// results and Codemode bookkeeping may move the leaf within this step.
+		let owner: string | undefined;
+		for (let i = s.alignmentEntries.length - 1; !merge && i >= 0; i--) {
+			const entry = s.alignmentEntries[i];
+			if (entry.messages.every(m => m.role === "toolResult")) continue;
+			if (entry.messages.some(m => m.role === "assistant" && Array.isArray(m.content) &&
+				m.content.some(p => p.type === "toolCall" && (p.name === "codemode" || p.id === request))))
+				owner = entry.entryId;
+			break;
+		}
+		const invocation = merge ? "merge:" + request : "write:" + JSON.stringify([owner, request]);
+		const { record, draft } = submitWrite(s, input, invocation, this.now(), merge);
+		const tokens = this.sizing!.weight(agentNote(draft));
+		if (record) {
+			this.write(s, [record]);
+			foldWrite(s.state.notes, record);
+		}
+		return { ...noteReceipt(draft, s.state), tokens };
+	}
+
+	history(view: HostView, kind: HistoryView, before?: number) {
+		const config = this.config(view);
+		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
+		if (kind !== "preview") {
+			const s = this.snapshot(view, config, undefined, this.inspectionJournal(view.session()));
+			return workingHistory(s, kind, before);
+		}
+		const { status, snapshot, after, survey, ready } = this.inspect(view, config, true);
+		const summaries = [...snapshot.state.blocks.values()].filter(b => !snapshot.state.committedBlockIds.has(b.blockId) && !snapshot.state.retiredBlockIds.has(b.blockId) && b.verified);
+		const { changes } = status;
+		return {
+			awaitingResults: changes.writes.some(w => w.ready) && !applyWrites(snapshot),
+			before: status.occupancy?.tokens, after: changes.preview,
+			net: changes.preview === undefined ? 0 : (status.occupancy?.tokens ?? 0) - changes.preview,
+			ready: status.queue.ready, waiting: status.queue.waiting, pairs: changes.pairs,
+			marks: survey.items.slice(-32).map(({ target:t, reason }) => ({
+				id:t.kind === "block" ? "Compaction:"+t.blockId : t.kind === "write" ? t.entryId :
+					(t.kind === "reasoning" ? "Reasoning:" : "#") + snapshot.ordinals.get(t.entryId),
+				state:reason ?? "ready" })),
+			notes: after.owners.flat().filter(id => id.startsWith("Write:")),
+			phases: after.appliedBlockIds.map(id=>"Compaction:"+id),
+			replacing: ready.map(b => "Compaction:"+b.blockId),
+			waitingSummaries: summaries.filter(b => !ready.includes(b)).map(b => "Compaction:"+b.blockId),
+			remainingMarks: Math.max(0, survey.items.length - 32),
+			writes: changes.writes.map(row => {
+				const draft = snapshot.state.notes.queued.get(row.id)!;
+				return { ...row, key: draft.key, replaces: draft.replaces, text: excerpt(draft.text) };
+			}),
+			tail: after.messages.slice(-4).map(m => excerpt(rawContextText(m))),
+		};
+	}
+
+	/** An explicit local read never takes a writer or enters the model history. */
+	localHistory(view: HostView, input: { tag: number } | { id: string; version: string }) {
+		const config = this.config(view);
+		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
+		const s = this.snapshot(view, config, undefined, this.inspectionJournal(view.session()));
+		const reader = this.reads.open(s, view, config);
+		let page = reader.expand(input);
+		const parts = [page.text];
+		while (page.nextOffset !== null) {
+			if (!page.text || page.nextOffset <= page.offset) throw Error("Source unavailable");
+			page = reader.expand({ id: page.id, version: page.version, offset: page.nextOffset });
+			parts.push(page.text);
+		}
+		return safeLocalText(parts.join(""));
+	}
+
 	reader(view: HostView) {
 		const config = this.config(view);
 		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
@@ -783,7 +880,8 @@ export class DynamiteRuntime {
 		const snapshot = this.snapshot(view, config),
 			pairs = pairView(snapshot);
 		if (!("edits" in input)) return pairs.receipt(input.id) ?? this.compression(input, view);
-		if ([...snapshot.state.blocks.values()].some((b) => b.change?.id === input.id))
+		if ([...snapshot.state.notes.revisions.values()].some(d => d.compression === input.id) ||
+			[...snapshot.state.blocks.values()].some((b) => b.change?.id === input.id))
 			throw Error("Compression identity reused");
 		const { receipt, record } = pairs.submit(input, this.now());
 		if (record) this.write(snapshot, [record]);
@@ -804,8 +902,7 @@ export class DynamiteRuntime {
 		if (!original || original.role !== (tag === row.tag ? "assistant" : "toolResult"))
 			throw Error("Source unavailable.");
 		const { role, content } = original;
-		return rawContextText({ role, content }).replaceAll("\r\n", "\n")
-			.replace(/[\p{Cc}\p{Bidi_Control}]/gu, c => c === "\n" ? c : "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+		return safeLocalText(rawContextText({ role, content }));
 	}
 
 	/** Re-resolve the exact approved item under the writer. No lookup by ordinal alone. */
@@ -828,13 +925,14 @@ export class DynamiteRuntime {
 		targets: readonly TagTarget[],
 		source: "user" | "model",
 		view: HostView,
+		reason?: string,
 	): QueueResult {
 		const config = this.config(view);
-		return this.queueTargets(targets, source, view, config, this.snapshot(view, config));
+		return this.queueTargets(targets, source, view, config, this.snapshot(view, config), reason);
 	}
 
 	private queueTargets(targets: readonly TagTarget[], source: "user" | "model", view: HostView,
-		config: DynamiteConfig, snapshot: Snapshot): QueueResult {
+		config: DynamiteConfig, snapshot: Snapshot, reason?: string): QueueResult {
 		const results = resultIds(snapshot);
 		const covered = coveredEntryIds(projectionBlocks(committedBlocks(snapshot)));
 		const paired = pairProjection(snapshot).occupied;
@@ -845,6 +943,14 @@ export class DynamiteRuntime {
 		const rejected: QueueResult["rejected"] = [];
 
 		for (const target of targets) {
+			if (target.kind === "write") {
+				const label = target.entryId;
+				if (!snapshot.state.notes.delivered.has(label) ||
+					[...snapshot.state.notes.queued.values()].some(d => d.replaces?.includes(label)))
+					rejected.push({ label, reason: "Write unavailable or reserved by a merge" });
+				else candidates.push({ label, target });
+				continue;
+			}
 			if (target.kind !== "block") {
 				const label = formatTarget(target);
 				const entryId = snapshot.entryIdByOrdinal.get(target.ordinal);
@@ -896,6 +1002,7 @@ export class DynamiteRuntime {
 				atHostEntryId: snapshot.leafId,
 				op: "queue",
 				targets: accepted.map((entry) => entry.target),
+				...(reason?.trim() ? { reason } : {}),
 				source,
 			};
 			this.write(snapshot, [record]);
@@ -1247,10 +1354,16 @@ export class DynamiteRuntime {
 					"nothing to flush: no completed compaction candidate and no countable reduce item (queue and store unchanged)",
 			};
 		}
+		const writeCount = status.changes.writes.filter(w => w.ready).length;
+		const ceiling = config.tokenProfiles?.find(p => meter.sizing.route && routeKey(p) === routeKey(meter.sizing.route))?.hardInputTokens;
+		if (writeCount && status.changes.preview !== undefined &&
+			status.changes.preview > Math.min(ceiling ?? Infinity, meter.contextWindow ?? Infinity))
+			return { ok:false, message:"Projected context exceeds capacity. Shorten or withdraw pending Writes in Changes." };
 		const committed = this.commitTrigger(view, snapshot, "flush", survey,
 			{ before: meter.tokens, projected: status.changes.preview, policy: policyRange(config, meter.contextWindow) });
 		if (!committed.changed) return { ok: false, message: "nothing to apply" };
 		const parts: string[] = [];
+		if (writeCount) parts.push("appended " + writeCount + " Agent note(s)");
 		if (pairCount) parts.push(`applied ${pairCount} Tool Pair edit(s)`);
 		if (ready.length > 0)
 			parts.push(
@@ -1304,12 +1417,26 @@ export class DynamiteRuntime {
 			" · goal " + landing.goal.toLocaleString("en-US") + " · projected ~" + landing.before + " → ~" + landing.projected);
 		if (view.feedbackModel) {
 			lines.push("tokenizer: " + m.sizing.profile.status);
+			const ledger = m.ledger();
+			if (ledger.matched) {
+				lines.push(`branch usage: ${ledger.samples}/${ledger.matched} matched replies with complete raw counters (current metering scope)`);
+				if (ledger.samples) lines.push(`mean input ${Math.round(ledger.prompt / ledger.samples)} · total fresh ${ledger.fresh}` +
+					` · cache read ${ledger.cacheRead} · cache write ${ledger.cacheWrite} · output ${ledger.output}`);
+				if (ledger.applications) lines.push(`in-request cleanup: ${ledger.applications} sampled replies` +
+					` · mean input ${Math.round(ledger.landingPrompt / ledger.applications)} · total fresh ${ledger.landingFresh}`);
+				const comparisons = ledger.changedInputs + ledger.unchangedInputs;
+				if (comparisons) lines.push("Responses input at Pi hook: previous input unchanged " +
+					ledger.unchangedInputs + "/" + comparisons + " times · latest comparison " + (m.inputComparison ?? "unavailable"));
+				if (ledger.bound) lines.push(`replay across requests: ${ledger.removed}/${ledger.bound} matched items reported removed (known denominators)`);
+			}
 			const band = m.radius === undefined ? "" : " · recent error band ±" + m.radius;
 			lines.push(`adaptive occupancy: ~${m.tokens} · ${m.state}${band}`);
 			if (m.imageBudget)
 				lines.push(`new image estimate: ~${m.imageBudget.tier} tokens each${m.imageBudget.clip ? " · tile limited" : ""} · small images ~258`);
 			if (m.signedTokens || m.foreignSteps) lines.push("reasoning: ~" + m.signedTokens +
 				" signed tokens counted · " + m.foreignSteps + " foreign steps excluded");
+			if (m.retention?.bound !== undefined) lines.push("GPT reasoning: " + m.retention.bound +
+				" matched in prepared input · " + (m.retention.bound - m.retention.removed) + " without removal reports (retention unconfirmed)");
 			if (m.retention) lines.push("GPT replay: " + (m.sizing.replay ?? "default") +
 				" · last request reported removed " + m.retention.removed + " items (" + m.retention.prefix +
 				" prefix mismatch, " + m.retention.tail + " in protected tail) · " + m.retention.excluded.length +
@@ -1363,6 +1490,8 @@ export class DynamiteRuntime {
 			Object.entries(status.queue.waiting).map(([reason, n]) => " · " + n + " " + reason).join("") +
 			" · ready pairs " + status.changes.pairs +
 			(status.changes.preview === undefined ? "" : " · estimated after applying ~" + status.changes.preview));
+		if (status.changes.writes.length) lines.push("pending Writes: " + status.changes.writes.length +
+			" · ~" + status.changes.writes.reduce((n,w) => n + w.tokens,0) + " tokens · /dynamite → Changes to inspect or withdraw");
 		if (status.changes.exposed) lines.push("ready prefix: " + (status.changes.hold ? "batching" : "no hold") +
 			" · protected reasoning at risk ~" + status.changes.exposed);
 		const lastTrigger = snapshot.state.cursor?.lastTrigger;
@@ -1391,14 +1520,14 @@ export class DynamiteRuntime {
 		return structuredClone(this.inspect(view, config).status);
 	}
 
-	private inspect(view: HostView, config: DynamiteConfig) {
+	private inspect(view: HostView, config: DynamiteConfig, forecast = false) {
 		const journal = this.inspectionJournal(view.session());
 		const snapshot = this.snapshot(view, config, undefined, journal);
 		const switched = !!modelTransition(snapshot.state.lastAdmission, view.feedbackModel)?.switched;
 		const { legacy } = this.legacyDisplay(snapshot, switched);
 		const messages = snapshot.alignmentEntries.flatMap(e => e.messages);
 		const first = this.projectOnce(snapshot, messages, legacy);
-		const { survey, blocks: ready, targets, pairs, pairIds, after } = this.readyProjection(snapshot, messages, legacy, first);
+		const { survey, blocks: ready, targets, pairs, pairIds, after } = this.readyProjection(snapshot, messages, legacy, first, forecast);
 		const meter = this.measure(snapshot, view, config, first, journal?.records);
 		const committed = committedBlocks(snapshot);
 		const { signedTokens, foreignSteps, reported, accepted, gain, lastReview, imageBudget,
@@ -1410,7 +1539,11 @@ export class DynamiteRuntime {
 		const trigger = snapshot.state.cursor?.lastTrigger;
 		const protectedPairs = "receipt" in pairs ? snapshot.state.pairRecords.reduce((count, record) =>
 			count + (pairs.receipt(record.id)?.edits.filter(e => e.state === "queued" && e.reason === "protected").length ?? 0), 0) : 0;
+		const writesReady = after !== first && !!applyWrites(snapshot, forecast);
 		const changes: DynamiteStatus["changes"] = {
+			writes: [...snapshot.state.notes.queued.values()].map(d => ({
+				id: d.note, version: d.id, revision: d.revision, ready: writesReady, tokens: meter.weight(agentNote(d)),
+			})),
 			readyReasoning: targets.filter(t => t.kind === "reasoning").length,
 			appliedReasoning: snapshot.state.applied.filter(t => t.kind === "reasoning").length,
 			landing: trigger?.landing,
@@ -1451,7 +1584,7 @@ export class DynamiteRuntime {
 				toolBasis: meter.toolTokens !== undefined ? "wire" : loadout !== undefined ? "loadout" : undefined,
 				text: meter.sizing.profile.issue === "asset missing" ? "Estimate · /ctx-tokenizer" : meter.sizing.profile.status,
 				signedTokens, foreignSteps, reported, accepted, gain, lastReview, imageBudget, possibleReasoningDrop, material, fixed,
-				removed: retention && { items: retention.removed, partial: retention.partial, tail: retention.tail },
+				removed: retention && { items: retention.removed, partial: retention.partial, tail: retention.tail, bound: retention.bound },
 			},
 			changes,
 			blocks: { count: committed.length, throughStep: snapshot.state.cursor?.compressedThroughStep ?? 0 },
@@ -1467,7 +1600,7 @@ export class DynamiteRuntime {
 			outcome: last.outcome, stepRange: `${last.stepRange.from}-${last.stepRange.to}`,
 			input: last.usage.input, output: last.usage.output,
 		};
-		return { snapshot, committed, ready, survey, meter, status, journal, skippedReasoning: first.skippedReasoning };
+		return { snapshot, committed, ready, survey, meter, status, journal, after, skippedReasoning: first.skippedReasoning };
 	}
 
 	/** Highest step a ready candidate would cover (0 when none). */
@@ -1551,6 +1684,7 @@ export class DynamiteRuntime {
 			toContextMessages: view.toContextMessages,
 			protectedTail: config.protectedTail,
 		});
+		snapshot.userTail = view.feedbackModel?.api === anthropic || view.feedbackModel?.api === google;
 		if (this.sizing.replay === "selective") snapshot.selective = view.feedbackModel;
 		return snapshot;
 	}
@@ -1827,6 +1961,7 @@ export class DynamiteRuntime {
 			} satisfies ReduceRecord);
 		}
 
+		for (const write of applyWrites(snapshot) ?? []) records.push({ ...write, timestamp: this.now() });
 		const config = this.config(view);
 		const range = estimate.policy;
 		records.push({
