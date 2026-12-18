@@ -157,6 +157,7 @@ export function registerContinuations(
 	function check(ctx: ExtensionContext, explicit = false, offer = false) {
 		const config = runtime.config(view(ctx));
 		const route = activeRoute(ctx);
+		const budget = explicit && config.enabled && route && runtime.outputReport(view(ctx));
 		if (ctx.mode === "tui" && ctx.hasUI) {
 			if (!explicit && !offer) return;
 			if (explicit) tokenizer.clear(ctx);
@@ -164,7 +165,7 @@ export function registerContinuations(
 			if (config.enabled && route) {
 				const p = routePolicy(config, route, runtime.agentDir);
 				const text = routeDetails(route, p, ctx.ui.theme);
-				if (explicit) report(ctx, [summary(ctx), text, workers?.()].filter(Boolean).join("\n"));
+				if (explicit) report(ctx, [summary(ctx), text, budget, workers?.()].filter(Boolean).join("\n"));
 				else if (
 					text !== prior &&
 					(p.block || p.issue === "checksum mismatch" || p.issue === "encoder unavailable")
@@ -183,7 +184,7 @@ export function registerContinuations(
 		if (explicit || (text !== prior && config.enabled && !text.startsWith("[READY]") && ctx.hasUI))
 			report(
 				ctx,
-				[text, status, explicit && workers?.()].filter(Boolean).join("\n"),
+				[text, status, budget, explicit && workers?.()].filter(Boolean).join("\n"),
 				explicit ? "info" : "warning",
 			);
 		prior = text;
