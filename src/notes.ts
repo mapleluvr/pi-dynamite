@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { Usage } from "@earendil-works/pi-ai";
 import type { MessageLike } from "./entries.ts";
 import type { StoreState } from "./store.ts";
 import type { Snapshot } from "./snapshot.ts";
@@ -143,6 +144,12 @@ export function agentNote(d: Delivered["draft"]): MessageLike {
 	return {
 		role: "assistant",
 		stopReason: "stop",
+		// Pi checks assistant usage before sending. Zeroes keep the note in the
+		// text estimate without replacing the last real provider measurement.
+		usage: {
+			input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		} satisfies Usage,
 		timestamp: Date.parse(d.timestamp),
 		content: [
 			{

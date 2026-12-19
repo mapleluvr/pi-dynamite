@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { rmSync } from "node:fs";
+import { estimateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { workbenchPanel } from "../src/workbench.ts";
 import { writeConfig } from "../src/config.ts";
 import { fixture } from "./fixture-session.mjs";
@@ -91,6 +92,33 @@ test("versioned Write on a pure reduction, preview, cold reopen, fixed location 
 	f.reset();
 	assert(!JSON.stringify(f.project()).includes("another note"));
 	assert.equal((await call("ctx_expand", { id: extra.id, version: extra.version })).text, "another note");
+});
+
+test("Pi budgets a fresh or reopened handoff as trailing text, preserving the last billed reply", async (t) => {
+	const { f, note, mark } = setup(t);
+	// Real timestamps matter: Pi skips usage checks for older, out-of-order messages.
+	for (const [i, { message }] of f.entries.entries()) {
+		message.timestamp = 1000 + i;
+		if (message.role === "assistant")
+			message.usage = { input: 90, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 100 };
+	}
+	await note("check the completed job before retrying");
+	await mark();
+	assert(f.rt.flush(f.host).ok);
+	for (const reopen of [false, true]) {
+		if (reopen) f.reset();
+		const messages = f.project();
+		const handoff = messages.at(-1);
+		assert.match(handoff.content[0].text, /Agent note/);
+		assert(handoff.timestamp >= messages.at(-2).timestamp);
+		const estimate = estimateContextTokens(messages);
+		assert.equal(estimate.lastUsageIndex, messages.length - 2);
+		assert.equal(estimate.usageTokens, 100);
+		assert.equal(estimate.trailingTokens, estimateMessageTokens(handoff));
+		assert(estimate.trailingTokens > 0);
+		assert.equal(handoff.usage.totalTokens, 0);
+		assert.equal(handoff.usage.cost.total, 0);
+	}
 });
 
 test("independent tool exchanges may reuse an invocation ID without conflating drafts", async (t) => {
