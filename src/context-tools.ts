@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import type { DynamiteRuntime, HostView } from "./runtime.ts";
 import type { PairEdit } from "./vendor/tool-pairs.js";
+import { queryOutcome, refusal } from "./read-results.ts";
 
 const tokenLimit = Type.Optional(Type.Integer({ minimum: 1, maximum: 65536 }));
 const result = (data: unknown) => ({
@@ -14,6 +15,9 @@ const readResult = (data: object) => {
 	const reply = result(data);
 	return { ...reply, structuredContent: JSON.parse(reply.content[0].text) };
 };
+const invalid = (hint: string) => readResult(refusal("invalid_request", hint));
+const miss = Type.Object({ ok: Type.Literal(false), reason: Type.String(), hint: Type.String(),
+	tokenLimit: Type.Optional(Type.Integer()), requiredTokens: Type.Optional(Type.Integer()) }, { additionalProperties: true });
 const strict = { additionalProperties: false };
 
 export function registerContextTools(
@@ -38,8 +42,8 @@ export function registerContextTools(
 		name: "ctx_search",
 		label: "Find session evidence",
 		description:
-			"Find original entries, summaries, delivered notes and recorded decisions on this branch. Use exact for a literal. When complete=false, more sources are being indexed: repeat the query without cursor to advance coverage; empty hits are provisional. Follow cursor for more hits in the current scan. Pass hit id + version and readHint offset + tokenLimit to ctx_expand. Codemode returns an object: const {hits,cursor}=await tools.ctx_search({query}).",
-		outputSchema: Type.Object({ hits: Type.Array(Type.Unknown()), complete: Type.Boolean() }, { additionalProperties: true }),
+			"Find original entries, summaries, delivered notes and recorded decisions on this branch. Use exact for a literal. When complete=false, more sources are being indexed: repeat the query without cursor to advance coverage; empty hits are provisional. Follow cursor for more hits in the current scan. Pass hit id + version and readHint offset + tokenLimit to ctx_expand. Codemode returns an object. Check r.ok===false for a budget, query or cursor issue (reason, hint) before using r.hits.",
+		outputSchema: Type.Union([Type.Object({ hits: Type.Array(Type.Unknown()), complete: Type.Boolean() }, { additionalProperties: true }), miss]),
 		parameters: Type.Object(
 			{
 				query: Type.String(),
@@ -54,15 +58,16 @@ export function registerContextTools(
 		),
 		async execute(_id, args, signal, _update, ctx) {
 			signal?.throwIfAborted();
-			return readResult(runtime.reader(view(ctx)).search(args));
+			const reader = runtime.reader(view(ctx));
+			return readResult(queryOutcome("search", args, () => reader.search(args)));
 		},
 	});
 	pi.registerTool({
 		name: "ctx_expand",
 		label: "Read original evidence",
 		description:
-			"Codemode returns an object; no JSON.parse. const {text,nextOffset}=await tools.ctx_expand({tag:12}). Read original by tag or id + version (UTF-16 offset, character limit, tokenLimit; optional result key /call/path or /result). Or view: status for cheap before/after/notes (asOf=request or current), preview for live edits + projected tail. History views accept limit per category (1–16) and tokenLimit: resume for recent evidence, users/receipts/failures/phases/decisions/notes for pages (pass nextBefore as before). Read callTag and nested effects before retrying or summarizing failed exchanges.",
-		outputSchema: Type.Object({}, { additionalProperties: true }),
+			"Codemode returns an object. Check r.ok===false (reason, hint) before using a page. All reads accept tokenLimit. By tag or id + version: text, nextOffset (UTF-16), character limit, optional key /call/path or /result. Or view: status for cheap before/after/notes (asOf=request or current), preview for edits + tail. Both return a whole forecast or insufficient_budget with requiredTokens. History limit 1–16 per category: resume samples, users/receipts/failures/phases/decisions/notes page by nextBefore as before. Check callTag and nested effects before retrying failures.",
+		outputSchema: Type.Union([Type.Object({}, { additionalProperties: true }), miss]),
 		parameters: Type.Object(
 			{
 				id: Type.Optional(Type.String()),
@@ -82,16 +87,17 @@ export function registerContextTools(
 			signal?.throwIfAborted();
 			if (args.view !== undefined) {
 				if (args.before !== undefined && !["users","receipts","decisions","failures","phases","notes"].includes(args.view))
-					throw Error("Use before with users, receipts, decisions, failures, phases or notes");
+					return invalid("Use before with users, receipts, decisions, failures, phases or notes");
 				if (Object.keys(args).some(k => !["view","before","limit","tokenLimit"].includes(k)))
-					throw Error("Use view separately from an original read");
-				if ((args.view === "status" || args.view === "preview") && (args.limit !== undefined || args.tokenLimit !== undefined))
-					throw Error("Use status or preview alone; history pages accept limit and tokenLimit");
-				if (args.limit !== undefined && args.limit > 16) throw Error("History limit is 1–16 per category");
+					return invalid("Use view separately from an original read");
+				if ((args.view === "status" || args.view === "preview") && args.limit !== undefined)
+					return invalid("Use tokenLimit for a whole forecast; limit is for pages");
+				if (args.limit !== undefined && args.limit > 16) return invalid("History limit is 1–16 per category");
 				return readResult(runtime.history(view(ctx), args.view, args.before, args.limit, args.tokenLimit));
 			}
-			if (args.before !== undefined) throw Error("Use before with a history view");
-			return readResult(runtime.reader(view(ctx)).expand(args));
+			if (args.before !== undefined) return invalid("Use before with a history view");
+			const reader = runtime.reader(view(ctx));
+			return readResult(queryOutcome("expand", args, () => reader.expand(args)));
 		},
 	});
 	pi.registerTool({

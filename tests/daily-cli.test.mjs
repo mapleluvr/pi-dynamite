@@ -1280,6 +1280,38 @@ test("Pi Codemode: sample the issuing request; after Write, refresh from the cur
 	assert.match(JSON.stringify(result.message.content),/request.*TASK_572.*current/);
 });
 
+test("Pi Codemode: optional reads preserve saved helpers, following steps and results across restart", async t => {
+	const work = ["codemode", {code:`
+		store("sread", '() => tools.read({path:"source.txt",offset:null,limit:null})')
+		await eval(load("sread"))()
+		const a = await tools.ctx_expand({view:"status",tokenLimit:400})
+		await tools.ctx_write({text:"do not relaunch",key:"job"})
+		const b = await tools.ctx_expand({view:"status",tokenLimit:340})
+		const c = await tools.ctx_expand({view:"preview",tokenLimit:1})
+		const d = await tools.ctx_expand({tag:987654})
+		if (c.ok !== false || d.ok !== false) throw Error("false success")
+		store("continued", [a.asOf,b.asOf,c.reason,d.reason])
+		return "CONTINUED"
+	`}];
+	const check = ["codemode", {code:`
+		return [load("continued"), (await eval(load("sread"))()).includes("SOURCE_572"),
+			(await tools.ctx_expand({view:"preview",tokenLimit:4000})).writes[0].text]
+	`}];
+	const f = await setup(t, responses, [work, undefined, check, undefined]);
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	await pi.close();
+	const next = await f.open();
+	await next.prompt("check");
+	await next.close();
+	const rows = f.entries().filter(e=>e.message?.toolName==="codemode").map(e=>e.message);
+	assert.equal(rows.length,2);
+	for (const row of rows) assert(!row.isError,JSON.stringify(row.content));
+	assert.match(JSON.stringify(rows[0].content),/CONTINUED/);
+	assert.match(JSON.stringify(rows[1].content),/request.*current.*insufficient_budget.*source_unavailable.*true.*do not relaunch/);
+	assert.equal(f.journal().filter(r=>r.type==="write").length,1);
+});
+
 test("Pi Codemode: inspect a failed wrapper after restarting and recover its committed effects without replay", async t => {
 	const fail = ["codemode", {code:`
 		await tools.read({path:"source.txt",offset:null,limit:null});
