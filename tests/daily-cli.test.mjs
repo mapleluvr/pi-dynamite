@@ -1232,6 +1232,22 @@ for (const api of ["anthropic-messages", "google-generative-ai"]) {
 	});
 }
 
+test("Pi Codemode: sample the issuing request; after Write, refresh from the current queue", async t => {
+	const action = ["codemode", {code:`
+		const a = await tools.ctx_expand({view:"status"});
+		const b = await tools.ctx_expand({view:"users", limit:4, tokenLimit:420});
+		await tools.ctx_write({key:"draft",text:"review the pilot"});
+		const c = await tools.ctx_expand({view:"status"});
+		return [a.asOf, b.users[0].text, c.asOf]
+	`}];
+	const f = await setup(t, responses, [action, undefined]);
+	const pi = await f.open();
+	await pi.prompt("TASK_572");
+	await pi.close();
+	const [result] = f.entries().filter(e=>e.message?.toolName==="codemode");
+	assert.match(JSON.stringify(result.message.content),/request.*TASK_572.*current/);
+});
+
 test("Pi Codemode: inspect a failed wrapper after restarting and recover its committed effects without replay", async t => {
 	const fail = ["codemode", {code:`
 		await tools.read({path:"source.txt",offset:null,limit:null});
@@ -1242,8 +1258,8 @@ test("Pi Codemode: inspect a failed wrapper after restarting and recover its com
 		await tools.ctx_reduce({tags:"#1",reason:"not executed"});
 	`}];
 	const check = ["codemode", {code:`
-		const {results} = JSON.parse(await tools.ctx_expand({view:"failures"}));
-		const {writes} = JSON.parse(await tools.ctx_expand({view:"preview"}));
+		const {results} = await tools.ctx_expand({view:"failures"});
+		const {writes} = await tools.ctx_expand({view:"preview"});
 		return [results[0].nested.map(c=>c.tool).join(","),writes[0].text,load("unfinished")===undefined?"not stored":"unexpected"];
 	`}];
 	const f = await setup(t, responses, [fail, undefined, check, undefined]);
@@ -1272,9 +1288,9 @@ test("abrupt Pi exit: verify partial effects, correct a stale job status and fin
 		throw Error("interrupted between reservation and report")
 	`);
 	const recover = script(`
-		const {users} = JSON.parse(await tools.ctx_expand({view:"resume"}))
-		const {results:[failed]} = JSON.parse(await tools.ctx_expand({view:"failures"}))
-		const {text} = JSON.parse(await tools.ctx_expand({tag:failed.callTag}))
+		const {users} = await tools.ctx_expand({view:"resume"})
+		const {results:[failed]} = await tools.ctx_expand({view:"failures"})
+		const {text} = await tools.ctx_expand({tag:failed.callTag})
 		if (!users[0].text.includes("LOCAL_ONLY_572") || !text.includes("reservation") ||
 			!failed.nested.some(c => c.tool==="write" && c.status==="ok")) throw Error("missing evidence")
 		const job = await tools.read({path:"reservation", offset:null, limit:null})

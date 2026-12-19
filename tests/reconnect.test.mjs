@@ -66,9 +66,9 @@ test("first search in nested Codemode excludes the calling script; real QuickJS 
 	const { f, api } = history(t);
 	for (let i = 0; i < 360; i++) f.add("assistant", "unrelated " + i);
 	f.add("user", "RL58 " + "证据💬".repeat(60));
-	const code = `const {hits,complete}=JSON.parse(await tools.ctx_search({query:"RL58",mode:"exact"}));
+	const code = `const {hits,complete}=await tools.ctx_search({query:"RL58",mode:"exact"});
  const {id,version}=hits[0];let offset=0,doc="";
- do { const page=JSON.parse(await tools.ctx_expand({id,version,offset,limit:50})); doc+=page.text; offset=page.nextOffset }while(offset!==null);
+ do { const page=await tools.ctx_expand({id,version,offset,limit:50}); doc+=page.text; offset=page.nextOffset }while(offset!==null);
  return [hits.length, complete, doc]`;
 	f.add("assistant", "", { content: [{ type: "toolCall", id: "outer", name: "codemode", arguments: { code } }] });
 	const ctx = {

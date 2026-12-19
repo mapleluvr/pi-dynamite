@@ -488,24 +488,31 @@ Use the same branch and profile when returning to work. The original Pi transcri
 | `receipts`, `failures` | Tool outcomes and the matching `callTag` when unique. Failures selects explicit top-level errors. Receipts also includes recent reduction reasons. | `before`: oldest result tag |
 | `notes`, `decisions` | Applied notes with revision and prior sources, or recorded reasons with target previews. | `before`: oldest position in the same list |
 | `phases` | Applied summaries by source order, source spans, failure counts and references to earlier versions. | `before`: oldest returned `last` |
+| `status` | Short forecast: before/after, net, ready marks, waiting counts, pairs and projected note IDs. `asOf: "request"` samples the request that issued this call; `"current"` recomputes against the active queue. | Use preview for the live plan. |
 | `preview` | Ready and waiting edits, notes and phases in the forecast, up to 32 recent marks, the last four message excerpts and estimated net effect. An open tool exchange may still need results. | Recheck after new work. |
 
-Individual history pages return up to 16 items per category. Use a tag or an id and version for the full text; send read options separately from view options. A nested Codemode result reports tool name and status, with the first and last eight shown for long lists. Never infer an effect from source text or an omitted call. A script can fail after a successful launch or Write while its pending Pi Store changes are lost. Read the full receipt, look up the job and check the current artifact before retrying. After resolution, archive the complete exchange using a phase summary with the outcome and original tags. An accepted `ctx_reduce` call can record an optional `reason` on newly queued marks. This is a record of that decision, including when marks are still pending.
+History pages take `limit` (1–16 per category, default 16 or 5 on resume) and `tokenLimit` (1–65,536, covers the JSON envelope). A small budget may shorten excerpts or omit rows. Pass the returned `nextBefore` as `before` until null. Receipts page by results; read decisions independently to traverse all reasons. Resume samples several categories; use the individual views to go further. Status and preview take no paging parameters. Use a tag or id and version separately for full text.
+
+The short readout reuses only the most recent unchanged, acknowledged request forecast, bound to the reply, its parent, settings, model, tool loadout and journal. This reading excludes the call that asks for it. An intervening queue change, applied cleanup, branch change, different reply or restart requires a fresh projection. This optimization grants no authority to apply or send a request. Material counts reuse fingerprints across the projection and independent send check. Phase checks are shared only within one visible snapshot; a new admission rebuilds the host view.
+
+The failure view reports `archive.state`: protected, unavailable, queued, summarized, or review with a proposed complete range in `archive.tags`. Check every sibling and nested effect. After resolution, use `ctx_compress` on that range with a unique ID, outcome and evidence tags. The ordinary phase planner rechecks the selection; the original call and result stay available.
+
+A nested Codemode result reports tool name and status, with the first and last eight shown for long lists. Never infer an effect from source text or an omitted call. A script can fail after a successful launch or Write while its pending Pi Store changes are lost. Read the full receipt, look up the job and check the current artifact before retrying. An accepted `ctx_reduce` call can record an optional `reason` on newly queued marks. This is a record of that decision, including when marks are still pending.
 
 ### Prepare, revise and retire a note
 
 1. Submit `ctx_write({text, key?})`. A key (up to 128 characters) updates one pending draft; without a key each new invocation creates a draft. Its receipt includes `id`, `version`, `revision`, `state` and estimated `tokens`. A retry with the same invocation and body finds the saved revision. To withdraw, pass only `{withdraw: id, version}`. Pending and earlier versions can be read by exact identity on this branch.
 2. A standalone draft waits for the next actual edit batch. Empty flushes and previews leave it pending. Its application can precede a still-protected phase. Budget for the formatted note and the original tool arguments while those remain. Shorten or withdraw a draft that would exceed an explicit input cap. Automatic edits commit together at local admission. Unknown transport status requires inspection; reopening reuses the applied revision.
-3. The projection inserts the saved text as an assistant note, with its original time and identity. Incoming user instructions and their subsequent work stay after older drafts. Keep native calls and their results together. On Anthropic and Google a closing tool exchange stays last to preserve the user-side ending. Later requests reuse that position. No script runs or file is reread at application time. Confirm changes to instructions, files and running jobs before acting.
+3. The projection inserts the saved text as an assistant note, with its original time and identity. The preview and delivered note can include `newer` pointers to a later user message, a failure and the range of newer tool receipts. These branch positions are fixed at application. Use them to check the evidence; they do not decide which statement is true. Incoming user instructions and their subsequent work stay after older drafts. Keep native calls and their results together. On Anthropic and Google a closing tool exchange stays last to preserve the user-side ending. Later requests reuse that position. No script runs or file is reread at application time. Confirm changes to instructions, files and running jobs before acting.
 4. Retire an applied note via `ctx_reduce({tags: id})`. To rewrite or consolidate applied notes, pass only their comma-separated Write IDs to `ctx_compress` with a unique change id and replacementText. This queues the replacement and its source removals together. Use the change id alone to check status. Withdraw the pending replacement to keep its sources. Earlier text stays available via id and version.
 
-In Pi Codemode the tools return JSON strings. For example:
+In Pi Codemode, search and expansion return structured objects. Update old scripts that parse their JSON strings. A script supporting both versions can use `typeof result === "string" ? JSON.parse(result) : result`. Direct tool responses keep their JSON text. For example:
 
 ```js
-const { results } = JSON.parse(await tools.ctx_expand({view:"failures"}))
+const { results } = await tools.ctx_expand({view:"failures"})
 if (results.length) {
   const { tag, callTag } = results[0]
-  const page = JSON.parse(await tools.ctx_expand({tag, tokenLimit:2048}))
+  const page = await tools.ctx_expand({tag, tokenLimit:2048})
   return { callTag, text:page.text, nextOffset:page.nextOffset }
 }
 ```

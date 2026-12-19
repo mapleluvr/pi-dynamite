@@ -626,7 +626,8 @@ export function registerDynamite(
 		verifyRequest?.(ctx);
 		return runtime.config(viewFrom(ctx)).enabled;
 	}, recovery.acceptsInput);
-	registerContextTools(pi, runtime, viewFrom);
+	// Tool-side forecasts need the same active tool set and prompt as the request.
+	registerContextTools(pi, runtime, ctx => viewFrom(ctx, pi));
 	pi.registerTool({
 		...createReduceTool({
 			runtime,
