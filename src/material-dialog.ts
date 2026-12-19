@@ -66,8 +66,10 @@ export async function browseHistory(ctx: ExtensionCommandContext, runtime: Dynam
 			if (!data || !("caution" in data)) return;
 			const choices = new Map<string, {tag:number} | {id:string;version:string}>();
 			const lines = [data.caution];
-			let older: number | undefined;
-			for (const rows of [data.users, data.results, data.decisions, data.phases, data.notes]) {
+			const older = "nextBefore" in data && typeof data.nextBefore === "number" ? data.nextBefore : undefined;
+			for (const rows of ["users" in data ? data.users : undefined, "results" in data ? data.results : undefined,
+				"decisions" in data ? data.decisions : undefined, "phases" in data ? data.phases : undefined,
+				"notes" in data ? data.notes : undefined]) {
 				if (!rows) continue;
 				for (const row of rows) {
 					const label = "tag" in row ? "#" + row.tag + (row.kind === "receipt" ? " " + row.tool + " · " + row.status : " user")
@@ -81,9 +83,14 @@ export async function browseHistory(ctx: ExtensionCommandContext, runtime: Dynam
 					if ("failures" in row) {
 						lines.push("Sources #" + row.first + "–" + row.last + " · " + row.sourceCount + " entries" +
 							" · " + row.failures + " failed result(s) · " + row.preservedUsers + " user entries kept");
-						if (rows.length === 16) older = row.last;
 					}
-					if ("position" in row && rows.length === 16 && (kind === "decisions" || kind === "notes")) older = row.position;
+					if ("archive" in row && row.archive) {
+						const a = row.archive;
+						lines.push("Archive: " + a.state + ("phase" in a ? " · " + a.phase : a.tags ? " · review " + a.tags : ""));
+					}
+					if ("newer" in row && row.newer) {
+						lines.push("Newer at delivery: " + Object.entries(row.newer).map(([k,t]) => k + " #" + t).join(", "));
+					}
 					if ("replaces" in row) for (const prior of row.replaces ?? []) {
 						lines.push("Revises " + prior.id);
 						choices.set("Earlier " + prior.id, prior);
@@ -99,7 +106,6 @@ export async function browseHistory(ctx: ExtensionCommandContext, runtime: Dynam
 						const scope = row.nestedCount > row.nested.length ? " (showing " + row.nested.length + " of " + row.nestedCount + ")" : "";
 						lines.push("Nested" + scope + ": " + row.nested.map(c => c.tool + " " + c.status).join(", "));
 					}
-					if ("tag" in row && rows.length === 16) older = row.tag;
 				}
 			}
 			const title = choice + (choices.size ? "" : " · empty");

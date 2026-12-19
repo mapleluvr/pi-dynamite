@@ -488,3 +488,48 @@ test("two notes consolidate explicitly, maintain original versions and newer use
 	assert.match(JSON.stringify(f.project()), /two stages/);
 	assert.equal((await call("ctx_expand", { id: a.id, version: a.version })).text, "stage one");
 });
+
+test("a note fixes later evidence at application, including changes before a later user turn", async t => {
+	const {f,call,note,preview,mark}=setup(t);
+	await note("old job running","job"); await mark();
+	f.add("toolResult","finished",{toolName:"read",toolCallId:"end",isError:false});
+	f.add("user","switch to local");
+	const p=await preview();
+	assert.deepEqual(p.writes[0].newer,{receipt:7,user:8});
+	assert(f.rt.flush(f.host).ok);
+	const projected=()=>f.project().flatMap(m=>m.content).find(c=>c.text?.includes("old job running")).text;
+	const text=projected();
+	assert.match(text,/receipt #7/); assert.match(text,/user #8/);
+	f.add("user","subsequent change"); f.reset();
+	assert.equal(projected(),text);
+	assert.deepEqual((await call("ctx_expand",{view:"notes"})).notes[0].newer,{receipt:7,user:8});
+});
+
+test("a pure housekeeping script does not make its own draft stale; later mixed receipts bound a range",async t=>{
+	const {f,note,preview}=setup(t);
+	await note("check pilot","handoff");
+	const receipt=(id,names)=>f.add("toolResult","done",{toolName:"codemode",toolCallId:id,isError:false,
+		details:{calls:names.map(name=>({name,status:"ok"}))}});
+	receipt("self",["ctx_reduce","ctx_write","ctx_expand"]);
+	assert.equal((await preview()).writes[0].newer,undefined);
+	receipt("mixed",["bg_join","ctx_reduce"]);
+	receipt("check",["read"]);
+	assert.deepEqual((await preview()).writes[0].newer,{firstReceipt:8,receipt:9});
+});
+
+test("failure archive offers a whole exchange after protection; evidence survives application", async t=>{
+	const {f,call}=setup(t);
+	f.entries[3].message.stopReason = "toolUse";
+	const receipt=async()=> (await call("ctx_expand",{view:"failures"})).results[0];
+	assert.equal((await receipt()).archive.state,"protected");
+	f.add("assistant","checked job");
+	const a=(await receipt()).archive;
+	assert.deepEqual(a,{state:"review",tags:"#4-5"});
+	await call("ctx_compress",{id:"archive",tags:a.tags,replacementText:"Verified started; do not retry. #5"});
+	assert.equal((await receipt()).archive.state,"queued");
+	assert(f.rt.flush(f.host).ok); f.reset();
+	const row=await receipt();
+	assert.equal(row.archive.state,"summarized");
+	assert.equal(row.nested[0].status,"ok");
+	assert.match((await call("ctx_expand",{tag:row.tag})).text,/sample-run-01/);
+});

@@ -8,6 +8,12 @@ const result = (data: unknown) => ({
 	content: [{ type: "text" as const, text: JSON.stringify(data) }],
 	details: {},
 });
+// Keep the ordinary text envelope for direct tools. Codemode receives the
+// identical JSON value (no undefined fields and no second parse in scripts).
+const readResult = (data: object) => {
+	const reply = result(data);
+	return { ...reply, structuredContent: JSON.parse(reply.content[0].text) };
+};
 const strict = { additionalProperties: false };
 
 export function registerContextTools(
@@ -32,7 +38,8 @@ export function registerContextTools(
 		name: "ctx_search",
 		label: "Find session evidence",
 		description:
-			"Find original entries, summaries, delivered notes and recorded decisions on this branch. Use exact for a literal. When complete=false, more sources are being indexed: repeat the query without cursor to advance coverage; empty hits are provisional. Follow cursor for more hits in the current scan. Pass hit id + version and readHint offset + tokenLimit to ctx_expand. Codemode: const {hits,cursor}=JSON.parse(await tools.ctx_search({query})).",
+			"Find original entries, summaries, delivered notes and recorded decisions on this branch. Use exact for a literal. When complete=false, more sources are being indexed: repeat the query without cursor to advance coverage; empty hits are provisional. Follow cursor for more hits in the current scan. Pass hit id + version and readHint offset + tokenLimit to ctx_expand. Codemode returns an object: const {hits,cursor}=await tools.ctx_search({query}).",
+		outputSchema: Type.Object({ hits: Type.Array(Type.Unknown()), complete: Type.Boolean() }, { additionalProperties: true }),
 		parameters: Type.Object(
 			{
 				query: Type.String(),
@@ -47,20 +54,21 @@ export function registerContextTools(
 		),
 		async execute(_id, args, signal, _update, ctx) {
 			signal?.throwIfAborted();
-			return result(runtime.reader(view(ctx)).search(args));
+			return readResult(runtime.reader(view(ctx)).search(args));
 		},
 	});
 	pi.registerTool({
 		name: "ctx_expand",
 		label: "Read original evidence",
 		description:
-			"Read by id + version or current integer tag. Or use view alone: preview for ready actions + pending Writes and projected tail, resume for latest instructions and receipts, notes/decisions (before position), or users/receipts/failures/phases (before tag). Nested calls show first and last 8 when truncated; verify effects before retrying. Optional key for a result tag: /call/path or whole /result. Original reads: UTF-16 offset; tokenLimit covers the JSON page. Continue by returned id + version and nextOffset. Direct reads work before search indexing. Codemode: const {text,nextOffset}=JSON.parse(await tools.ctx_expand({tag:12})).",
+			"Codemode returns an object; no JSON.parse. const {text,nextOffset}=await tools.ctx_expand({tag:12}). Read original by tag or id + version (UTF-16 offset, character limit, tokenLimit; optional result key /call/path or /result). Or view: status for cheap before/after/notes (asOf=request or current), preview for live edits + projected tail. History views accept limit per category (1–16) and tokenLimit: resume for recent evidence, users/receipts/failures/phases/decisions/notes for pages (pass nextBefore as before). Read callTag and nested effects before retrying or summarizing failed exchanges.",
+		outputSchema: Type.Object({}, { additionalProperties: true }),
 		parameters: Type.Object(
 			{
 				id: Type.Optional(Type.String()),
 				version: Type.Optional(Type.String()),
 				tag: Type.Optional(Type.Integer({ minimum: 1 })),
-				view: Type.Optional(Type.Union([Type.Literal("preview"), Type.Literal("resume"),
+				view: Type.Optional(Type.Union([Type.Literal("status"), Type.Literal("preview"), Type.Literal("resume"),
 					Type.Literal("users"), Type.Literal("receipts"), Type.Literal("decisions"), Type.Literal("failures"), Type.Literal("phases"), Type.Literal("notes")])),
 				before: Type.Optional(Type.Integer({ minimum: 1 })),
 				key: Type.Optional(Type.String()),
@@ -75,11 +83,15 @@ export function registerContextTools(
 			if (args.view !== undefined) {
 				if (args.before !== undefined && !["users","receipts","decisions","failures","phases","notes"].includes(args.view))
 					throw Error("Use before with users, receipts, decisions, failures, phases or notes");
-				if (Object.keys(args).some(k => k !== "view" && k !== "before")) throw Error("Use view separately from an original read");
-				return result(runtime.history(view(ctx), args.view, args.before));
+				if (Object.keys(args).some(k => !["view","before","limit","tokenLimit"].includes(k)))
+					throw Error("Use view separately from an original read");
+				if ((args.view === "status" || args.view === "preview") && (args.limit !== undefined || args.tokenLimit !== undefined))
+					throw Error("Use status or preview alone; history pages accept limit and tokenLimit");
+				if (args.limit !== undefined && args.limit > 16) throw Error("History limit is 1–16 per category");
+				return readResult(runtime.history(view(ctx), args.view, args.before, args.limit, args.tokenLimit));
 			}
 			if (args.before !== undefined) throw Error("Use before with a history view");
-			return result(runtime.reader(view(ctx)).expand(args));
+			return readResult(runtime.reader(view(ctx)).expand(args));
 		},
 	});
 	pi.registerTool({

@@ -1,3 +1,6 @@
+import { planSpan, currentSource } from "./replacement.ts";
+import { pairProjection } from "./reduction.ts";
+import { toolGroups } from "./vendor/step-feedback.js";
 import type { Snapshot } from "./snapshot.ts";
 import type { MessageLike } from "./entries.ts";
 import { rawContextText } from "./vendor/context-retrieval.js";
@@ -13,7 +16,7 @@ export function safeLocalText(text: string) {
 }
 
 export type HistoryView =
-	"preview" | "resume" | "users" | "receipts" | "decisions" | "failures" | "phases" | "notes";
+	"status" | "preview" | "resume" | "users" | "receipts" | "decisions" | "failures" | "phases" | "notes";
 
 export function excerpt(text: string, max = 320) {
 	return text.length > max ? text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "") + "…" : text;
@@ -55,11 +58,109 @@ function callingTag(s: Snapshot, parent: string | null, result: MessageLike) {
 	}
 }
 
-export function workingHistory(s: Snapshot, view: Exclude<HistoryView, "preview">, before = Infinity) {
+// Only offer ranges that the normal phase planner accepts. Never auto-fold
+// a failed wrapper: its siblings or its nested calls may have taken effect.
+function archiveReview(s: Snapshot) {
+	const groups = new Map<number, { ids: string[]; tags: string }>();
+	for (const group of toolGroups(s.alignmentEntries)) {
+		const members = s.alignmentEntries.slice(group.start, group.start + 1 + group.order.length);
+		if (!members.every(e => e.ordinal)) continue;
+		const ids = members.map(e => e.entryId);
+		const tags = "#" + members[0].ordinal + "-" + members.at(-1)!.ordinal;
+		for (const e of members) if (e.messages[0]?.isError) groups.set(e.ordinal!, { ids, tags });
+	}
+	const blocks = new Map<string, {state:string; phase:string}>();
+	for (const block of s.state.blocks.values()) {
+		if (s.state.retiredBlockIds.has(block.blockId) || !block.verified || !currentSource(block, s)) continue;
+		const state = s.state.committedBlockIds.has(block.blockId) ? "summarized" : "queued";
+		for (const id of block.originalBlockIds) blocks.set(id, {state, phase:"Compaction:"+block.blockId});
+	}
+	const pending = pairProjection(s).pendingIds;
+	return (tag: number, id: string) => {
+		const known = blocks.get(id);
+		if (known) return known;
+		const group = groups.get(tag);
+		if (!group || group.ids.some(k => !s.visibleIds.has(k))) return {state:"unavailable"};
+		if (group.ids.some(k => s.protectedIds.has(k))) return {state:"protected"};
+		try {
+			const plan = planSpan(s, group.tags, pending);
+			if (plan.ids.length === group.ids.length && plan.ids.every((k,i) => k === group.ids[i]))
+				return {state:"review", tags:group.tags};
+		} catch { /* partial or conflicting edit; read the original instead */ }
+		return {state:"unavailable"};
+	};
+}
+
+type Budget = { countText?: (text:string) => number | undefined; empirical?: boolean };
+
+// A page cursor belongs to its primary list. Resume is a sample; open the
+// individual views for older rows. Receipts can also show decision context.
+function page<T extends Record<string, unknown>>(source:T, primary:string | undefined, max:number,
+	budget:number | undefined, profile:Budget) {
+	const lists = Object.entries(source).filter(([,value]) => Array.isArray(value)) as [string, Record<string,unknown>[]][];
+	const data = { ...source } as Record<string,unknown>;
+	for (const [key] of lists) data[key] = [];
+	function render(truncated:boolean) {
+		const rows = primary ? data[primary] as Record<string,unknown>[] : [];
+		const last = rows.at(-1);
+		const more = primary && rows.length < (source[primary] as unknown[]).length;
+		const next = primary ? {nextBefore:more ? last?.tag ?? last?.position ?? last?.last : null} : {};
+		return { ...data as T, ...next, ...(truncated ? {truncated:true} : {}) };
+	}
+	if (budget === undefined) {
+		for (const [key,rows] of lists) data[key] = rows.slice(0,max);
+		return render(false);
+	}
+	// Count the JSON object, including cursor, escapes and the count itself.
+	function measure(truncated:boolean) {
+		const p = { ...render(truncated), tokenCount:0, estimated:!profile.countText || !!profile.empirical };
+		let fallback = !profile.countText;
+		for(let n=0;n<8;n++) {
+			const json = JSON.stringify(p);
+			let size;
+			if (!fallback) {
+				try { size = profile.countText!(json); } catch { /* retry as an estimate */ }
+				if (!size || !Number.isSafeInteger(size) || size < 0) {
+					fallback = p.estimated = true;
+					continue;
+				}
+			} else {
+				let units = 0;
+				for (const c of json) units += c.charCodeAt(0) < 128 ? 1 : 4;
+				size = Math.ceil(units / 4);
+			}
+			if (p.tokenCount === size) return size <= budget! ? p : undefined;
+			p.tokenCount = size;
+		}
+	}
+	const full = lists.reduce((n,[,rows]) => n+Math.min(max,rows.length),0);
+	let accepted = 0;
+	// Round robin protects the different evidence types on a small resume.
+	for (let i=0;i<max;i++) for (const [key,rows] of lists) {
+		const list = data[key] as Record<string,unknown>[];
+		if (!rows[i] || list.length !== i) continue;
+		const row = rows[i];
+		const field = typeof row.text === "string" ? "text" : typeof row.reason === "string" ? "reason" : undefined;
+		for (const length of [320,96,24]) {
+			list.push(length === 320 || !field ? row : { ...row, [field]: excerpt(row[field] as string,length) });
+			if (measure(accepted+1<full)) { accepted++; break; }
+			list.pop();
+			if (i || !field) break;
+		}
+		if (!list.length && key === primary) throw Error("Reading budget too small for the first record; raise tokenLimit");
+	}
+	const out = measure(accepted<full);
+	if (!out || (full && !accepted)) throw Error("Reading budget too small; raise tokenLimit");
+	return out;
+}
+
+export function workingHistory(s: Snapshot, view: Exclude<HistoryView, "preview" | "status">,
+	before = Infinity, limit = view === "resume" ? 5 : 16, tokenLimit?:number, profile:Budget = {}) {
 	const { state } = s;
 	const users = [],
 		results = [];
-	const max = view === "resume" ? 5 : 16;
+	const max = limit + 1;
+	const archive = view === "failures" ? archiveReview(s) : undefined;
 	const readUsers = view === "users" || view === "resume";
 	const readResults = view === "receipts" || view === "resume" || view === "failures";
 	let id = s.leafId;
@@ -85,6 +186,7 @@ export function workingHistory(s: Snapshot, view: Exclude<HistoryView, "preview"
 				tool: m.toolName,
 				status: m.isError === undefined ? "unknown" : m.isError ? "failed" : "returned",
 				...outcomes(m),
+				archive: archive?.(tag, e.id),
 				text: excerpt(text),
 			});
 		}
@@ -131,7 +233,7 @@ export function workingHistory(s: Snapshot, view: Exclude<HistoryView, "preview"
 				const old = state.notes.delivered.get(id);
 				return old ? [{ id, version: old.draft.id }] : [];
 			});
-			notes.push({ ...identity, position, replaces, text: excerpt(draft.text), time: draft.timestamp });
+			notes.push({ ...identity, position, replaces, newer: draft.newer, text: excerpt(draft.text), time: draft.timestamp });
 		}
 	}
 	// Page in source order: rewriting an old conclusion must not move its
@@ -162,20 +264,15 @@ export function workingHistory(s: Snapshot, view: Exclude<HistoryView, "preview"
 					}));
 	const caution =
 		"Newest first. Check later user corrections. Receipts describe past effects; verify live state before reporting or retrying.";
+	const emit = <T extends Record<string,unknown>>(data:T, primary?:string) =>
+		page(data, primary, limit, tokenLimit, profile);
 	switch (view) {
-		case "users":
-			return { caution, users };
-		case "failures":
-			return { caution, results };
-		case "receipts":
-			return { caution, results, decisions };
-		case "decisions":
-			return { caution, decisions };
-		case "notes":
-			return { caution, notes };
-		case "phases":
-			return { caution, phases };
-		case "resume":
-			return { caution, users, results, decisions, notes, phases };
+		case "users": return emit({ caution, users }, "users");
+		case "failures": return emit({ caution, results }, "results");
+		case "receipts": return emit({ caution, results, decisions }, "results");
+		case "decisions": return emit({ caution, decisions }, "decisions");
+		case "notes": return emit({ caution, notes }, "notes");
+		case "phases": return emit({ caution, phases }, "phases");
+		case "resume": return emit({ caution, users, results, decisions, notes, phases });
 	}
 }

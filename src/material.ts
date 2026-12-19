@@ -80,13 +80,20 @@ export function outputWitness(m: MessageLike, profile: { countText?: Counter; fa
 // Cache only fingerprints and counts for the active tokenizer. Avoid retaining
 // tool results, credentials, or a second copy of the conversation.
 export function cachedCounter(encode?: Counter) {
-	const cache = new Map<string, number>();
-	return (text: string) => {
+	// A full historical traversal is larger than any fixed FIFO eventually.
+	// The admission check builds an independent snapshot without the projected
+	// messages. Retain both preceding passes so those texts survive the check.
+	// A branch left behind ages out; only fingerprints and counts are retained.
+	let older = new Map<string, number>(), previous = new Map<string, number>(), current = new Map<string, number>();
+	const count = (text: string) => {
 		if (!text) return 0;
 		if (!encode) return Math.ceil(text.length / 4);
 		const key = createHash("sha256").update(text).digest("hex");
-		const hit = cache.get(key);
-		if (hit !== undefined) return hit;
+		const hit = current.get(key) ?? previous.get(key) ?? older.get(key);
+		if (hit !== undefined) {
+			current.set(key, hit);
+			return hit;
+		}
 		let size;
 		try {
 			size = encode(text);
@@ -94,10 +101,15 @@ export function cachedCounter(encode?: Counter) {
 			/* degrade to a local estimate */
 		}
 		if (size === undefined || !Number.isSafeInteger(size) || size < 0) return Math.ceil(text.length / 4);
-		if (cache.size >= 8192) cache.delete(cache.keys().next().value!);
-		cache.set(key, size);
+		current.set(key, size);
 		return size;
 	};
+	count.beginPass = () => {
+		older = previous;
+		previous = current;
+		current = new Map();
+	};
+	return count;
 }
 
 /** Assistant-to-input projection, separate from conservative wire admission.

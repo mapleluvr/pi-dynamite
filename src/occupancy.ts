@@ -86,7 +86,7 @@ type Sizing = {
 	gemini?: number;
 	profile: ReturnType<typeof feedbackFor>;
 	route?: FeedbackModel;
-	count: (s: string) => number;
+	count: ReturnType<typeof cachedCounter>;
 	weight: ReturnType<typeof materialCounter>;
 };
 

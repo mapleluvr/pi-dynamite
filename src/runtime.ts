@@ -28,7 +28,7 @@ import { inventory, needsReview, phaseHint, phases, type Phase, type Remaining }
 import { signedGoogleStep } from "./google-reasoning.ts";
 import { signedGptStep } from "./reasoning.ts";
 import { cleanupReview, createRequestPlanner } from "./vendor/application-policy.js";
-import { occupancy, retentionWeight, sizingFor, type MeterReceipt } from "./occupancy.ts";
+import { occupancy, retentionWeight, signature, sizingFor, type MeterReceipt } from "./occupancy.ts";
 import {
 	createStepFeedback,
 	requestEvidence,
@@ -72,7 +72,7 @@ import {
 	type CursorRecord,
 	totalUsage,
 } from "./store.ts";
-import { applyWrites, agentNote, foldWrite, receipt as noteReceipt, submitWrite, type WriteInput } from "./notes.ts";
+import { applyWrites, agentNote, foldWrite, newerEvidence, receipt as noteReceipt, submitWrite, type WriteInput } from "./notes.ts";
 import { workingHistory, excerpt, safeLocalText, type HistoryView } from "./working-history.ts";
 import { formatTarget, parseTags, type TagTarget } from "./tags.ts";
 import {
@@ -82,6 +82,27 @@ import {
 	type WindowEntry,
 	windowMessages,
 } from "./window.ts";
+
+type RequestGauge = {
+	settings: string;
+	before: number;
+	after?: number;
+	notes: string[];
+	ready: number;
+	waiting: DynamiteStatus["queue"]["waiting"];
+	pairs: number;
+};
+
+function gaugeScope(view: HostView, config: DynamiteConfig) {
+	return digest([config, view.feedbackScope, view.feedbackModel && routeKey(view.feedbackModel),
+		view.endpoint, view.contextWindow, view.maxTokens]);
+}
+
+function waitingReasons(items: QueueItemState[]) {
+	const waiting: DynamiteStatus["queue"]["waiting"] = {};
+	for (const { reason } of items) if (reason) waiting[reason] = (waiting[reason] ?? 0) + 1;
+	return waiting;
+}
 
 export type NotifyLevel = "info" | "warning" | "error";
 
@@ -234,7 +255,11 @@ export class DynamiteRuntime {
 	private sizing?: ReturnType<typeof sizingFor>;
 	private completeMeter?: (reply: MessageLike) => MeterReceipt | undefined;
 	private sessionKey?: string;
+	// Observation only. Never reuse the projection itself, or this readout
+	// for admission, editing, approval, budgeting or prefix decisions.
+	private lastGauge?: { request: string; gauge: RequestGauge };
 	private delivery?: {
+		gauge?: RequestGauge;
 		snapshot: Snapshot;
 		projected: ProjectionOutcome;
 		residentTokens: number;
@@ -429,6 +454,7 @@ export class DynamiteRuntime {
 		this.write(snapshot, batch);
 		this.completeMeter = undefined;
 		this.prepared = record;
+		this.lastGauge = !cut && this.delivery.gauge ? { request:record.request, gauge:this.delivery.gauge } : undefined;
 		this.delivery = undefined;
 		if (!cut) start?.();
 	}
@@ -770,6 +796,11 @@ export class DynamiteRuntime {
 			projected.messages[slot.index] = tagVisibleText(slot.source, header);
 		}
 		this.delivery = {
+			gauge: projected === first && after.aligned ? {
+				settings: gaugeScope(view, config), before: reading.tokens, after: after === first ? undefined : preview,
+				ready: targets.length, waiting: waitingReasons(survey.items), pairs: pairIds.length,
+				notes: after.owners.flat().filter(id => id.startsWith("Write:")),
+			} : undefined,
 			snapshot: current,
 			projected,
 			residentTokens,
@@ -820,33 +851,70 @@ export class DynamiteRuntime {
 		return { ...noteReceipt(draft, s.state), tokens };
 	}
 
-	history(view: HostView, kind: HistoryView, before?: number) {
+	history(view: HostView, kind: HistoryView, before?: number, limit?: number, tokenLimit?: number) {
 		const config = this.config(view);
 		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
-		if (kind !== "preview") {
-			const s = this.snapshot(view, config, undefined, this.inspectionJournal(view.session()));
-			return workingHistory(s, kind, before);
+		const journal = this.inspectionJournal(view.session());
+		// The tool can ask about the request that produced this very call. Any
+		// later journal event (even a Write inside this script), different reply
+		// or branch, settings change or reopen falls through to live planning.
+		if (kind === "status" && this.lastGauge && journal) {
+			const { request, gauge } = this.lastGauge;
+			const sent = journal.records.at(-1);
+			if (sent?.type === "admission" && sent.outcome === "sent" && sent.request === request &&
+				sent.meter && gauge.settings === gaugeScope(view, config)) {
+				const leaf = view.leafId();
+				const entries = view.fileEntries();
+				const entry = entries.at(-1)?.id === leaf ? entries.at(-1) : entries.find(e => e.id === leaf);
+				if (entry?.message?.role === "assistant" && entry.parentId === sent.atHostEntryId &&
+					signature(entry.message) === sent.meter.reply) {
+					const {settings:_, ...sample} = gauge;
+					return { ...structuredClone(sample), asOf:"request", awaitingResults:false,
+						net: gauge.after === undefined ? 0 : gauge.before - gauge.after };
+				}
+			}
 		}
-		const { status, snapshot, after, survey, ready } = this.inspect(view, config, true);
+		const snapshot = this.snapshot(view, config, undefined, journal);
+		if (kind !== "preview" && kind !== "status") {
+			return workingHistory(snapshot, kind, before, limit, tokenLimit, this.sizing!.profile);
+		}
+		// Read the current queue, including edits made earlier in the same script.
+		// Omit workbench approvals, material suggestions and usage diagnostics.
+		const { first, after, survey, blocks:ready, targets, pairIds, meter } =
+			this.forecast(snapshot, view, config, journal?.records, true);
+		const beforeTokens = first.aligned && meter.tokens > 0 ? meter.tokens : undefined;
+		let afterTokens: number | undefined;
+		if (first.aligned && after.aligned && first !== after) {
+			meter.bind(after);
+			afterTokens = meter.projectedTokens(after);
+		}
+		const waiting = waitingReasons(survey.items);
+		const writesReady = after !== first && !!applyWrites(snapshot, true);
+		const compact = {
+			awaitingResults: writesReady && !applyWrites(snapshot),
+			before: beforeTokens, after: afterTokens,
+			net: afterTokens === undefined ? 0 : (beforeTokens ?? 0) - afterTokens,
+			ready: targets.length, waiting, pairs: pairIds.length,
+			notes: after.owners.flat().filter(id => id.startsWith("Write:")),
+		};
+		if (kind === "status") return { ...compact, asOf:"current" };
+		const evidence = newerEvidence(snapshot);
 		const summaries = [...snapshot.state.blocks.values()].filter(b => !snapshot.state.committedBlockIds.has(b.blockId) && !snapshot.state.retiredBlockIds.has(b.blockId) && b.verified);
-		const { changes } = status;
 		return {
-			awaitingResults: changes.writes.some(w => w.ready) && !applyWrites(snapshot),
-			before: status.occupancy?.tokens, after: changes.preview,
-			net: changes.preview === undefined ? 0 : (status.occupancy?.tokens ?? 0) - changes.preview,
-			ready: status.queue.ready, waiting: status.queue.waiting, pairs: changes.pairs,
+			...compact,
 			marks: survey.items.slice(-32).map(({ target:t, reason }) => ({
 				id:t.kind === "block" ? "Compaction:"+t.blockId : t.kind === "write" ? t.entryId :
 					(t.kind === "reasoning" ? "Reasoning:" : "#") + snapshot.ordinals.get(t.entryId),
 				state:reason ?? "ready" })),
-			notes: after.owners.flat().filter(id => id.startsWith("Write:")),
 			phases: after.appliedBlockIds.map(id=>"Compaction:"+id),
 			replacing: ready.map(b => "Compaction:"+b.blockId),
 			waitingSummaries: summaries.filter(b => !ready.includes(b)).map(b => "Compaction:"+b.blockId),
 			remainingMarks: Math.max(0, survey.items.length - 32),
-			writes: changes.writes.map(row => {
-				const draft = snapshot.state.notes.queued.get(row.id)!;
-				return { ...row, key: draft.key, replaces: draft.replaces, text: excerpt(draft.text) };
+			writes: [...snapshot.state.notes.queued.values()].map(draft => {
+				const newer = evidence.get(draft.atHostEntryId);
+				return { id: draft.note, version: draft.id, revision: draft.revision, ready: writesReady,
+					tokens: meter.weight(agentNote({ ...draft, newer })), newer,
+					key: draft.key, replaces: draft.replaces, text: excerpt(draft.text) };
 			}),
 			tail: after.messages.slice(-4).map(m => excerpt(rawContextText(m))),
 		};
@@ -1520,29 +1588,33 @@ export class DynamiteRuntime {
 		return structuredClone(this.inspect(view, config).status);
 	}
 
-	private inspect(view: HostView, config: DynamiteConfig, forecast = false) {
-		const journal = this.inspectionJournal(view.session());
-		const snapshot = this.snapshot(view, config, undefined, journal);
+	private forecast(snapshot: Snapshot, view: HostView, config: DynamiteConfig, records?: StoreRecord[], forecast = false) {
 		const switched = !!modelTransition(snapshot.state.lastAdmission, view.feedbackModel)?.switched;
 		const { legacy } = this.legacyDisplay(snapshot, switched);
 		const messages = snapshot.alignmentEntries.flatMap(e => e.messages);
 		const first = this.projectOnce(snapshot, messages, legacy);
-		const { survey, blocks: ready, targets, pairs, pairIds, after } = this.readyProjection(snapshot, messages, legacy, first, forecast);
-		const meter = this.measure(snapshot, view, config, first, journal?.records);
+		const ready = this.readyProjection(snapshot, messages, legacy, first, forecast);
+		return { ...ready, first, switched, meter: this.measure(snapshot, view, config, first, records) };
+	}
+
+	private inspect(view: HostView, config: DynamiteConfig) {
+		const journal = this.inspectionJournal(view.session());
+		const snapshot = this.snapshot(view, config, undefined, journal);
+		const { first, switched, survey, blocks:ready, targets, pairs, pairIds, after, meter } =
+			this.forecast(snapshot, view, config, journal?.records);
 		const committed = committedBlocks(snapshot);
 		const { signedTokens, foreignSteps, reported, accepted, gain, lastReview, imageBudget,
 			possibleReasoningDrop, material, fixed, retention, tokens, contextWindow, state, radius } = meter;
-		const waiting: DynamiteStatus["queue"]["waiting"] = {};
-		for (const item of survey.items) {
-			if (item.reason) waiting[item.reason] = (waiting[item.reason] ?? 0) + 1;
-		}
+		const waiting = waitingReasons(survey.items);
 		const trigger = snapshot.state.cursor?.lastTrigger;
 		const protectedPairs = "receipt" in pairs ? snapshot.state.pairRecords.reduce((count, record) =>
 			count + (pairs.receipt(record.id)?.edits.filter(e => e.state === "queued" && e.reason === "protected").length ?? 0), 0) : 0;
-		const writesReady = after !== first && !!applyWrites(snapshot, forecast);
+		const writesReady = after !== first && !!applyWrites(snapshot);
+		const evidence = newerEvidence(snapshot);
+		const source = config.enabled && first.aligned ? this.source(snapshot, config) : undefined;
 		const changes: DynamiteStatus["changes"] = {
 			writes: [...snapshot.state.notes.queued.values()].map(d => ({
-				id: d.note, version: d.id, revision: d.revision, ready: writesReady, tokens: meter.weight(agentNote(d)),
+				id: d.note, version: d.id, revision: d.revision, ready: writesReady, tokens: meter.weight(agentNote({ ...d, newer: evidence.get(d.atHostEntryId) })),
 			})),
 			readyReasoning: targets.filter(t => t.kind === "reasoning").length,
 			appliedReasoning: snapshot.state.applied.filter(t => t.kind === "reasoning").length,
@@ -1556,7 +1628,7 @@ export class DynamiteRuntime {
 			changes.exposed = review?.exposed;
 			changes.hold = review?.held;
 			// Approval binds the projection rather than just a count of queued items.
-			changes.key = digest([this.source(snapshot, config), meter.sizing.scope, view.feedbackScope,
+			changes.key = digest([source, meter.sizing.scope, view.feedbackScope,
 				journal?.version, contextWindow, targets, pairIds, ready.map(b => b.blockId), changes,
 				// Sources above bind original timestamps. Summary carriers may synthesize a fresh clock.
 				after.messages.map(({ timestamp: _time, ...message }) => message)]);
@@ -1566,7 +1638,7 @@ export class DynamiteRuntime {
 		const materials = config.enabled && first.aligned
 			? materialRows(snapshot, materialEvidence(snapshot, first, meter, view),
 				new Set([...pairs.occupied, ...activeReplacements(snapshot)]),
-				digest([this.source(snapshot, config), meter.sizing.scope, view.feedbackScope,
+				digest([source, meter.sizing.scope, view.feedbackScope,
 					journal?.version, snapshot.state.pending, snapshot.state.applied]))
 			: [];
 		const stock = config.enabled && first.aligned && after.aligned
@@ -1671,6 +1743,7 @@ export class DynamiteRuntime {
 		const session = view.session();
 		const journal = preview ?? this.storage(session);
 		this.sizing = sizingFor(config, view, this.agentDir, this.sizing);
+		this.sizing.count.beginPass();
 		const contextEntries = view.contextEntries();
 		const snapshot = buildSnapshot({
 			weight: retentionWeight(this.sizing, journal?.records ?? [], contextEntries, view.feedbackScope),

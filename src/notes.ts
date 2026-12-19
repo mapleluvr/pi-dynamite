@@ -3,6 +3,7 @@ import type { MessageLike } from "./entries.ts";
 import type { StoreState } from "./store.ts";
 import type { Snapshot } from "./snapshot.ts";
 
+type Evidence = { user?: number; firstReceipt?: number; receipt?: number; failure?: number };
 type Anchor = { id: string; timestamp: string; atHostEntryId: string };
 export type Draft = Anchor & {
 	type: "write";
@@ -23,10 +24,11 @@ export type WriteRecord =
 			op: "withdraw" | "apply";
 			versions: string[];
 			after?: string;
+			newer?: (Evidence | null)[];
 	  });
 
 export type WriteInput = { text?: string; key?: string; withdraw?: string; version?: string };
-export type Delivered = { draft: Draft; after: string };
+export type Delivered = { draft: Draft & { newer?: Evidence }; after: string };
 
 export function emptyNotes() {
 	return {
@@ -44,12 +46,15 @@ export function foldWrite(notes: Notes, record: WriteRecord) {
 		notes.queued.set(record.note, record);
 		return;
 	}
-	for (const version of record.versions) {
+	for (const [i, version] of record.versions.entries()) {
 		const draft = notes.revisions.get(version);
 		if (!draft || notes.queued.get(draft.note)?.id !== version) throw Error("Unmatched Write revision");
 		notes.queued.delete(draft.note);
 		if (record.op === "withdraw") notes.withdrawn.add(version);
-		else if (record.after) notes.delivered.set(draft.note, { draft, after: record.after });
+		else if (record.after) {
+			const newer = record.newer?.[i];
+			notes.delivered.set(draft.note, { draft: newer ? { ...draft, newer } : draft, after: record.after });
+		}
 		else throw Error("Missing Write position");
 	}
 }
@@ -70,6 +75,10 @@ export function parseWrite(r: Record<string, unknown>): WriteRecord | undefined 
 		(r.op !== "apply" && r.op !== "withdraw") ||
 		!Array.isArray(r.versions) ||
 		!r.versions.every((s) => typeof s === "string") ||
+		(r.newer !== undefined && (!Array.isArray(r.newer) || r.newer.length !== r.versions.length ||
+			!r.newer.every(e => e === null || (typeof e === "object" && !Array.isArray(e) &&
+				Object.entries(e).every(([key, tag]) => ["user","firstReceipt","receipt","failure"].includes(key) &&
+					typeof tag === "number" && Number.isSafeInteger(tag) && tag > 0))))) ||
 		(r.op === "apply" && typeof r.after !== "string")
 	)
 		return;
@@ -91,7 +100,46 @@ export function receipt(draft: Draft, state: StoreState) {
 	return { id: draft.note, version: draft.id, revision: draft.revision, key: draft.key, state: status };
 }
 
-export function agentNote(d: Draft): MessageLike {
+function housekeeping(m: MessageLike) {
+	const internal = (name?: string) => ["ctx_write", "ctx_reduce", "ctx_expand", "ctx_search", "ctx_compress"].includes(name ?? "");
+	if (internal(m.toolName)) return true;
+	const calls = (m as { details?: {calls?: unknown} }).details?.calls;
+	return m.toolName === "codemode" && Array.isArray(calls) && calls.length > 0 &&
+		calls.every(c => c?.status === "ok" && internal(c.name));
+}
+
+// Record pointers, not a verdict about the validity of a draft. Freeze them at
+// delivery so an unrelated later receipt cannot invalidate the cached prefix.
+export function newerEvidence(s: Snapshot) {
+	const result = new Map<string, Evidence>();
+	const anchors = new Set([...s.state.notes.queued.values()].map(d => d.atHostEntryId));
+	const latest: Evidence = {};
+	const seen = new Set<string>();
+	let id = s.leafId;
+	while (anchors.size && id && !seen.has(id)) {
+		seen.add(id);
+		if (anchors.delete(id) && Object.keys(latest).length) result.set(id, { ...latest });
+		const entry = s.byId.get(id), m = entry?.message, tag = s.ordinals.get(id);
+		if (tag && m?.role === "user") latest.user ??= tag;
+		if (tag && m?.role === "toolResult") {
+			if (m.isError) latest.failure ??= tag;
+			else if (!housekeeping(m)) {
+				if (latest.receipt) latest.firstReceipt = tag;
+				else latest.receipt = tag;
+			}
+		}
+		id = entry?.parentId ?? null;
+	}
+	return result;
+}
+
+export function agentNote(d: Delivered["draft"]): MessageLike {
+	const e = d.newer;
+	const later = e ? " · newer: " + [
+		e.user && "user #" + e.user,
+		e.failure && "failure #" + e.failure,
+		e.receipt && (e.firstReceipt ? "receipts #" + e.firstReceipt + "–#" : "receipt #") + e.receipt,
+	].filter(Boolean).join(", ") : "";
 	return {
 		role: "assistant",
 		stopReason: "stop",
@@ -105,7 +153,7 @@ export function agentNote(d: Draft): MessageLike {
 					" v" +
 					d.revision +
 					" · Agent note · " +
-					d.timestamp +
+					d.timestamp + later +
 					" · verify live status and later instructions]\n" +
 					d.text,
 			},
@@ -237,6 +285,7 @@ export function applyWrites(s: Snapshot, forecast = false): WriteRecord[] | unde
 		groups.set(anchor, group);
 	}
 	const atHostEntryId = s.leafId;
+	const evidence = newerEvidence(s);
 	return [...groups].map(([anchor, drafts]) => ({
 		type: "write",
 		op: "apply",
@@ -245,6 +294,7 @@ export function applyWrites(s: Snapshot, forecast = false): WriteRecord[] | unde
 		after: anchor,
 		timestamp: drafts.at(-1)!.timestamp,
 		versions: drafts.map((d) => d.id),
+		newer: drafts.map(d => evidence.get(d.atHostEntryId) ?? null),
 	}));
 }
 

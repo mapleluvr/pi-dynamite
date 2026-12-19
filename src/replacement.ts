@@ -18,7 +18,22 @@ function spanIds(block: BlockRecord) {
 		: block.originalBlockIds;
 }
 
+// A planning pass may try several derived states over one immutable visible
+// list. Admission, edits and branch switches always rebuild that list.
+const checked = new WeakMap<Snapshot["visible"], Map<BlockRecord, boolean>>();
+
 export function currentSource(block: BlockRecord, snapshot: Snapshot) {
+	if (!block.change) return true;
+	let results = checked.get(snapshot.visible);
+	if (!results) checked.set(snapshot.visible, results = new Map());
+	const prior = results.get(block);
+	if (prior !== undefined) return prior;
+	const valid = matchesSource(block, snapshot);
+	results.set(block, valid);
+	return valid;
+}
+
+function matchesSource(block: BlockRecord, snapshot: Snapshot) {
 	if (!block.change) return true;
 	const ids = spanIds(block);
 	if (block.change.span) {
