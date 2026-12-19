@@ -53,6 +53,7 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 				notes: (history.match(/ · Agent note · /g) ?? []).length,
 				noteRole: (body.input ?? body.messages ?? body.contents ?? []).find?.(m => JSON.stringify(m.content ?? m.parts ?? "").includes(" · Agent note · "))?.role,
 				folded: history.includes("completed tools #2"),
+				handoffFolded: history.includes("completed tools #6:"),
 				phase: history.includes("[Compaction:1]"),
 				merged: history.includes("[Compaction:2]"),
 				callAddresses: (history.match(/\[#\d+\] \[call #\d+\]/g) ?? []).length,
@@ -1229,6 +1230,37 @@ for (const api of ["anthropic-messages", "google-generative-ai"]) {
 		assert.equal(f.rows[6].notes, 1);
 		assert.equal(f.entries().filter(e=>e.message?.toolName==="ctx_reduce").length,1);
 		await pi.close();
+	});
+}
+
+for (const api of ["anthropic-messages", "openai-codex-responses"]) {
+	test(api + ": budget a fresh handoff and reopen it after folding the writing exchange", async t => {
+		const action = ["codemode", { code: `
+			await tools.ctx_write({key:"job", text:"Verify the receipt before retrying"});
+			await tools.ctx_reduce({tags:"#2-3", reason:"finished reading"});
+		` }];
+		const f = await setup(t, api, [read, undefined, action, undefined, undefined, undefined, undefined]);
+		writeFileSync(join(f.cwd, "source.txt"), "SOURCE_572 ".repeat(2400));
+		f.profile({}, { threshold: { mode:"tokens", tokens:1200 }, protectedTail: { steps:2, tokens:1 } });
+		const pi = await f.open();
+		await pi.prompt("TASK_572");
+		await pi.prompt("Prepare the handoff and release the read");
+		assert.equal(f.rows[3]?.notes, 1, JSON.stringify(pi.notices));
+		if (api === "anthropic-messages") assert.equal(f.rows[3].lastRole, "user");
+		// Codex initially sees a newer tool receipt before the note. Folding
+		// that exchange removes the receipt, so Pi now checks the note's usage.
+		await pi.prompt("Check next step");
+		await pi.prompt("Confirm");
+		await pi.prompt("/ctx-reduce #6-7", "queued");
+		await pi.prompt("/ctx-flush", "applied");
+		await pi.close();
+		const again = await f.open();
+		await again.prompt("continue");
+		assert.equal(f.rows[6]?.notes, 1, JSON.stringify(again.notices));
+		assert(f.rows[6].handoffFolded);
+		assert.equal(f.entries().filter(e => e.message?.toolName === "codemode").length, 1);
+		assert.equal(f.journal().filter(e => e.type === "write" && e.op === "apply").length, 1);
+		await again.close();
 	});
 }
 
