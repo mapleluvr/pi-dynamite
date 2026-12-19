@@ -110,6 +110,8 @@ if (process.env.DY_TEST_TOKENIZERS) test("search and expand budget the actual es
 	for (const page of [
 		reader.expand({ tag: 1, tokenLimit: 512 }),
 		reader.search({ query: "evidence", mode: "exact", tokenLimit: 512 }),
+		f.rt.history(f.host, "status", undefined, undefined, 512),
+		f.rt.history(f.host, "preview", undefined, undefined, 512),
 	]) {
 		assert.equal(page.estimated, true);
 		assert.equal(page.tokenCount, proxy.countText(JSON.stringify(page)));

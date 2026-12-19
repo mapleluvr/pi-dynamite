@@ -13,15 +13,17 @@ description: Manage long Pi coding sessions with Dynamite. Use when consuming la
 6. Leave a handoff before cleanup with `ctx_write({"key":"handoff","text":"Pilot started, receipt #25. Check status before retry. Read the current plan."})`. Update that key when progress changes. Writes join the next applied batch, even while a phase is waiting. Read `ctx_expand({"view":"status"})` for before/after and note IDs. For a live forecast including pending text and newer evidence, use `ctx_expand({"view":"preview"})`. Withdraw a pending revision with `ctx_write({withdraw:id,version})`. Reduce an applied Write ID when spent, or merge only Write IDs with `ctx_compress`. A reduction reason records a decision; write the next step separately.
 7. Resume with `ctx_expand({"view":"resume"})`. Verify user changes in `users`, partial effects in `failures` and original receipts by tag. Read the corresponding script via `callTag`; code alone gives no execution evidence. Check live jobs before reporting or relaunching. Check the note's newer evidence before relying on an old plan. After a script error, confirm stored helpers still exist. Put the names and purpose of relevant helpers in the handoff. If available, use `tools.store_catalog({keys:["monitor","root"]})` to check the committed branch and `load` to inspect actual code. Confirm partial effects before summarizing a complete failure range from `archive.tags`. For short history pages use `{view:"users",limit:4,tokenLimit:620}`, passing nextBefore as before for older pages.
 
-In Pi Codemode, ctx_search and ctx_expand return objects directly. Remove old JSON.parse wrappers on those two reads:
+In Pi Codemode, ctx_search and ctx_expand return objects directly. Check `r.ok === false` before using fields or storing values. Use the reason and hint: restart a stale search without cursor, recheck an unavailable reference, or raise a small budget. All views accept tokenLimit. A short `{view:"status", tokenLimit:400}` or a budgeted preview gives a whole forecast or quotes requiredTokens. An optional miss lets later work continue. Throw explicitly if a mandatory miss should discard pending Store edits.
 
 ```js
-const { hits } = await tools.ctx_search({ query: "pilot", mode: "exact" })
-if (hits.length) {
-  const { id, version } = hits[0]
+const search = await tools.ctx_search({ query: "pilot", mode: "exact" })
+if (search.ok === false) return search
+if (search.hits.length) {
+  const { id, version } = search.hits[0]
   let offset = 0, body = ""
   do {
     const page = await tools.ctx_expand({ id, version, offset, tokenLimit: 2048 })
+    if (page.ok === false) return page
     body += page.text
     if (page.nextOffset !== null && page.nextOffset <= offset) throw Error("Increase tokenLimit")
     offset = page.nextOffset

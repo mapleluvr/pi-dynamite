@@ -47,9 +47,9 @@ test("history: bounded newest-first views page without gaps, including escaped t
 	assert.deepEqual(tags,Array.from({length:23},(_,i)=>23-i));
 	const resume=await read({view:"resume",limit:3,tokenLimit:500});
 	assert(resume.users.length>0 && resume.users.length<=3 && resume.tokenCount<=500);
-	await assert.rejects(()=>read({view:"users",tokenLimit:2}),/budget/);
-	await assert.rejects(()=>read({view:"users",offset:1}),/separately/);
-	await assert.rejects(()=>read({view:"resume",before:3}),/before/);
+	assert.equal((await read({view:"users",tokenLimit:2})).reason, "insufficient_budget");
+	assert.equal((await read({view:"users",offset:1})).reason, "invalid_request");
+	assert.equal((await read({view:"resume",before:3})).reason, "invalid_request");
 });
 
 test("status uses the same live forecast as preview without workbench material and tail", async t => {
@@ -88,6 +88,13 @@ test("the calling turn can read its own sent forecast without rebuilding the tra
 	f.host.contextEntries=()=>{throw Error("expensive projection")};
 	const sample=await read({view:"status"});
 	assert.equal(sample.asOf,"request");
+	for (const tokenLimit of [400,340]) {
+		const {tokenCount,estimated,...bounded} = await read({view:"status",tokenLimit});
+		assert.deepEqual(bounded,sample);
+		assert(tokenCount>0 && tokenCount<=tokenLimit);
+		assert.equal(estimated,false);
+		assert.equal((await read({view:"status",tokenLimit:1})).requiredTokens,tokenCount);
+	}
 	for(const k of ["before","after","notes"]) assert.deepEqual(sample[k],live[k]);
 	f.host.contextEntries=entries;
 	f.entries.at(-1).message.content=[{type:"text",text:"sibling"}];

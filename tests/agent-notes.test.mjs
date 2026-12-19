@@ -155,7 +155,10 @@ test("retract only the exact pending revision; sibling branches never expose its
 	f.entries.push({ type: "message", id: "new", parentId: "e6", message: { role: "user", content: "branch B" } });
 	f.host.contextEntries = () => [...from, f.entries.at(-1)];
 	f.reset();
-	await assert.rejects(() => call("ctx_expand", { id: msg.id, version: msg.version }), /unavailable|changed/);
+	const absent = await call("ctx_expand", { id: msg.id, version: msg.version });
+	assert.equal(absent.ok, false);
+	assert.equal(absent.reason, "source_unavailable");
+	assert.doesNotMatch(JSON.stringify(absent), /branch A only/);
 	assert.equal((await preview()).writes.length, 0);
 	assert.equal((await call("ctx_search", { query: "branch A only", mode: "exact" })).hits.length, 0);
 });

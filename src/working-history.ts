@@ -6,6 +6,7 @@ import type { MessageLike } from "./entries.ts";
 import { rawContextText } from "./vendor/context-retrieval.js";
 import { receipt } from "./notes.ts";
 import { phaseAddress } from "./reader.ts";
+import { measureRead, refusal, type ReadProfile } from "./read-results.ts";
 
 export function safeLocalText(text: string) {
 	return text
@@ -91,12 +92,10 @@ function archiveReview(s: Snapshot) {
 	};
 }
 
-type Budget = { countText?: (text:string) => number | undefined; empirical?: boolean };
-
 // A page cursor belongs to its primary list. Resume is a sample; open the
 // individual views for older rows. Receipts can also show decision context.
 function page<T extends Record<string, unknown>>(source:T, primary:string | undefined, max:number,
-	budget:number | undefined, profile:Budget) {
+	budget:number | undefined, profile:ReadProfile) {
 	const lists = Object.entries(source).filter(([,value]) => Array.isArray(value)) as [string, Record<string,unknown>[]][];
 	const data = { ...source } as Record<string,unknown>;
 	for (const [key] of lists) data[key] = [];
@@ -111,27 +110,10 @@ function page<T extends Record<string, unknown>>(source:T, primary:string | unde
 		for (const [key,rows] of lists) data[key] = rows.slice(0,max);
 		return render(false);
 	}
-	// Count the JSON object, including cursor, escapes and the count itself.
+	const tooSmall = () => refusal("insufficient_budget", "Raise tokenLimit for a useful history page.", budget);
 	function measure(truncated:boolean) {
-		const p = { ...render(truncated), tokenCount:0, estimated:!profile.countText || !!profile.empirical };
-		let fallback = !profile.countText;
-		for(let n=0;n<8;n++) {
-			const json = JSON.stringify(p);
-			let size;
-			if (!fallback) {
-				try { size = profile.countText!(json); } catch { /* retry as an estimate */ }
-				if (!size || !Number.isSafeInteger(size) || size < 0) {
-					fallback = p.estimated = true;
-					continue;
-				}
-			} else {
-				let units = 0;
-				for (const c of json) units += c.charCodeAt(0) < 128 ? 1 : 4;
-				size = Math.ceil(units / 4);
-			}
-			if (p.tokenCount === size) return size <= budget! ? p : undefined;
-			p.tokenCount = size;
-		}
+		const page = measureRead(render(truncated), profile);
+		return page.tokenCount <= budget! ? page : undefined;
 	}
 	const full = lists.reduce((n,[,rows]) => n+Math.min(max,rows.length),0);
 	let accepted = 0;
@@ -147,15 +129,15 @@ function page<T extends Record<string, unknown>>(source:T, primary:string | unde
 			list.pop();
 			if (i || !field) break;
 		}
-		if (!list.length && key === primary) throw Error("Reading budget too small for the first record; raise tokenLimit");
+		if (!list.length && key === primary) return tooSmall();
 	}
 	const out = measure(accepted<full);
-	if (!out || (full && !accepted)) throw Error("Reading budget too small; raise tokenLimit");
+	if (!out || (full && !accepted)) return tooSmall();
 	return out;
 }
 
 export function workingHistory(s: Snapshot, view: Exclude<HistoryView, "preview" | "status">,
-	before = Infinity, limit = view === "resume" ? 5 : 16, tokenLimit?:number, profile:Budget = {}) {
+	before = Infinity, limit = view === "resume" ? 5 : 16, tokenLimit?:number, profile:ReadProfile = {}) {
 	const { state } = s;
 	const users = [],
 		results = [];

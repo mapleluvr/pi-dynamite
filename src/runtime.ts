@@ -33,7 +33,8 @@ import {
 	createStepFeedback,
 	requestEvidence,
 } from "./vendor/step-feedback.js";
-import { routeKey, type FeedbackModel } from "./feedback.ts";
+import { feedbackFor, routeKey, type FeedbackModel } from "./feedback.ts";
+import { forecastPage } from "./read-results.ts";
 import { type DynamiteConfig, readConfig } from "./config.ts";
 import {
 	compressWindow,
@@ -855,6 +856,8 @@ export class DynamiteRuntime {
 		const config = this.config(view);
 		if (!config.enabled || this.shutDown) throw Error("Inactive Dynamite session");
 		const journal = this.inspectionJournal(view.session());
+		const forecast = <T extends object>(data: T) => tokenLimit === undefined ? data :
+			forecastPage(data, tokenLimit, feedbackFor(config, view.feedbackModel, this.agentDir));
 		// The tool can ask about the request that produced this very call. Any
 		// later journal event (even a Write inside this script), different reply
 		// or branch, settings change or reopen falls through to live planning.
@@ -869,8 +872,8 @@ export class DynamiteRuntime {
 				if (entry?.message?.role === "assistant" && entry.parentId === sent.atHostEntryId &&
 					signature(entry.message) === sent.meter.reply) {
 					const {settings:_, ...sample} = gauge;
-					return { ...structuredClone(sample), asOf:"request", awaitingResults:false,
-						net: gauge.after === undefined ? 0 : gauge.before - gauge.after };
+					return forecast({ ...structuredClone(sample), asOf:"request", awaitingResults:false,
+						net: gauge.after === undefined ? 0 : gauge.before - gauge.after });
 				}
 			}
 		}
@@ -897,10 +900,10 @@ export class DynamiteRuntime {
 			ready: targets.length, waiting, pairs: pairIds.length,
 			notes: after.owners.flat().filter(id => id.startsWith("Write:")),
 		};
-		if (kind === "status") return { ...compact, asOf:"current" };
+		if (kind === "status") return forecast({ ...compact, asOf:"current" });
 		const evidence = newerEvidence(snapshot);
 		const summaries = [...snapshot.state.blocks.values()].filter(b => !snapshot.state.committedBlockIds.has(b.blockId) && !snapshot.state.retiredBlockIds.has(b.blockId) && b.verified);
-		return {
+		return forecast({
 			...compact,
 			marks: survey.items.slice(-32).map(({ target:t, reason }) => ({
 				id:t.kind === "block" ? "Compaction:"+t.blockId : t.kind === "write" ? t.entryId :
@@ -917,7 +920,7 @@ export class DynamiteRuntime {
 					key: draft.key, replaces: draft.replaces, text: excerpt(draft.text) };
 			}),
 			tail: after.messages.slice(-4).map(m => excerpt(rawContextText(m))),
-		};
+		});
 	}
 
 	/** An explicit local read never takes a writer or enters the model history. */
