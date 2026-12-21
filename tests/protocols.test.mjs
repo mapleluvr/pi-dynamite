@@ -206,6 +206,28 @@ test("AnyRouter Neon CC: admit the original signed blocks before and after the f
 	assert.deepEqual(await transmit(), next);
 });
 
+test("Anthropic Messages: signed and redacted prose keep their blocks and share one later receipt", async t => {
+	const { f, route, send, wire, append } = run(t, claude, "claude-sonnet-4-6");
+	const answer = (...content) => f.add("assistant", "", { ...route, usage: { output: 64 }, stopReason: "stop", content });
+	answer({ type: "thinking", thinking: "check", thinkingSignature: "sig" }, text("first"), text("last\n\n[#3]"));
+	f.add("user", "more");
+	answer({ type: "thinking", thinking: "", redacted: true, thinkingSignature: "opaque" }, text("no tag"));
+	f.add("user", "verify");
+	const plain = send(await wire());
+	assert.deepEqual(plain.messages[1].content, [
+		{ type: "thinking", thinking: "check", signature: "sig" }, text("first"), text("last\n\n[#3]"),
+	]);
+	assert.deepEqual(plain.messages[3].content, [{ type: "redacted_thinking", data: "opaque" }, text("no tag")]);
+	assert.doesNotMatch(JSON.stringify(plain.messages), /Dynamite:/);
+	f.reset();
+	append(1, { same: true });
+	const next = send(await wire());
+	for (const i of [1, 3]) assert.deepEqual(next.messages[i], plain.messages[i]);
+	const receipt = next.messages.at(-1).content;
+	assert.match(JSON.stringify(receipt[0]), /\[call #6\/2\] .*assistant before user #3 is #2; its trailing #3 is stale.*assistant before user #5 is #4/);
+	assert.doesNotMatch(JSON.stringify(receipt[1]), /Dynamite:/);
+});
+
 test("AnyRouter Neon CC: cut strips only retired addresses on the very first shortened request", async t => {
 	const { f, route, send, wire, append, config } = run(t, claude, "gemini-4-neon-cc-format");
 	route.provider = "AnyRouter";

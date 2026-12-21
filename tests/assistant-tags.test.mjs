@@ -433,14 +433,48 @@ test("signed prose: preserve admitted old receipts; wait for a new complete grou
 	assert.deepEqual(f.project(), out);
 });
 
-test("signed prose: other providers, other APIs, foreign turns, unsigned replies and payloads", t => {
-	for (const change of [{ provider: "other" }, { model: "gemini-4-carbon-cc-format" }, { api: "openai-completions" }]) {
+test("signed prose: protect native Anthropic Messages by protocol, regardless of provider or model name", t => {
+	for (const change of [{ provider: "other" }, { model: "other-model" }]) {
 		const f = bridgeSession(t);
 		Object.assign(f.host.feedbackModel, change);
+		// Pi drops foreign thinking even when both endpoints speak Anthropic Messages.
 		assert.equal(f.project()[1].content.at(-1).text, "PONG\n\n[#2]");
 		Object.assign(f.entries[1].message, change);
-		assert.equal(f.project()[1].content.at(-1).text, "PONG\n\n[#2]");
+		assert.equal(f.project()[1].content.at(-1).text, "PONG\n\n[#3]");
 	}
+});
+
+test("signed prose: a legacy Anthropic prefix cannot alter signed text on upgrade or reopen", t => {
+	const f = bridgeSession(t);
+	f.host.feedbackModel.provider = "private";
+	f.entries[1].message.provider = "private";
+	const j = new SessionJournal({ agentDir: f.agentDir, ...f.host.session() }, "1");
+	// Admissions predating self-tags have no legacyTagsThrough field.
+	j.append([{ type: "admission", id: "old", atHostEntryId: "e3", timestamp: "t",
+		request: "old", route: routeKey(f.host.feedbackModel), outcome: "sent" }]);
+	j.close();
+	const original = structuredClone(f.entries[1].message);
+	assert.deepEqual(f.project()[1], original);
+	commit(f);
+	f.reset();
+	assert.deepEqual(f.project()[1], original);
+});
+
+test("signed prose: native OpenAI and Google replies keep ordinary final-answer tags", t => {
+	for (const api of ["openai-completions", "openai-responses", "openai-codex-responses", "google-generative-ai"]) {
+		const f = bridgeSession(t);
+		f.host.feedbackModel.api = api;
+		const reply = f.entries[1].message;
+		reply.api = api;
+		if (api.endsWith("responses")) reply.content[1] = text("PONG\n\n[#3]", "final_answer");
+		tools(f, "next");
+		const out = f.project();
+		assert.equal(out[1].content.at(-1).text, "PONG\n\n[#2]", api);
+		assert.doesNotMatch(JSON.stringify(out), /Dynamite:/, api);
+	}
+});
+
+test("signed prose: unsigned replies and payloads keep ordinary tagging rules", t => {
 	const f = bridgeSession(t);
 	f.entries[1].message.content[0].thinkingSignature = " ";
 	f.add("assistant", "", signed('{"n":1}'));

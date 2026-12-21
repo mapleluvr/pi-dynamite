@@ -548,8 +548,8 @@ export function project(input: LegacyDisplay & {
 		}
 		if (signed && native(message, signed.route) && Array.isArray(message.content) &&
 			message.content.some(p => p.type === "thinking" && typeof p.thinkingSignature === "string" && p.thinkingSignature.trim())) {
-			// On this bridge even an empty signed thinking block binds its text
-			// siblings. Skip both the usual self-tag and any legacy prefix.
+			// Assume strict affix checks on Anthropic Messages: even an empty
+			// signed thinking block can bind the text. Skip both prefix and tail.
 			out.push(message);
 			const prose = assistantSlot(message);
 			if (!prose || prose.selfTag === String(ordinal) ||

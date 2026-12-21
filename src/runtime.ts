@@ -1768,8 +1768,7 @@ export class DynamiteRuntime {
 			protectedTail: config.protectedTail,
 		});
 		const route = view.feedbackModel;
-		if (route?.api === anthropic && route.provider.toLowerCase() === "anyrouter" &&
-			route.model.toLowerCase() === "gemini-4-neon-cc-format") {
+		if (route?.api === anthropic) {
 			snapshot.signedProse = { route, delivered: snapshot.state.addresses, frozen: snapshot.state.prefix };
 		}
 		snapshot.userTail = view.feedbackModel?.api === anthropic || view.feedbackModel?.api === google;
