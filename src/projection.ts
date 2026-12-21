@@ -14,13 +14,17 @@
 
 import { isDeepStrictEqual } from "node:util";
 import {
+	assistantSlot,
 	assistantTail,
 	blankVisibleText,
 	type EntryLike,
 	markedText,
 	type MessageLike,
+	type ProseAddress,
 	sameMessage,
 	tagVisibleText,
+	toolHeader,
+	type ToolSlot,
 } from "./entries.ts";
 import { spentCallRanges, toolGroups, type SpentCallRange } from "./vendor/step-feedback.js";
 import type { ReduceTargetRecord } from "./store.ts";
@@ -56,6 +60,11 @@ export type ProjectionState = {
 	callMarks?: readonly Exclude<ReduceTargetRecord, { kind: "reasoning" | "write" }>[];
 	reducedReasoning?: ReadonlySet<string>;
 	selective?: FeedbackModel;
+	signedProse?: {
+		route: FeedbackModel;
+		delivered: ReadonlyMap<string, string>;
+		frozen: ReadonlyMap<string, unknown>;
+	};
 };
 
 export type VisibleEntry = {
@@ -89,7 +98,7 @@ export type ProjectionOutcome = {
 	owners: string[][];
 	messages: MessageLike[];
 	/** Request-local offsets after substitution. Used only for single-message tool hints. */
-	toolSlots: Map<string, { index: number; ordinal: number; source: MessageLike; call?: string }>;
+	toolSlots: Map<string, ToolSlot>;
 	/** Blocks actually substituted into this request. */
 	appliedBlockIds: number[];
 	/** Blocks held back, with the reason. */
@@ -417,6 +426,11 @@ export function project(input: LegacyDisplay & {
 
 	// Insert after the original exchange, even if a later fold omits its
 	// anchor. Tool slot offsets then refer to their final positions.
+	const signed = state.signedProse;
+	// Derive pending addresses from the retained branch on every projection.
+	// Frozen carriers are replayed by identity, even if a later call reuses an ID.
+	const addressed = new Map<string, ProseAddress[]>();
+	let pendingAddresses: ProseAddress[] = [];
 	const notes = new Map<string, Delivered[]>();
 	for (const note of state.notes ?? []) {
 		const list = notes.get(note.after) ?? [];
@@ -532,15 +546,48 @@ export function project(input: LegacyDisplay & {
 				message = { ...message, content: message.content.filter(p => p.type !== "thinking") };
 			else message = releaseReasoning(message);
 		}
+		if (signed && native(message, signed.route) && Array.isArray(message.content) &&
+			message.content.some(p => p.type === "thinking" && typeof p.thinkingSignature === "string" && p.thinkingSignature.trim())) {
+			// On this bridge even an empty signed thinking block binds its text
+			// siblings. Skip both the usual self-tag and any legacy prefix.
+			out.push(message);
+			const prose = assistantSlot(message);
+			if (!prose || prose.selfTag === String(ordinal) ||
+				message.stopReason === "aborted" || message.stopReason === "error") continue;
+			const nextId = alignment.perIndex[index + 1];
+			const next = nextId ? visibleById.get(nextId) : undefined;
+			const address: ProseAddress = { source: entryId, ordinal, wrong: prose.selfTag };
+			if (next?.ordinal && next.messages[0]?.role === "user" &&
+				!blockByEntry.has(next.entryId) && !state.reducedEntries.has(next.entryId))
+				address.before = { id: next.entryId, ordinal: next.ordinal };
+			const carrier = signed.delivered.get(entryId);
+			if (carrier) {
+				const list = addressed.get(carrier) ?? [];
+				list.push(address);
+				addressed.set(carrier, list);
+			} else pendingAddresses.push(address);
+			continue;
+		}
 		if (message.role === "assistant" && !input.legacyTags?.has(entryId)) {
 			const displayed = assistantTail(message, ordinal);
 			if (displayed !== message) tagged++;
 			out.push(displayed);
 			continue;
 		}
-		if (message.role === "toolResult")
-			toolSlots.set(entryId, { index: out.length, ordinal, source: message, ...(call ? { call } : {}) });
-		const marker = `[#${ordinal}]${link} `;
+		let marker = `[#${ordinal}]${link} `;
+		if (message.role === "toolResult") {
+			const slot: ToolSlot = { index: out.length, ordinal, source: message, ...(call ? { call } : {}) };
+			const addresses = addressed.get(entryId) ?? [];
+			if (call && pendingAddresses.length && !signed?.frozen.has(entryId)) {
+				addresses.push(...pendingAddresses);
+				pendingAddresses = [];
+			}
+			if (addresses.length) {
+				slot.addresses = addresses;
+				marker = toolHeader(slot, call ? `[call ${call}]` : undefined);
+			}
+			toolSlots.set(entryId, slot);
+		}
 		if (markedText(message).startsWith(marker)) {
 			out.push(message);
 			tagged += 1;

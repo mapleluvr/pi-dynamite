@@ -20,6 +20,7 @@ import {
 	historyField,
 	groups,
 	checkPairs,
+	cutReceipt,
 	codexEfforts,
 	object,
 	hasGoogleId,
@@ -585,7 +586,10 @@ export function admitRequest(input: {
 				? p.wire
 				: { ...p.wire, id: "msg_pi_" + (original.position - delta) + original.suffix };
 		if (original !== undefined) remaining += weigh(wire) - p.weight;
-		revised.push(wire);
+		const retained = p.address ? mapped(() => cutReceipt(p, ids)) : wire;
+		if (retained !== wire)
+			remaining += frames({ messages: [retained] }, route.api, count, budget).parts[0].weight - p.weight;
+		revised.push(retained);
 	}
 	inject(parts.length);
 	const outgoing = {

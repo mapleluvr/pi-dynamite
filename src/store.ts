@@ -154,6 +154,8 @@ export type PrefixRecord = Anchored & {
 	type: "prefix";
 	remove?: string[];
 	additions: import("./vendor/step-feedback.js").PrefixDecision[];
+	/** Source → first carrier. Retired headers must not cause a second announcement. */
+	addresses?: [string, string][];
 };
 export type CutRecord = Anchored & {
 	type: "cut";
@@ -208,6 +210,7 @@ export type StoreState = {
 	notes: ReturnType<typeof emptyNotes>;
 	decisions: ReduceRecord[];
 	prefix: Map<string, import("./vendor/step-feedback.js").PrefixDecision>;
+	addresses: Map<string, string>;
 	retiredBlockIds: Set<number>;
 	cut?: CutRecord;
 	managed?: boolean;
@@ -701,6 +704,7 @@ export function foldRecords(
 	const state: StoreState = {
 		notes: emptyNotes(), decisions: [],
 		prefix: new Map(),
+		addresses: new Map(),
 		legacyAppliedCount: 0,
 		retiredBlockIds: new Set(),
 		pairRecords: [],
@@ -725,6 +729,7 @@ export function foldRecords(
 		if (record.type === "prefix") {
 			for (const id of record.remove ?? []) state.prefix.delete(id);
 			for (const decision of record.additions) state.prefix.set(decision.entryId, decision);
+			for (const [source, carrier] of record.addresses ?? []) state.addresses.set(source, carrier);
 			continue;
 		}
 		if (record.type === "admission") {
