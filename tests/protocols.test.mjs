@@ -170,6 +170,96 @@ function run(t, api, id) {
 	};
 	return { f, route, wire, send, append, config };
 }
+test("AnyRouter Neon CC: admit the original signed blocks before and after the first tool", async t => {
+	const { f, route, send, config } = run(t, claude, "gemini-4-neon-cc-format");
+	route.provider = "AnyRouter";
+	config();
+	const reply = {
+		...route, usage: { output: 24 }, stopReason: "stop", content: [
+			{ type: "thinking", thinking: "", thinkingSignature: "opaque" },
+			text("PONG\n\n[#33]"),
+		],
+	};
+	// Sibling replies consume real ordinals without being part of this request.
+	for (let i = 0; i < 30; i++) f.add("assistant", "elsewhere");
+	f.add("assistant", "", reply);
+	f.entries[31].parentId = "e1";
+	f.add("user", "follow up");
+	f.host.contextEntries = () => [f.entries[0], ...f.entries.slice(31)];
+	const transmit = async () => send(await build(route, f.rt.onContext(f.host.contextEntries().map(e => e.message), f.host)));
+	const plain = await transmit();
+	assert.deepEqual(plain.messages[1].content, [
+		{ type: "thinking", thinking: "", signature: "opaque" }, text("PONG\n\n[#33]"),
+	]);
+	assert.match(JSON.stringify(plain.messages[2]), /\[#33\] follow up/);
+	const call = { type: "toolCall", id: "tool_34", name: "read", arguments: { path: "unchanged" } };
+	f.add("assistant", "", { ...route, usage: { output: 36 }, stopReason: "toolUse",
+		content: [{ ...reply.content[0], thinkingSignature: "tool-sig" }, call] });
+	f.add("toolResult", "evidence", { toolName: "read", toolCallId: call.id, isError: false });
+	const next = await transmit();
+	assert.deepEqual(next.messages[1], plain.messages[1]);
+	assert.deepEqual(next.messages[3].content.at(-1), { type: "tool_use", id: call.id, name: call.name, input: call.arguments });
+	const receipt = next.messages[4].content[0];
+	assert.equal(receipt.tool_use_id, call.id);
+	assert.match(JSON.stringify(receipt), /\[#35\] \[call #34\] \[Dynamite: assistant before user #33 is #32; its trailing #33 is stale\.\] evidence/);
+	f.reset();
+	assert.deepEqual(await transmit(), next);
+});
+
+test("Anthropic Messages: signed and redacted prose keep their blocks and share one later receipt", async t => {
+	const { f, route, send, wire, append } = run(t, claude, "claude-sonnet-4-6");
+	const answer = (...content) => f.add("assistant", "", { ...route, usage: { output: 64 }, stopReason: "stop", content });
+	answer({ type: "thinking", thinking: "check", thinkingSignature: "sig" }, text("first"), text("last\n\n[#3]"));
+	f.add("user", "more");
+	answer({ type: "thinking", thinking: "", redacted: true, thinkingSignature: "opaque" }, text("no tag"));
+	f.add("user", "verify");
+	const plain = send(await wire());
+	assert.deepEqual(plain.messages[1].content, [
+		{ type: "thinking", thinking: "check", signature: "sig" }, text("first"), text("last\n\n[#3]"),
+	]);
+	assert.deepEqual(plain.messages[3].content, [{ type: "redacted_thinking", data: "opaque" }, text("no tag")]);
+	assert.doesNotMatch(JSON.stringify(plain.messages), /Dynamite:/);
+	f.reset();
+	append(1, { same: true });
+	const next = send(await wire());
+	for (const i of [1, 3]) assert.deepEqual(next.messages[i], plain.messages[i]);
+	const receipt = next.messages.at(-1).content;
+	assert.match(JSON.stringify(receipt[0]), /\[call #6\/2\] .*assistant before user #3 is #2; its trailing #3 is stale.*assistant before user #5 is #4/);
+	assert.doesNotMatch(JSON.stringify(receipt[1]), /Dynamite:/);
+});
+
+test("AnyRouter Neon CC: cut strips only retired addresses on the very first shortened request", async t => {
+	const { f, route, send, wire, append, config } = run(t, claude, "gemini-4-neon-cc-format");
+	route.provider = "AnyRouter";
+	config(4800);
+	const answer = (value, key) => f.add("assistant", "", {
+		...route, stopReason: "stop", usage: { output: 100 }, content: [
+			{ type: "thinking", thinking: "opaque", thinkingSignature: key }, text(value),
+		],
+	});
+	answer("OLD" + " old".repeat(6000) + "\n\n[#3]", "one");
+	f.add("user", "second");
+	answer("ACTIVE", "two");
+	f.add("user", "use tools");
+	append(1, { same: true, img: true, reverse: false });
+	const duplicate = "[Dynamite: assistant before user #3 is #2; its trailing #3 is stale.]";
+	f.entries.at(-2).message.content[0].text += duplicate;
+	f.rt.authorizeCut(f.host);
+	const body = await wire();
+	const original = structuredClone(body);
+	assert.equal(JSON.stringify(body).split(duplicate).length - 1, 2);
+	const cut = send(body);
+	assert.deepEqual(body, original);
+	const output = JSON.stringify(cut);
+	assert(output.includes(MARKER));
+	assert.doesNotMatch(output, /OLD/);
+	assert.equal(output.split(duplicate).length - 1, 1); // Only the actual result body.
+	assert.match(output, /\[call #6\/1\] .*?\[Dynamite: assistant before user #5 is #4\.\]/);
+	assert(output.includes(image.data));
+	f.reset();
+	assert.deepEqual(history(send(await wire())), history(cut));
+});
+
 test("for a small pressured rewrite GPT preserves recent work for three successful replies, then applies", async t => {
 	const { f, append, route, wire } = run(t, responses, "gpt-6.3-astra");
 	writeConfig(f.agentDir, { ...f.cfg, threshold: { mode: "tokens", tokens: 50000 } });

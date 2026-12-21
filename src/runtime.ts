@@ -43,7 +43,7 @@ import {
 	type Summarizer,
 	type SummaryContext,
 } from "./compressor.ts";
-import { ancestorIds, type EntryLike, type MessageLike, sameMessage, tagVisibleText } from "./entries.ts";
+import { ancestorIds, type EntryLike, type MessageLike, sameMessage, tagVisibleText, toolHeader } from "./entries.ts";
 import { blockReadiness, coveredEntryIds, project, type LegacyDisplay, type ProjectionOutcome } from "./projection.ts";
 import { type ContextUsageLike, type QueueTarget, type QueueItemState, plannerWindow, policyRange, selectTriggerTargets, workingTargetLabel } from "./queue.ts";
 import {
@@ -450,8 +450,15 @@ export class DynamiteRuntime {
 		};
 		const batch: StoreRecord[] = [record, ...staged];
 		if (cut) batch.push(cut);
-		if (added.length || remove.length)
-			batch.push({ type: "prefix", id: newRecordId(), timestamp, atHostEntryId, remove, additions: added });
+		if (added.length || remove.length) {
+			const addresses: [string, string][] = [];
+			if (snapshot.signedProse) for (const { entryId } of added) {
+				for (const { source } of this.delivery.projected.toolSlots.get(entryId)?.addresses ?? [])
+					if (!snapshot.state.addresses.has(source)) addresses.push([source, entryId]);
+			}
+			batch.push({ type: "prefix", id: newRecordId(), timestamp, atHostEntryId, remove, additions: added,
+				...(addresses.length ? { addresses } : {}) });
+		}
 		this.write(snapshot, batch);
 		this.completeMeter = undefined;
 		this.prepared = record;
@@ -792,9 +799,9 @@ export class DynamiteRuntime {
 		// Apply hints to the aligned request slots without a second full projection.
 		for (const [entryId, slot] of projected.toolSlots) {
 			const hint = hints.get(entryId);
-			if (!hint && !slot.call) continue;
-			const header = hint ? `[#${slot.ordinal}] ${hint} ` : `[#${slot.ordinal}] `;
-			projected.messages[slot.index] = tagVisibleText(slot.source, header);
+			if (!hint && !slot.call && !slot.addresses) continue;
+			if (slot.addresses) slot.hint = hint;
+			projected.messages[slot.index] = tagVisibleText(slot.source, toolHeader(slot, hint));
 		}
 		this.delivery = {
 			gauge: projected === first && after.aligned ? {
@@ -1760,6 +1767,10 @@ export class DynamiteRuntime {
 			toContextMessages: view.toContextMessages,
 			protectedTail: config.protectedTail,
 		});
+		const route = view.feedbackModel;
+		if (route?.api === anthropic) {
+			snapshot.signedProse = { route, delivered: snapshot.state.addresses, frozen: snapshot.state.prefix };
+		}
 		snapshot.userTail = view.feedbackModel?.api === anthropic || view.feedbackModel?.api === google;
 		if (this.sizing.replay === "selective") snapshot.selective = view.feedbackModel;
 		return snapshot;

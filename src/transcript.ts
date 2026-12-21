@@ -1,4 +1,4 @@
-import type { MessageLike } from "./entries.ts";
+import { toolHeader, type MessageLike, type ToolSlot } from "./entries.ts";
 import type { ProjectionOutcome } from "./projection.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { digest } from "./journal.ts";
@@ -27,7 +27,12 @@ function chatSuffix(text: string) {
 	return ((high >>> 0).toString(36) + (low >>> 0).toString(36)).slice(0, 8);
 }
 export type Item = Record<string, unknown>;
-export type Part = { wire: Item; weight: number; index: number };
+export type Part = {
+	wire: Item;
+	weight: number;
+	index: number;
+	address?: { row: number; slot: ToolSlot };
+};
 export const object = (v: unknown): v is Item => !!v && typeof v === "object" && !Array.isArray(v);
 export const responses = (api: string) => api === "openai-responses" || api === "openai-codex-responses";
 export const google = "google-generative-ai";
@@ -404,7 +409,7 @@ function bindResults(
 			rows = receipts(carrier.wire, api);
 		if (!rows.length) throw Error("Missing paired receipt");
 		const extras: { caption: string; count: number }[] = [];
-		for (const row of rows) {
+		for (const [position, row] of rows.entries()) {
 			const next = projected.messages[i + 1];
 			if (next?.role === "toolResult") {
 				const id = next.toolCallId,
@@ -415,6 +420,8 @@ function bindResults(
 					throw Error("Receipt crosses Step boundary");
 				own(owners);
 				verifyReceipt(next, row, origin.id, api);
+				const slot = api === anthropic && projected.toolSlots.get(owners[0]);
+				if (slot && slot.addresses) carrier.address = { row: position, slot };
 				const count = list(next.content).filter((b) => b.type === "image").length;
 				hasImages ||= count > 0;
 				if (count && next.isError)
@@ -442,6 +449,31 @@ function bindResults(
 		}
 	}
 	return i;
+}
+
+/** Admission can retire the addressed prose after Pi has already converted
+ * its receipt. Only replace the proven leading header of that exact result. */
+export function cutReceipt(part: Part, removed: ReadonlySet<string>): Item {
+	const { wire, address } = part;
+	if (!address) return wire;
+	const { slot, row } = address;
+	const before = toolHeader(slot, slot.hint);
+	const after = toolHeader(slot, slot.hint, removed);
+	if (before === after) return wire;
+	const replace = (value: unknown) => {
+		if (typeof value !== "string" || !value.startsWith(before)) throw Error("Tool header mismatch");
+		return after + value.slice(before.length);
+	};
+	const blocks = content(wire).slice();
+	const receipt = blocks[row];
+	const value = receipt.content;
+	if (Array.isArray(value)) {
+		const parts = value.slice();
+		const index = parts.findIndex(b => object(b) && b.type === "text");
+		parts[index] = { ...parts[index], text: replace(parts[index]?.text) };
+		blocks[row] = { ...receipt, content: parts };
+	} else blocks[row] = { ...receipt, content: replace(value) };
+	return { ...wire, content: blocks };
 }
 
 // Only an exact historical effort marker belongs to its assistant.

@@ -58,6 +58,7 @@ export type Snapshot = {
 	/** Keep a final tool-result turn in the user position on alternating protocols. */
 	userTail?: boolean;
 	selective?: ProjectionState["selective"];
+	signedProse?: ProjectionState["signedProse"];
 	identity: SessionIdentity;
 	path: string;
 	byId: Map<string, EntryLike>;
@@ -284,6 +285,7 @@ export function projectionState(snapshot: Snapshot): ProjectionState {
 	return {
 		notes: present(snapshot.state),
 		selective: snapshot.selective,
+		signedProse: snapshot.signedProse,
 		cut: snapshot.state.cut,
 		committedBlocks: projectionBlocks(committedBlocks(snapshot)),
 		reducedBlocks: appliedBlockIds(snapshot),

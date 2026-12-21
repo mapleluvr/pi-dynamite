@@ -293,3 +293,194 @@ test("old admitted prefix persists across append and restart; first confirmed mo
 	f.reset();
 	assert.deepEqual(f.project(), q);
 });
+
+const bridge = { provider: "AnyRouter", model: "gemini-4-neon-cc-format", api: "anthropic-messages" };
+const signed = (body, signature = "opaque") => ({
+	...bridge, stopReason: "stop",
+	content: [{ type: "thinking", thinking: "", thinkingSignature: signature }, text(body)],
+});
+function bridgeSession(t) {
+	const f = fixture();
+	t.after(() => f.rt.shutdown());
+	f.host.feedbackModel = { ...bridge };
+	f.add("user", "ping");
+	f.add("assistant", "", signed("PONG\n\n[#3]"));
+	f.add("user", "next");
+	return f;
+}
+function tools(f, id) {
+	f.add("assistant", "", { ...bridge, content: [call(id)], stopReason: "toolUse" });
+	f.add("toolResult", "ok", { toolCallId: id, toolName: "read", isError: false });
+}
+function commit(f, sent = true) {
+	f.rt.requestPrepared(f.host, undefined, { route: routeKey(f.host.feedbackModel) });
+	f.rt.requestFinished(sent);
+}
+
+test("signed prose: first follow-up is byte-stable; delayed, scoped addresses survive retry and restart", t => {
+	const f = bridgeSession(t);
+	writeConfig(f.agentDir, { ...f.cfg, showTokenHints: false });
+	const original = structuredClone(f.entries);
+	const plain = f.project();
+	assert.deepEqual(plain[1], original[1].message);
+	assert.deepEqual(plain[2].content, [text("[#3] next")]);
+	assert.equal(plain.length, 3);
+	commit(f);
+	f.reset();
+	f.add("assistant", "", signed("no address"));
+	f.add("user", "again");
+	f.add("assistant", "", signed("correct\n\n[#6]"));
+	f.add("user", "use tools");
+	f.add("assistant", "", { ...bridge, content: [call("a"), call("b")], stopReason: "toolUse" });
+	for (const id of ["b", "a"]) f.add("toolResult", "ok", { toolCallId: id, toolName: "read", isError: false });
+	const result = f.project();
+	assert.deepEqual(result.slice(0, 3), plain);
+	for (const i of [3, 5, 7]) assert.deepEqual(result[i], f.entries[i].message);
+	assert.equal(result[8].content[0].text, "[#9] [call #8/2] [Dynamite: assistant before user #3 is #2; its trailing #3 is stale.] [Dynamite: assistant before user #5 is #4.] ok");
+	assert.equal(result[9].content[0].text, "[#10] [call #8/1] ok");
+	assert.deepEqual(f.project(), result);
+	commit(f, false);
+	f.reset();
+	assert.deepEqual(f.project(), result);
+	commit(f);
+	tools(f, "more");
+	assert.deepEqual(f.project().slice(0, 10), result);
+	assert.equal(f.project().at(-1).content[0].text, "[#12] [call #11] ok");
+	assert.deepEqual(f.entries.slice(0, 3), original);
+	const expand = tag => f.rt.reader(f.host).expand({ tag, tokenLimit: 512 }).text;
+	assert.match(expand(2), /PONG[\s\S]*\[#3\]/);
+	assert.match(expand(3), /next/);
+	assert.equal(f.rt.reduce([{ kind: "message", ordinal: 2 }], "model", f.host).accepted.length, 1);
+	assert(f.rt.flush(f.host).ok);
+	const reduced = f.project();
+	assert.deepEqual(reduced[1].content, [text("[#2 omitted]")]);
+	assert.deepEqual(reduced[2], plain[2]);
+	assert.doesNotMatch(JSON.stringify(reduced), /PONG|trailing #3/);
+	assert.match(reduced[8].content[0].text, /assistant before user #5 is #4/);
+	commit(f);
+	f.reset();
+	assert.deepEqual(f.project(), reduced);
+});
+
+test("signed prose: branch-local carrier, archived source and retired receipt", t => {
+	const f = bridgeSession(t);
+	tools(f, "left");
+	const left = f.project();
+	assert.match(left.at(-1).content[0].text, /trailing #3 is stale/);
+	commit(f);
+	f.reset();
+	tools(f, "right");
+	f.entries[5].parentId = "e3";
+	const path = [0, 1, 2, 5, 6].map(i => f.entries[i]);
+	f.host.contextEntries = () => path;
+	const show = () => f.rt.onContext(path.map(e => e.message), f.host);
+	assert.match(show().at(-1).content[0].text, /^\[#7\] \[call #6\] \[Dynamite: assistant before user #3 is #2;/);
+	commit(f);
+	f.reset();
+	f.host.contextEntries = () => f.entries;
+	f.entries[5].parentId = "e5";
+	tools(f, "later");
+	assert.equal(f.rt.compression({ id: "done", tags: "#1-2", replacementText: "archived" }, f.host).state, "queued");
+	assert(f.rt.flush(f.host).ok);
+	const summary = JSON.stringify(f.project());
+	assert.match(summary, /archived/);
+	assert.doesNotMatch(summary, /PONG|trailing #3/);
+});
+
+test("signed prose: only new proven receipts qualify; dropping the carrier does not reannounce", t => {
+	const f = bridgeSession(t);
+	f.add("assistant", "", { ...bridge, content: [call("big", "x ".repeat(7000))], stopReason: "toolUse" });
+	f.add("toolResult", "ok", { toolCallId: "big", toolName: "read", isError: false });
+	const before = f.project();
+	assert.match(before.at(-1).content[0].text, /^\[#5\] \[args #4\/1 .*?\] .*?\[Dynamite: assistant before user #3 is #2;/);
+	commit(f);
+	tools(f, "big"); // the original call ID has become ambiguous
+	tools(f, "new");
+	const appended = f.project();
+	assert.deepEqual(appended.slice(0, 5), before);
+	assert.equal(JSON.stringify(appended).match(/trailing #3/g)?.length, 1);
+	assert.equal(f.rt.reduce([{ kind: "message", ordinal: 5 }], "model", f.host).accepted.length, 1);
+	assert(f.rt.flush(f.host).ok);
+	assert.doesNotMatch(JSON.stringify(f.project()), /trailing #3/);
+	commit(f);
+	f.reset();
+	tools(f, "fresh");
+	assert.doesNotMatch(JSON.stringify(f.project()), /trailing #3/);
+});
+
+test("signed prose: preserve admitted old receipts; wait for a new complete group and keep links on return", t => {
+	const f = bridgeSession(t);
+	tools(f, "old");
+	f.host.feedbackModel = { ...bridge, provider: "other" };
+	const old = f.project().at(-1);
+	commit(f);
+	f.reset();
+	f.host.feedbackModel = { ...bridge };
+	assert.deepEqual(f.project().at(-1), old);
+	commit(f);
+	f.add("assistant", "", { ...bridge, content: [call("bad")], stopReason: "toolUse" });
+	f.add("toolResult", "orphan", { toolName: "edit", toolCallId: "bad", isError: false });
+	assert.doesNotMatch(JSON.stringify(f.project()), /Dynamite:/);
+	commit(f);
+	tools(f, "valid");
+	const out = f.project();
+	assert.match(out.at(-1).content[0].text, /^\[#9\] \[call #8\] \[Dynamite: assistant before user #3 is #2;/);
+	commit(f);
+	f.host.feedbackModel = { ...bridge, provider: "other" };
+	assert.doesNotMatch(JSON.stringify(f.project()), /Dynamite:/);
+	commit(f);
+	f.host.feedbackModel = { ...bridge };
+	assert.deepEqual(f.project(), out);
+});
+
+test("signed prose: protect native Anthropic Messages by protocol, regardless of provider or model name", t => {
+	for (const change of [{ provider: "other" }, { model: "other-model" }]) {
+		const f = bridgeSession(t);
+		Object.assign(f.host.feedbackModel, change);
+		// Pi drops foreign thinking even when both endpoints speak Anthropic Messages.
+		assert.equal(f.project()[1].content.at(-1).text, "PONG\n\n[#2]");
+		Object.assign(f.entries[1].message, change);
+		assert.equal(f.project()[1].content.at(-1).text, "PONG\n\n[#3]");
+	}
+});
+
+test("signed prose: a legacy Anthropic prefix cannot alter signed text on upgrade or reopen", t => {
+	const f = bridgeSession(t);
+	f.host.feedbackModel.provider = "private";
+	f.entries[1].message.provider = "private";
+	const j = new SessionJournal({ agentDir: f.agentDir, ...f.host.session() }, "1");
+	// Admissions predating self-tags have no legacyTagsThrough field.
+	j.append([{ type: "admission", id: "old", atHostEntryId: "e3", timestamp: "t",
+		request: "old", route: routeKey(f.host.feedbackModel), outcome: "sent" }]);
+	j.close();
+	const original = structuredClone(f.entries[1].message);
+	assert.deepEqual(f.project()[1], original);
+	commit(f);
+	f.reset();
+	assert.deepEqual(f.project()[1], original);
+});
+
+test("signed prose: native OpenAI and Google replies keep ordinary final-answer tags", t => {
+	for (const api of ["openai-completions", "openai-responses", "openai-codex-responses", "google-generative-ai"]) {
+		const f = bridgeSession(t);
+		f.host.feedbackModel.api = api;
+		const reply = f.entries[1].message;
+		reply.api = api;
+		if (api.endsWith("responses")) reply.content[1] = text("PONG\n\n[#3]", "final_answer");
+		tools(f, "next");
+		const out = f.project();
+		assert.equal(out[1].content.at(-1).text, "PONG\n\n[#2]", api);
+		assert.doesNotMatch(JSON.stringify(out), /Dynamite:/, api);
+	}
+});
+
+test("signed prose: unsigned replies and payloads keep ordinary tagging rules", t => {
+	const f = bridgeSession(t);
+	f.entries[1].message.content[0].thinkingSignature = " ";
+	f.add("assistant", "", signed('{"n":1}'));
+	f.add("assistant", "", signed("right\n\n[#5]"));
+	tools(f, "check");
+	const out = f.project();
+	assert.equal(out[1].content.at(-1).text, "PONG\n\n[#2]");
+	assert.doesNotMatch(JSON.stringify(out), /Dynamite:/);
+});

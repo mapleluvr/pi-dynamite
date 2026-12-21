@@ -6,7 +6,7 @@ import { bindRetention, encryptedStep, gptResponses, native, outputEvidence, rel
 import { geminiMeter, modelIdentity } from "./tokenizer-families.ts";
 import { geminiSignature } from "./gemini-wire.ts";
 import { imageMeter, prepareGemini, type GeminiCheckpoint } from "./gemini-meter.ts";
-import { assistantTail, type EntryLike, type MessageLike, tagVisibleText, visibleText } from "./entries.ts";
+import { assistantTail, type EntryLike, type MessageLike, tagVisibleText, toolHeader, visibleText } from "./entries.ts";
 import { feedbackFor, routeKey, type FeedbackModel } from "./feedback.ts";
 import { digest } from "./journal.ts";
 import { argumentBody, cachedCounter, materialCounter, outputWitness } from "./material.ts";
@@ -252,7 +252,7 @@ export function occupancy(
 		for (const [id, slot] of p.toolSlots) {
 			const hint = hints?.get(id);
 			if (!hint) continue;
-			const shown = tagVisibleText(slot.source, "[#" + slot.ordinal + "] " + hint + " ");
+			const shown = tagVisibleText(slot.source, toolHeader(slot, hint));
 			weights[slot.index] = weight(shown);
 		}
 		return weights;
