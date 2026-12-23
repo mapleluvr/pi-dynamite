@@ -29,7 +29,7 @@ import {
 import { spentCallRanges, toolGroups, type SpentCallRange } from "./vendor/step-feedback.js";
 import type { ReduceTargetRecord } from "./store.ts";
 import { releaseReasoning } from "./google-reasoning.ts";
-import { native, signedGptStep, truncatedReasoning } from "./reasoning.ts";
+import { native, signedAnthropic, signedAnthropicCall, signedGptStep, truncatedReasoning } from "./reasoning.ts";
 import type { FeedbackModel } from "./feedback.ts";
 import { intersectsProtected } from "./protected-tail.ts";
 import { agentNote, type Delivered } from "./notes.ts";
@@ -103,7 +103,7 @@ export type ProjectionOutcome = {
 	appliedBlockIds: number[];
 	/** Blocks held back, with the reason. */
 	pendingBlocks: { blockId: number; reason: PendingBlockReason }[];
-	/** Entries blanked in this request. */
+	/** Applied whole-entry marks, including turns still retained by the protocol. */
 	omittedEntries: string[];
 	/** Original ordinals of incomplete, empty turns excluded from replay only. */
 	skippedReasoning?: number[];
@@ -525,6 +525,12 @@ export function project(input: LegacyDisplay & {
 		const link = call ? ` [call ${call}]` : "";
 		if (state.reducedEntries.has(entryId)) {
 			omittedEntries.push(entryId);
+			// The complete group may have folded above. A surviving signed call
+			// still needs the exact turn, even for marks applied before upgrade.
+			if (signed && signedAnthropicCall(message, signed.route)) {
+				out.push(message);
+				continue;
+			}
 			const omittedMarker = `[#${ordinal} omitted]${link}`;
 			// Real commentary can equal the marker. Always reduce from the source;
 			// text equality alone says nothing about other parts or signatures.
@@ -546,8 +552,7 @@ export function project(input: LegacyDisplay & {
 				message = { ...message, content: message.content.filter(p => p.type !== "thinking") };
 			else message = releaseReasoning(message);
 		}
-		if (signed && native(message, signed.route) && Array.isArray(message.content) &&
-			message.content.some(p => p.type === "thinking" && typeof p.thinkingSignature === "string" && p.thinkingSignature.trim())) {
+		if (signed && signedAnthropic(message, signed.route)) {
 			// Assume strict affix checks on Anthropic Messages: even an empty
 			// signed thinking block can bind the text. Skip both prefix and tail.
 			out.push(message);

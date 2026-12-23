@@ -5,12 +5,23 @@ import type { FeedbackModel } from "./feedback.ts";
 import { counters, type Calibration } from "./calibration.ts";
 import { releaseReasoning } from "./google-reasoning.ts";
 import { geminiSignature } from "./gemini-wire.ts";
-import { google, object, responses, type Item } from "./transcript.ts";
+import { anthropic, google, object, responses, type Item } from "./transcript.ts";
 import { digest } from "./journal.ts";
 import { modelIdentity } from "./tokenizer-families.ts";
 
 export function native(m: MessageLike, route: FeedbackModel) {
 	return m.role === "assistant" && m.provider === route.provider && m.api === route.api && m.model === route.model;
+}
+
+/** A signed Thinking block can bind the entire native Assistant turn,
+ * including commentary and every parallel tool call. Empty text is valid. */
+export function signedAnthropic(m: MessageLike, route: FeedbackModel) {
+	return route.api === anthropic && native(m, route) && Array.isArray(m.content) &&
+		m.content.some(p => p.type === "thinking" && typeof p.thinkingSignature === "string" && p.thinkingSignature.trim());
+}
+
+export function signedAnthropicCall(m: MessageLike, route: FeedbackModel) {
+	return signedAnthropic(m, route) && Array.isArray(m.content) && m.content.some(p => p.type === "toolCall");
 }
 
 export function gptResponses(route: FeedbackModel) {
