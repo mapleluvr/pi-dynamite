@@ -55,10 +55,7 @@ import { agentNote, applyWrites, present } from "./notes.ts";
 import { native, signedGptStep } from "./reasoning.ts";
 
 export type Snapshot = {
-	/** Keep a final tool-result turn in the user position on alternating protocols. */
-	userTail?: boolean;
 	selective?: ProjectionState["selective"];
-	signedProse?: ProjectionState["signedProse"];
 	identity: SessionIdentity;
 	path: string;
 	byId: Map<string, EntryLike>;
@@ -282,10 +279,15 @@ function appliedEntryIds(snapshot: Snapshot): Set<string> {
 }
 
 export function projectionState(snapshot: Snapshot): ProjectionState {
+	const knownWriteIds = new Set<string>();
+	for (const id of snapshot.state.notes.delivered.keys()) knownWriteIds.add(id);
+	for (const id of snapshot.state.notes.queued.keys()) knownWriteIds.add(id);
 	return {
 		notes: present(snapshot.state),
 		selective: snapshot.selective,
-		signedProse: snapshot.signedProse,
+		delivered: snapshot.state.addresses,
+		frozen: snapshot.state.prefix,
+		...(knownWriteIds.size ? { knownWriteIds } : {}),
 		cut: snapshot.state.cut,
 		committedBlocks: projectionBlocks(committedBlocks(snapshot)),
 		reducedBlocks: appliedBlockIds(snapshot),

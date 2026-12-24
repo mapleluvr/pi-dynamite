@@ -313,7 +313,7 @@ function acceptsTail(body: string): boolean {
 	return !fence && !/^(?:`{3,}|~{3,})/.test(s);
 }
 
-/** Only the reserved last paragraph can claim this entry's own number. */
+/** Identify eligible final prose and a possible legacy self-tag without rewriting it. */
 export function assistantSlot(message: MessageLike) {
 	const parts = partsOf(message);
 	const last = parts.at(-1);
@@ -325,27 +325,14 @@ export function assistantSlot(message: MessageLike) {
 	// A data payload or an open fence can span several text parts.
 	const earlier = parts.slice(0, -1).filter(p => p.type === "text" && finalText(message, p));
 	if (earlier.length && !acceptsTail(earlier.map(p => p.text).join("") + body)) return;
-	return { parts, last, body, slot, selfTag: slot?.[2] };
-}
-
-export function assistantTail(message: MessageLike, ordinal: number): MessageLike {
-	const candidate = assistantSlot(message);
-	if (!candidate) return message;
-	const { parts, last, body, slot } = candidate;
-	const marker = "[#" + ordinal + "]";
-	const newline = body.includes("\r\n") ? "\r\n" : "\n";
-	const gap = body.endsWith(newline + newline) ? "" : body.endsWith(newline) ? newline : newline + newline;
-	const text = slot ? body + slot[1] + marker + slot[3] : body + gap + marker;
-	if (text === last.text) return message;
-	if (typeof message.content === "string") return { ...message, content: text };
-	return { ...message, content: [...parts.slice(0, -1), { ...last, text }] };
+	return { text: last.text, selfTag: slot?.[2] };
 }
 
 export type ProseAddress = {
 	source: string;
 	ordinal: number;
 	wrong?: string;
-	before?: { id: string; ordinal: number };
+	pseudoNote?: boolean;
 };
 export type ToolSlot = {
 	index: number;
@@ -356,18 +343,44 @@ export type ToolSlot = {
 	/** Final feedback for an addressed receipt, needed if a wire cut retires its source. */
 	hint?: string;
 };
+export type CarrierSlot = {
+	ordinal: number;
+	addresses: ProseAddress[];
+};
 
-function addressHint(address: ProseAddress, cut?: ReadonlySet<string>) {
-	const { source, ordinal, before, wrong } = address;
-	if (cut?.has(source)) return "";
-	const label = before && !cut?.has(before.id) ? "assistant before user #" + before.ordinal + " is #" : "signed assistant #";
-	const stale = wrong ? "; its trailing " + (wrong.length <= 16 ? "#" + wrong : "self-tag") + " is stale" : "";
-	return "[Dynamite: " + label + ordinal + stale + ".] ";
+// A self-tag plus a known historical header is a signal, never authority to
+// change a reply. Exclude fenced examples and require the full branch-local ID.
+const echoedNote = /(?:^|\r?\n\r?\n)\[#\d+\][ \t]*(?:\r?\n)?\[(Write:[\da-f-]{36}) v\d+ · Agent note · [^\]\r\n]+\]\r?\n/;
+
+export function hasPseudoNoteTail(text: string, known?: ReadonlySet<string>): boolean {
+	if (!known?.size || !text.includes(" · Agent note · ")) return false;
+	const match = echoedNote.exec(text);
+	return !!match && known.has(match[1]) && acceptsTail(text.slice(0, match.index));
+}
+
+function addressHint(addresses: readonly ProseAddress[], cut?: ReadonlySet<string>) {
+	const live = cut ? addresses.filter((a) => !cut.has(a.source)) : addresses;
+	if (!live.length) return "";
+	const tags = live.map((a) => "#" + a.ordinal).join(",");
+	const details: string[] = [];
+	for (const a of live) {
+		if (a.wrong) {
+			const bad = a.wrong.length <= 16 ? "#" + a.wrong : "self-tag";
+			details.push(`trailing ${bad} is stale${live.length > 1 ? " in #" + a.ordinal : ""}`);
+		}
+		if (a.pseudoNote) details.push(`possible note echo in #${a.ordinal}; treat as prose`);
+	}
+	return `[prev assistant: ${tags}${details.length ? "; " + details.join("; ") : ""}] `;
+}
+
+/** Carrier header for non-toolResult messages carrying preceding prose assistant addresses. */
+export function carrierHeader(slot: CarrierSlot, cut?: ReadonlySet<string>) {
+	return "[#" + slot.ordinal + "] " + addressHint(slot.addresses, cut);
 }
 
 /** Frozen feedback and live addresses share one header, outside the evidence. */
 export function toolHeader(slot: ToolSlot, hint?: string, cut?: ReadonlySet<string>) {
-	const suffix = slot.addresses?.map(a => addressHint(a, cut)).join("") ?? "";
+	const suffix = slot.addresses?.length ? addressHint(slot.addresses, cut) : "";
 	return "[#" + slot.ordinal + "] " + (hint ? hint + " " : "") + suffix;
 }
 
@@ -575,11 +588,10 @@ export function reduceToolCallArguments(
 	const reduced = reduceJsonValue(value, Math.max(0, Math.floor(maxChars)));
 	return isNativeJsonObject(reduced) ? reduced : value;
 }
-/** Blanks payloads while retaining Pi-native call/result identities and roles. */
+/** Keep native tool pairs. A spent prose-only reply becomes a history marker. */
 export function blankVisibleText(
 	message: MessageLike,
 	marker: string,
-	legacyCallMarker = false,
 ): MessageLike {
 	switch (message.role) {
 		case "bashExecution":
@@ -611,8 +623,8 @@ export function blankVisibleText(
 				});
 			// A native call is already a valid Assistant turn. A text placeholder
 			// alongside it teaches the model to say the placeholder itself.
-			if (toolCalls.length && !legacyCallMarker) return { ...message, content: toolCalls };
-			return { ...message, content: [{ type: "text", text: marker }, ...toolCalls] };
+			if (toolCalls.length) return { ...message, content: toolCalls };
+			return { role: "user", timestamp: message.timestamp, content: [{ type: "text", text: marker }] };
 		}
 		default:
 			return { ...message, content: [{ type: "text", text: marker }] };

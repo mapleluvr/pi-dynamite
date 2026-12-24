@@ -57,9 +57,9 @@ test("raw messages are tagged with their ordinal", () => {
 	assert.equal(outcome.aligned, true);
 	assert.deepEqual(
 		outcome.messages.map((message) => message.content[0].text),
-		["[#1] hi", "hello\n\n[#2]", "[#3] again"],
+		["[#1] hi", "hello", "[#3] [prev assistant: #2] again"],
 	);
-	assert.equal(outcome.tagged, 3);
+	assert.equal(outcome.tagged, 2);
 });
 
 test("projection is idempotent: an already tagged message is not tagged twice", () => {
@@ -163,7 +163,7 @@ test("candidates that no trigger committed stay out of the request", () => {
 	const outcome = projectMessages(messages, emptyState);
 	assert.deepEqual(
 		outcome.messages.map((message) => message.content[0].text),
-		["[#1] one", "two\n\n[#2]"],
+		["[#1] one", "two"],
 	);
 });
 

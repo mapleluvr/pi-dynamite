@@ -79,14 +79,14 @@ test("when Pi normalizes absent reasoning to zero, reserve only the remainder of
 	assert(send([...signed, longer]) >= measure({ input: [longer] }, route.api, count));
 });
 
-test("a generated final tag is additional input even without a reasoning breakdown", t => {
+test("a signed final answer stays unmodified on projection and preserves its billed allowance", t => {
 	const { f, send } = setup(t);
 	send([]);
 	const text = " visible".repeat(700);
 	addSigned(f, [item(1)], { output: 1000 }, text);
 	f.entries.at(-1).message.content[1].textSignature = JSON.stringify({v:1,id:"msg_tag",phase:"final_answer"});
 	const projected = f.project().find(m => m.role === "assistant").content[1].text;
-	assert.match(projected, /\[#2\]$/);
+	assert.equal(projected, text);
 	const message = { type: "message", role: "assistant", content: [{type:"output_text",text:projected}] };
 	const count = feedbackFor({},route).countText;
 	assert.equal(send([item(1),message]), measure({input:[message]},route.api,count) + 1000 - count(text));

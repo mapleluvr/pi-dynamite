@@ -9,7 +9,6 @@ import { routeDetails } from "../src/tokenizer-ui.ts";
 import { feedbackFor } from "../src/feedback.ts";
 import { occupancy, sizingFor } from "../src/occupancy.ts";
 import { materialCounter } from "../src/material.ts";
-import { assistantTail } from "../src/entries.ts";
 import { geminiSignature, signedAppend } from "../src/gemini-wire.ts";
 
 const route = { provider: "proxy", model: "gemini-4-neon", api: "google-generative-ai", contextWindow: 1048576 };
@@ -251,15 +250,16 @@ test("anomalies, rewrites and a changed wire template cannot teach an image tier
 	}
 });
 
-test("signed final answers retain their usage across a generated tail, never arbitrary edits", () => {
+test("signed final answers retain usage only for unchanged text, including the last paragraph", () => {
 	const s = stream();
 	s.finish(20000, { stopReason: "stop", content: [
 		{ type: "thinking", thinking: "notes", thinkingSignature: signature },
 		{ type: "text", text: "done" },
 	] });
 	const m = s.messages[1];
-	s.messages[1] = assistantTail(m, 2);
-	assert.equal(s.read().tokens, 20100 + "\n\n[#2]".length);
+	assert.equal(s.read().tokens, 20100);
+	s.messages[1] = { ...m, content: [m.content[0], { type: "text", text: "done\n\n[#2]" }] };
+	assert.ok(s.read().tokens < 20050);
 	s.messages[1] = { ...m, content: [m.content[0], { type: "text", text: "replacement" }] };
 	assert.ok(s.read().tokens < 20050);
 });
