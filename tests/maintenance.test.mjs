@@ -180,3 +180,27 @@ test("phase advice follows review settings and tool availability and never offer
 	f.pressure({reviewTools:false});
 	assert.deepEqual(f.status().phases,[]);
 });
+
+test("phase review stays intact across a summary that preserves an intervening custom message", t => {
+	const f = session(t);
+	f.add("user", "goal");
+	f.add("assistant", "preamble");
+	f.call("a", "old-a");
+	f.add("custom", "From Lead: keep this rule", { customType: "intercom_message", display: true });
+	f.call("b", "old-b");
+	f.add("user", "next");
+	f.call("live", "recent");
+	f.call("last", "current");
+	f.rt.compression({ id: "s1", tags: "#3-4", replacementText: "stage one" }, f.host);
+	f.rt.compression({ id: "s2", tags: "#6-7", replacementText: "stage two" }, f.host);
+	assert(f.rt.flush(f.host).ok);
+	const merged = f.rt.compression({ id: "m12", tags: "Compaction:1,Compaction:2", replacementText: "merged ".repeat(2600) }, f.host);
+	assert.equal(merged.coverage.preservedUsers, 1);
+	assert(f.rt.flush(f.host).ok);
+	f.pressure();
+	f.project();
+	f.call("more", "fresh");
+	const [choice] = f.status().phases;
+	assert.equal(choice?.tags, "#2-7");
+	assert.equal(f.phase(choice.tags).state, "queued");
+});

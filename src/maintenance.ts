@@ -93,7 +93,7 @@ export function phases(s: Snapshot, stock: ReturnType<typeof inventory>, review?
 		}
 		const block = summaries.get(id);
 		const user = !block && e.messages.some(m => m.role === "user");
-		if (user && corrections.has(id)) continue;
+		if (!block && corrections.has(id)) continue;
 		const longTurn = s.turnByEntry.get(id) === s.currentTurn && e.startsStep && tokens >= review.headroom;
 		if (first && (!block || !blocks.has(block)) && (ordinal - first > 10000 ||
 			(plain && ((user && tokens >= minimum) || longTurn)))) finish();
