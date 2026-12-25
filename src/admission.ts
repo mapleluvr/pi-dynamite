@@ -1,5 +1,6 @@
 /** Final projection checks. Only an explicit route cap or a one-shot
  * authorization can remove history. Provider limits are observed separately. */
+import { bindProtocol, mismatch, protocol, protocolLabel, resolveProtocol } from "./protocol.ts";
 import type { MessageLike } from "./entries.ts";
 import { GOOGLE_DUMMY } from "./google-reasoning.ts";
 import type { DynamiteConfig } from "./config.ts";
@@ -44,25 +45,28 @@ export class AdmissionError extends Error {
 
 function imageSizing(route: Route) {
 	if (modelIdentity(route).grid) return "32 px grid · PNG/JPEG";
-	if (geminiMeter(route)) return route.api === chat ? "Large images ~1,120" : "Adaptive · starts at 1,120";
+	if (geminiMeter(route)) return protocol(route) === chat ? "Large images ~1,120" : "Adaptive · starts at 1,120";
 }
 
 // Admission allowance per inline image, independent of working occupancy.
 export const DEFAULT_IMAGE_RESERVE = 8192;
 export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: string) {
+	route = bindProtocol(route, config.protocolTemplates);
+	const resolution = resolveProtocol(route.api, config.protocolTemplates);
 	const matches = config.tokenProfiles?.filter(
 		(p) => p.provider === route.provider && p.model === route.model && p.api === route.api,
 	);
 	const profile = matches?.length === 1 ? matches[0] : undefined;
 	const image = profile?.imageReserveTokens;
-	const supported = !!historyField(route.api);
-	const invalid = config.profileErrors?.find(({ route: p }) =>
-		!p || (p.provider === route.provider && p.model === route.model && p.api === route.api),
+	const supported = !!historyField(protocol(route));
+	const invalid = config.profileErrors?.find(({ route: p, protocolApi }) =>
+		protocolApi !== undefined ? protocolApi === route.api :
+			!p || (p.provider === route.provider && p.model === route.model && p.api === route.api),
 	);
 	const block = invalid ? new AdmissionError("PROFILE", invalid.message) : !supported
 		? new AdmissionError(
 				"PROTOCOL",
-				"Select a full-history OpenAI Completions, Responses, Codex Responses, Anthropic Messages or Google Generative AI route via /model.",
+				"Unknown API. Choose a full-history template via /ctx-protocol <template> (global) or change route via /model.",
 			)
 		: (matches?.length ?? 0) > 1
 			? new AdmissionError("PROFILE", "Ambiguous route: select a single token profile in dynamite/config.json")
@@ -72,6 +76,7 @@ export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: str
 	const { status, countText, family, issue, empirical } = feedbackFor(config, route, agentDir);
 	return {
 		block,
+		resolution,
 		profile,
 		status,
 		// A working estimate cannot authorize a cut or relax a hard input cap.
@@ -80,7 +85,7 @@ export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: str
 		family,
 		issue,
 		// Chat has no signed reserve control. Only an explicit pause is false.
-		output: supported && route.api !== chat ? profile?.trustReasoningOutput !== false : undefined,
+		output: supported && protocol(route) !== chat ? profile?.trustReasoningOutput !== false : undefined,
 		images: supported && image !== "pause" ? (image ?? DEFAULT_IMAGE_RESERVE) : undefined,
 		imageSizing: imageSizing(route),
 	};
@@ -88,7 +93,7 @@ export function routePolicy(config: DynamiteConfig, route: Route, agentDir?: str
 
 export function describeRoute(config: DynamiteConfig, route: Route, agentDir: string) {
 	const p = routePolicy(config, route, agentDir);
-	const label = [route.provider, route.model, route.api].join(" / ");
+	const label = [route.provider, route.model, protocolLabel(route.api, config.protocolTemplates)].join(" / ");
 	if (p.block) return `[${p.block.code}] ${label}: ${p.block.message}`;
 	const conditions: string[] = [];
 	if (p.output === false) conditions.push("signed reasoning paused via /dynamite route");
@@ -121,7 +126,7 @@ type Binding = { reply: Reply; index: number };
 // call. A History Cut can renumber groups but retains the original wire parts.
 function googlePlaceholders(projected: ProjectionOutcome, route: Route, payload: unknown) {
 	const bound = new Set<Item>();
-	if (route.api !== google) return bound;
+	if (protocol(route) !== google) return bound;
 	const expected = new Map<number, string>();
 	let group = 0;
 	for (const m of projected.messages) {
@@ -129,7 +134,7 @@ function googlePlaceholders(projected: ProjectionOutcome, route: Route, payload:
 			m.stopReason === "error" || m.stopReason === "aborted") continue;
 		const first = m.content.find(p => p.type === "toolCall");
 		if (!first) continue;
-		if (m.api === google && m.model === route.model && m.provider === route.provider &&
+		if (m.api === route.api && m.model === route.model && m.provider === route.provider &&
 			first.thoughtSignature === GOOGLE_DUMMY)
 			expected.set(group, digest([first.name, first.arguments ?? {}, first.id]));
 		group++;
@@ -176,9 +181,9 @@ function allowances(snapshot: Snapshot, projected: ProjectionOutcome, route: Rou
 				content: msg.content,
 			};
 			for (const [index, part] of msg.content.entries()) {
-				if (route.api === google || route.api === anthropic) {
+				if (protocol(route) === google || protocol(route) === anthropic) {
 					const sig = part.thinkingSignature ?? part.thoughtSignature ?? part.textSignature;
-					if (!sig || (route.api === google && sig === GOOGLE_DUMMY)) continue;
+					if (!sig || (protocol(route) === google && sig === GOOGLE_DUMMY)) continue;
 					const block: Item = part;
 					const key =
 						part.type === "toolCall"
@@ -435,7 +440,8 @@ export function admitRequest(input: {
 	appending?: boolean;
 	timestamp: string;
 }): { payload: unknown; tokens: number; outputLimit?: number; cut?: CutRecord } {
-	const { snapshot, projected, config, route, authorized } = input;
+	const { snapshot, projected, config, authorized } = input;
+	const route = bindProtocol(input.route, config.protocolTemplates);
 	const {
 		block,
 		profile,
@@ -443,12 +449,15 @@ export function admitRequest(input: {
 		output,
 		images,
 	} = routePolicy(config, route, snapshot.identity.agentDir);
+	if (block && block.code !== "PROTOCOL") throw block;
+	const problem = mismatch(route.api, protocol(route), input.payload);
+	if (problem) throw new AdmissionError("PROTOCOL", problem);
 	if (block) throw block;
 	const count: Counter = encoder ?? ((text) => Buffer.byteLength(text));
 	const budget = allowances(snapshot, projected, route, output, images);
 	const placeholders = googlePlaceholders(projected, route, input.payload);
 	let body = input.payload;
-	if (route.api === google && /^(?:openrouter\/)?(?:google\/)?gemini-[34](?:[.:-]|$)/i.test(route.model) &&
+	if (protocol(route) === google && /^(?:openrouter\/)?(?:google\/)?gemini-[34](?:[.:-]|$)/i.test(route.model) &&
 		object(body) && Array.isArray(body.contents)) {
 		const rows = body.contents;
 		const patches = mapped(() => migratedCalls(rows, projected, route));
@@ -462,9 +471,9 @@ export function admitRequest(input: {
 			return { ...row, parts };
 		}) };
 	}
-	const { payload, field, parts, total, uncertain, weigh } = frames(body, route.api, count, budget, placeholders);
+	const { payload, field, parts, total, uncertain, weigh } = frames(body, protocol(route), count, budget, placeholders);
 	const explicit =
-		route.api === google && object(payload.config)
+		protocol(route) === google && object(payload.config)
 			? payload.config.maxOutputTokens
 			: (payload.max_completion_tokens ?? payload.max_output_tokens ?? payload.max_tokens);
 	if ((explicit !== undefined && !positive(explicit)) || payload.model !== route.model)
@@ -549,7 +558,7 @@ export function admitRequest(input: {
 			`Mandatory input and protected tail require ~${remaining} tokens. Shorten current input, raise available capacity or start a new Session.`,
 		);
 	const efforts =
-		route.api === "openai-codex-responses"
+		protocol(route) === "openai-codex-responses"
 			? mapped(() => codexEfforts(payload, parts, levels, remove))
 			: undefined;
 	const revised: Item[] = [];
@@ -588,7 +597,7 @@ export function admitRequest(input: {
 		if (original !== undefined) remaining += weigh(wire) - p.weight;
 		const retained = p.address ? mapped(() => cutReceipt(p, ids)) : wire;
 		if (retained !== wire)
-			remaining += frames({ messages: [retained] }, route.api, count, budget).parts[0].weight - p.weight;
+			remaining += frames({ messages: [retained] }, protocol(route), count, budget).parts[0].weight - p.weight;
 		revised.push(retained);
 	}
 	inject(parts.length);
@@ -597,7 +606,7 @@ export function admitRequest(input: {
 		...(efforts?.reasoning ? { reasoning: efforts.reasoning } : {}),
 		[field]: revised,
 	};
-	const final = frames(outgoing, route.api, count, budget, placeholders);
+	const final = frames(outgoing, protocol(route), count, budget, placeholders);
 	mapped(() => checkPairs(final.parts, route));
 	if (
 		final.total !== remaining ||

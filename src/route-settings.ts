@@ -1,3 +1,4 @@
+import { bindProtocol, protocol } from "./protocol.ts";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_IMAGE_RESERVE, routePolicy, type Route } from "./admission.ts";
 import { readConfig, writeConfig, type DynamiteConfig, type TokenProfile } from "./config.ts";
@@ -16,6 +17,7 @@ const reset = "Default";
 const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
 
 export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: string, status?: DynamiteStatus): PanelCategory {
+	route = bindProtocol(route, config.protocolTemplates);
 	const p = routePolicy(config, route, agentDir);
 	const identity = modelIdentity(route);
 	const scope = "Overrides apply only to this provider, model ID and API.";
@@ -29,14 +31,16 @@ export function routeCategory(config: DynamiteConfig, route: Route, agentDir?: s
 	const rows: PanelRow[] = [
 		readonly("routeProvider", "Provider", route.provider),
 		readonly("routeModel", "Model ID", route.model),
-		readonly("routeApi", "Protocol", route.api),
+		readonly("routeApi", "API", route.api),
+		readonly("routeProtocol", "Protocol", (p.resolution.template ?? "Unknown") + " · " + p.resolution.source,
+			"Global · /ctx-protocol <template>"),
 		readonly("routeIdentity", "Meter ID", identity.id + (identity.source === "provider alias" ? " · alias" : ""),
 			"Metering lookup only. Requests use the original model ID."),
 	];
 	if (p.block) rows.push(readonly("routeError", "Check /ctx-check", p.block.code));
 	else {
 		const budget = status?.meter.imageBudget;
-		const sizing = budget && route.api !== "openai-completions"
+		const sizing = budget && protocol(route) !== "openai-completions"
 			? "Adaptive · ~" + budget.tier.toLocaleString("en-US") + (budget.clip ? " · tiled" : "")
 			: p.imageSizing;
 		rows.push(

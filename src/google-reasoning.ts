@@ -1,3 +1,4 @@
+import { sourceProtocol } from "./protocol.ts";
 import type { MessageLike, MessagePart } from "./entries.ts";
 
 // generateContent Thought signatures FAQ. A validation placeholder carries
@@ -12,8 +13,8 @@ export function googleSignature(part: MessagePart) {
 		? sig : undefined;
 }
 
-export function signedGoogleStep(m: MessageLike) {
-	return m.role === "assistant" && m.api === "google-generative-ai" &&
+export function signedGoogleStep(m: MessageLike, api = sourceProtocol(m.api)) {
+	return m.role === "assistant" && api === "google-generative-ai" &&
 		/^(?:openrouter\/)?(?:google\/)?gemini-[34](?:[-.:]|$)/i.test(m.model ?? "") &&
 		m.stopReason !== "error" && m.stopReason !== "aborted" &&
 		Array.isArray(m.content) && m.content.some(p => p.type === "toolCall") &&
@@ -24,8 +25,8 @@ export function signedGoogleStep(m: MessageLike) {
 }
 
 /** Remove all carriers together. Keep commentary and executable fields intact. */
-export function releaseReasoning(m: MessageLike): MessageLike {
-	if (!signedGoogleStep(m) || !Array.isArray(m.content)) return m;
+export function releaseReasoning(m: MessageLike, api = sourceProtocol(m.api)): MessageLike {
+	if (!signedGoogleStep(m, api) || !Array.isArray(m.content)) return m;
 	let first = true;
 	const content = m.content.filter(p => p.type !== "thinking").map(p => {
 		if (p.type === "text") {

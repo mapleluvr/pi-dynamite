@@ -1,3 +1,4 @@
+import { isTemplate, validApi } from "./protocol.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { parseTags } from "./tags.ts";
 
@@ -6,6 +7,7 @@ const usage = {
 	"ctx-dig": "[topic]",
 	"ctx-reduce": "<tags> (e.g. #3-8,Compaction:2,Reasoning:12 or Write:<uuid>)",
 	"ctx-check": "[--full]",
+	"ctx-protocol": "[list | [api] <template | auto>]",
 	"ctx-info": "[--full | session-id]",
 	"ctx-takeover": "cut",
 	dynamite: "[route]",
@@ -22,6 +24,13 @@ function valid(name: keyof typeof usage, args: string) {
 		case "ctx-reduce": {
 			const parsed = parseTags(args);
 			return parsed.targets.length > 0 && !parsed.invalid.length;
+		}
+		case "ctx-protocol": {
+			if (!args || args === "list") return true;
+			const parts = args.split(/\s+/);
+			const value = parts.at(-1);
+			return (parts.length === 1 || parts.length === 2 && validApi(parts[0])) &&
+				(value === "auto" || isTemplate(value));
 		}
 		case "ctx-check":
 			return !args || args === "--full";

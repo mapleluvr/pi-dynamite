@@ -47,12 +47,12 @@ function implausibleOutput(reply: MessageLike, u: ReturnType<typeof counters>, c
 	return u.output - (u.reasoning ?? 0) > Math.max(margin, visible * 2 + 256);
 }
 
-function completedReasoning(messages: MessageLike[], samples: Preparation["samples"]) {
+function completedReasoning(messages: MessageLike[], samples: Preparation["samples"], api: string) {
 	let total = 0, completed = 0;
 	for (const m of messages) {
 		if (m.role === "user") completed = total;
 		const n = samples.get(m)?.output?.reasoning;
-		if (n && geminiSignature(m)) total += n;
+		if (n && geminiSignature(m, api)) total += n;
 	}
 	return completed;
 }
@@ -66,7 +66,7 @@ function comparePrefix({ api, payload, messages, previous, prior, samples }: Pre
 		(length < previous.length || digest(contents.slice(0, previous.length)) !== previous.prefix);
 	const append = !!previous?.length && !!last && !rewritten && length > previous.length;
 	const added = append ? contents.slice(previous.length) : [];
-	const { carried, images } = signedAppend(api, added, last && geminiSignature(last));
+	const { carried, images } = signedAppend(api, added, last && geminiSignature(last, api));
 	const output = append && prior?.raw && carried ? prior.output?.total : undefined;
 	return { prefix, length, rewritten, append, output, images };
 }
@@ -84,7 +84,7 @@ export function prepareGemini(request: Preparation) {
 	const comparable = prior && wire.output && wire.images === pending.count ? prior.input + wire.output : undefined;
 	const policy = { append, fallback: !count, mediaAllowance: comparable ? pending.allowance : 0 };
 	const forecast = predict(baseline, local);
-	const completed = append ? completedReasoning(messages, samples) : 0;
+	const completed = append ? completedReasoning(messages, samples, request.api) : 0;
 	return (reply: MessageLike) => {
 		const u = counters(reply.usage);
 		const delta = u && u.prompt - forecast;

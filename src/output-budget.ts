@@ -1,3 +1,4 @@
+import { protocol, wireScope } from "./protocol.ts";
 import { counters } from "./calibration.ts";
 import { routeKey } from "./feedback.ts";
 import { digest } from "./journal.ts";
@@ -34,7 +35,7 @@ export function outputBudget(records: readonly StoreRecord[], byId: ReadonlyMap<
 	leaf: string | null, view: HostView): OutputBudget | undefined {
 	const model = view.feedbackModel;
 	if (!model || !records.length) return;
-	const route = routeKey(model), endpoint = digest(view.endpoint ?? "");
+	const route = routeKey(model), endpoint = digest(wireScope(view.endpoint, model));
 	const path = ancestorIds(byId, leaf);
 	const child = new Map<string | null, EntryLike>();
 	for (const id of path) {
@@ -88,7 +89,7 @@ export function outputBudget(records: readonly StoreRecord[], byId: ReadonlyMap<
 		cleanup: cleanup ? refreshed ? "confirmed" : reported ? "reported" : "waiting" : undefined,
 		signal: budget?.fitted ? "fitted" : "observed",
 	};
-	if (budget?.fitted || !window || !max || !canInferInput(model.api, window, max, limit)) return out;
+	if (budget?.fitted || !window || !max || !canInferInput(protocol(model), window, max, limit)) return out;
 	out.floor = limit === 16;
 	out.implied = window - reserve - limit;
 	if (!reported || last.outcome === "unknown" || last.outcome === "rejected") return out;

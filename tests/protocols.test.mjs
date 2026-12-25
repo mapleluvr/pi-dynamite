@@ -28,8 +28,8 @@ const model = (api, id) => ({
 	contextWindow: 32768,
 	maxTokens: 2048,
 });
-async function build(route, messages, compat = {}) {
-	const { stream } = await import("@earendil-works/pi-ai/api/" + route.api);
+async function build(route, messages, compat = {}, sdk = route.api) {
+	const { stream } = await import("@earendil-works/pi-ai/api/" + sdk);
 	let payload;
 	const result = await stream(
 		{ ...route, id: route.model, input: ["text", "image"], reasoning: true, compat },
@@ -109,9 +109,10 @@ for (const api of [responses, codex]) {
 		assert.equal(send(await wire()).input.filter(b => b.type === "reasoning").length, 4);
 	});
 }
-function run(t, api, id) {
+function run(t, api, id, customApi) {
 	const f = fixture(),
 		route = model(api, id);
+	if (customApi) route.api = customApi;
 	t.after(() => f.rt.shutdown());
 	f.host.feedbackModel = route;
 	const config = (target = 5400, hard = 29000) =>
@@ -162,7 +163,7 @@ function run(t, api, id) {
 					isError: false,
 				});
 	};
-	const wire = (compat) => build(route, f.project(), compat);
+	const wire = (compat) => build(route, f.project(), compat, customApi ? api : route.api);
 	const send = (body) => {
 		const v = f.rt.admit(f.host, body, route);
 		f.rt.requestFinished(true);
@@ -611,6 +612,28 @@ for (const api of apis) {
 		assert.deepEqual(history(await wire()), history(body));
 	});
 }
+for (const api of apis) {
+	test(api + ": a custom API uses its global template for actual SDK parallel calls, cut and reopen", async t => {
+		const alias = api === responses ? "oai-responses-ws" : "opaque-custom";
+		const { f, wire, send, route, append } = run(t, api, undefined, alias);
+		writeConfig(f.agentDir, {
+			...f.cfg,
+			threshold: { mode:"tokens", tokens:5400 },
+			tokenProfiles: [{ ...route, encoding:"o200k_base" }],
+			...(api === responses ? {} : { protocolTemplates: { [alias]:api } }),
+		});
+		for (let n = 0; n < 8; n++) append(n, { same:true });
+		f.rt.authorizeCut(f.host);
+		const cut = send(await wire());
+		assert.match(JSON.stringify(cut), /EVIDENCE_7_0/);
+		assert.doesNotMatch(JSON.stringify(cut), /EVIDENCE_0_0/);
+		assert(JSON.stringify(cut).includes(MARKER));
+		assert.equal(f.entries[1].message.api, alias);
+		f.reset();
+		assert.deepEqual(history(send(await wire())), history(cut));
+	});
+}
+
 for (const api of [...apis, "gemini-2.5-flash"]) {
 	test(
 		api + ": foreign parallel calls, media, skipped attempts and native re-conversion after cut",

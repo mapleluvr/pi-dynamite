@@ -1,3 +1,4 @@
+import { protocol } from "./protocol.ts";
 import { createHash } from "node:crypto";
 import type { Calibration } from "./calibration.ts";
 import { visibleText, type MessageLike, type MessagePart } from "./entries.ts";
@@ -51,7 +52,7 @@ function nativeCode(p: { name?: string; id?: string; arguments?: Record<string, 
 
 /** Use the same wire representation for material weights and the workbench attribution. */
 export function argumentBody(p: MessagePart, m: MessageLike, route?: FeedbackModel) {
-	const code = route && native(m, route) && responses(m.api!) ? nativeCode(p) : undefined;
+	const code = route && native(m, route) && responses(protocol(route)) ? nativeCode(p) : undefined;
 	return code ?? JSON.stringify(p.arguments ?? {});
 }
 
@@ -127,7 +128,7 @@ export function materialCounter(route?: FeedbackModel, count?: Counter, reserve 
 		const text = visibleText(m);
 		const assistant = m.role === "assistant";
 		const same = route && native(m, route);
-		if (!withheld && gemini && same && sample?.output && geminiSignature(m)) return sample.output.total;
+		if (!withheld && gemini && same && sample?.output && geminiSignature(m, protocol(route))) return sample.output.total;
 		let size = (text ? tokens(text) : 0) + (price?.(m) ?? 0);
 		let frame = m.role === "toolResult" ? 11 : assistant && !text ? 0 : 9;
 		let reasoning = 0;

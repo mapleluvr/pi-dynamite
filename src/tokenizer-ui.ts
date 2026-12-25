@@ -44,7 +44,7 @@ export function routeDetails(route: Route, p: Policy, theme?: Palette) {
 		],
 		...(p.imageSizing ? [["Image sizing", p.imageSizing] as [string, string]] : []),
 		["Reasoning", reasoning],
-		...(gptResponses(route) ? [["Replay", p.profile?.reasoningReplay === "selective" ? "Selective · experimental" :
+		...(gptResponses({ ...route, protocol: p.resolution.template }) ? [["Replay", p.profile?.reasoningReplay === "selective" ? "Selective · experimental" :
 			p.profile?.reasoningReplay === "current_turn" ? "Current turn · requested" : "Default · provider"] as [string, string]] : []),
 		["Calibration", "Adaptive · /ctx-info --full"],
 		[
@@ -56,6 +56,7 @@ export function routeDetails(route: Route, p: Policy, theme?: Palette) {
 					: "Manual",
 		],
 		["API", clean(route.api)],
+		["Template", (p.resolution.template ?? "Unknown") + " · " + p.resolution.source + " · Global"],
 	];
 	rows.push(["Input limit", p.profile?.hardInputTokens?.toLocaleString("en-US") ?? "Provider enforced"]);
 	return card(theme, title, rows);
@@ -72,6 +73,7 @@ export function pauseNotice(
 	const title = stage === "continuation" ? "Paused after tool execution"
 		: code === "PROVIDER_LIMIT" ? "Task paused" : "Task paused before sending";
 	let next = reason;
+	if (code === "PROTOCOL" && !next) next = "Check /ctx-protocol and choose a compatible template (global).";
 	if (code === "ENCODER") {
 		if (p?.countText) next = "Local counts available. Resume to check the input limit.";
 		else if (p?.empirical) next = "History Cut needs an explicit encoding. Check /ctx-check or switch via /model.";

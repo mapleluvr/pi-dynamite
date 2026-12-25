@@ -1,5 +1,6 @@
 /** Match replayed Gemini steps using the actual Pi transport. Only inspect
  * protocol-owned fields; a tool's arguments can contain identical keys. */
+import { sourceProtocol } from "./protocol.ts";
 import type { MessageLike } from "./entries.ts";
 import { GOOGLE_DUMMY, googleSignature } from "./google-reasoning.ts";
 import { digest } from "./journal.ts";
@@ -14,20 +15,20 @@ function encrypted(item: unknown) {
 
 // One output counter can cover several opaque items. Compare the complete
 // ordered set before using that step as a witness for image learning.
-export function geminiSignature(m: MessageLike) {
+export function geminiSignature(m: MessageLike, api = sourceProtocol(m.api)) {
 	// Chat field names such as "reasoning_content" are not signatures.
-	if (!Array.isArray(m.content) || m.api === chat) return;
+	if (!Array.isArray(m.content) || api === chat) return;
 	const keys: unknown[] = [];
 	for (const p of m.content) {
-		if (m.api === google) {
+		if (api === google) {
 			const sig = googleSignature(p);
 			if (sig === GOOGLE_DUMMY) return;
 			if (sig) keys.push(sig);
 			continue;
 		}
 		if (p.type !== "thinking" || typeof p.thinkingSignature !== "string" || !p.thinkingSignature.trim()) continue;
-		if (m.api === anthropic) keys.push([p.thinkingSignature, p.redacted ? null : sanitizeSurrogates(p.thinking ?? "")]);
-		if (responses(m.api ?? "")) {
+		if (api === anthropic) keys.push([p.thinkingSignature, p.redacted ? null : sanitizeSurrogates(p.thinking ?? "")]);
+		if (responses(api)) {
 			try {
 				const item = JSON.parse(p.thinkingSignature);
 				if (encrypted(item)) keys.push(item);

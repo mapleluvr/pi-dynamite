@@ -1,5 +1,6 @@
 /** Working estimates only. Transport allowances are bound independently
  * against the final payload, even if the last request withheld a step. */
+import { protocol, sourceProtocol } from "./protocol.ts";
 import type { MessageLike } from "./entries.ts";
 import type { FeedbackModel } from "./feedback.ts";
 import { counters, type Calibration } from "./calibration.ts";
@@ -14,11 +15,11 @@ export function native(m: MessageLike, route: FeedbackModel) {
 }
 
 export function gptResponses(route: FeedbackModel) {
-	return responses(route.api) && modelIdentity(route).gptReplay;
+	return responses(protocol(route)) && modelIdentity(route).gptReplay;
 }
 
-export function encryptedStep(m: MessageLike) {
-	if (!responses(m.api ?? "") || !Array.isArray(m.content)) return;
+export function encryptedStep(m: MessageLike, api = sourceProtocol(m.api)) {
+	if (!responses(api) || !Array.isArray(m.content)) return;
 	const keys: Item[] = [];
 	for (const part of m.content) {
 		if (part.type !== "thinking") continue;
@@ -36,21 +37,21 @@ export function encryptedStep(m: MessageLike) {
 /** Pi can save a lone encrypted item when Responses exhausts the output
  * budget before returning usage or a usable assistant turn. There is no
  * message or tool call to pair it with and no output to reserve for replay. */
-export function truncatedReasoning(m: MessageLike) {
+export function truncatedReasoning(m: MessageLike, api = sourceProtocol(m.api)) {
 	if (m.role !== "assistant" || m.stopReason !== "length" || m.rawStopReason !== "incomplete.max_output_tokens" ||
 		!m.provider || !m.model || !Array.isArray(m.content) || m.content.length !== 1 ||
 		m.content[0]?.type !== "thinking" || m.content[0].thinking !== "" || m.content[0].redacted) return false;
 	const u = m.usage;
 	if (!object(u) || u.output !== 0 ||
 		[u.input, u.reasoning, u.cacheRead, u.cacheWrite, u.totalTokens].some(v => v !== undefined && v !== 0)) return false;
-	const item = encryptedStep(m)?.[0];
+	const item = encryptedStep(m, api)?.[0];
 	return !!item && [item.summary, item.content].every(v => v === undefined || (Array.isArray(v) && !v.length));
 }
 
-export function signedGptStep(m: MessageLike) {
+export function signedGptStep(m: MessageLike, api = sourceProtocol(m.api)) {
 	return m.role === "assistant" && m.stopReason === "toolUse" && !!m.model && !!m.api && !!m.provider &&
-		gptResponses({ model: m.model, provider: m.provider, api: m.api }) &&
-		Array.isArray(m.content) && m.content.some(p => p.type === "toolCall") && !!encryptedStep(m);
+		responses(api) && modelIdentity({ model: m.model, provider: m.provider }).gptReplay &&
+		Array.isArray(m.content) && m.content.some(p => p.type === "toolCall") && !!encryptedStep(m, api);
 }
 
 // A completed response can lack usable input/cache counters. A split
@@ -70,9 +71,9 @@ export function signedOutput(m: MessageLike, route: FeedbackModel, count: (s: st
 	if (!native(m, route) || !Array.isArray(m.content) || !["stop", "toolUse"].includes(m.stopReason ?? "")) return;
 	const u = bound ? outputSplit(m.usage) : counters(m.usage);
 	if (!u?.reasoning) return;
-	const google4 = route.api === google && modelIdentity(route).gemini4;
+	const google4 = protocol(route) === google && modelIdentity(route).gemini4;
 	if (!bound && !google4) return;
-	const keys = google4 ? geminiSignature(m) : gptResponses(route) ? encryptedStep(m) : undefined;
+	const keys = google4 ? geminiSignature(m, google) : gptResponses(route) ? encryptedStep(m, protocol(route)) : undefined;
 	if (!keys) return;
 	let length = 0;
 	for (const key of keys) {
@@ -95,10 +96,10 @@ export function signedOutput(m: MessageLike, route: FeedbackModel, count: (s: st
 
 /** Project only the exact native removal. A Pair edit, replaced argument,
  * whole Assistant reduction or a forged placeholder has its own local cost. */
-export function releasedCost(m: MessageLike, original?: MessageLike, sample?: Pick<Calibration, "output">) {
-	if (m.api !== google || !original || !sample?.output || sample.output.reasoning === undefined ||
-		geminiSignature(m) || !geminiSignature(original)) return;
-	const projected = releaseReasoning(original);
+export function releasedCost(m: MessageLike, original?: MessageLike, sample?: Pick<Calibration, "output">, api = sourceProtocol(m.api)) {
+	if (api !== google || !original || !sample?.output || sample.output.reasoning === undefined ||
+		geminiSignature(m, api) || !geminiSignature(original, api)) return;
+	const projected = releaseReasoning(original, api);
 	if (projected === original || digest(projected.content) !== digest(m.content)) return;
 	return sample.output.total - sample.output.reasoning;
 }
@@ -106,7 +107,7 @@ export function releasedCost(m: MessageLike, original?: MessageLike, sample?: Pi
 /** Provider input integrity, visible-output plausibility and replay
  * eligibility are separate. Never override a non-unit gain on one channel. */
 export function outputEvidence(sample: Calibration, m: MessageLike, route: FeedbackModel, count: (s: string) => number) {
-	if (sample.gain !== 1 || !(gptResponses(route) || (route.api === google && modelIdentity(route).gemini4)))
+	if (sample.gain !== 1 || !(gptResponses(route) || (protocol(route) === google && modelIdentity(route).gemini4)))
 		return sample.output;
 	const units = sample.output?.reasoning;
 	// Short opaque carriers cannot corroborate a large split. Preserve
@@ -153,7 +154,7 @@ function removals(reply: MessageLike) {
 /** First bind the full signed items to this outgoing request. A provider
  * response reports removals by ID only. Duplicate IDs and nested lookalikes
  * cannot identify a unique step. A later observation replaces this set. */
-export function bindRetention(payload: unknown, steps: Replay[]) {
+export function bindRetention(payload: unknown, steps: Replay[], route?: FeedbackModel) {
 	const sent = new Map<string, string | null>();
 	if (object(payload) && Array.isArray(payload.input)) for (const row of payload.input) {
 		if (object(row) && row.type === "reasoning" && typeof row.id === "string")
@@ -161,7 +162,7 @@ export function bindRetention(payload: unknown, steps: Replay[]) {
 	}
 	const owners = new Set<string>();
 	const bound = steps.map(step => {
-		const keys = encryptedStep(step.message) ?? [];
+		const keys = encryptedStep(step.message, route && native(step.message, route) ? protocol(route) : undefined) ?? [];
 		const ids = keys.map(k => String(k.id));
 		for (const id of ids) {
 			if (owners.has(id)) sent.set(id, null);

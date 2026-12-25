@@ -1,4 +1,5 @@
 /** A family identifies one tokenizer, not a model lineage or a cache namespace. */
+import { protocol } from "./protocol.ts";
 import assets from "./tokenizer-assets.json" with { type: "json" };
 
 // Exact model IDs take precedence over the versioned series below.
@@ -97,7 +98,7 @@ export function geminiMeter(route?: Model & { api: string }) {
 	const identity = modelIdentity(route);
 	if (identity.gemini4) return 4;
 	// Keep the three older SDK mappings on their original media policy.
-	if (route.api === "google-generative-ai" && identity.family === "gemma4") return 3;
+	if (protocol(route) === "google-generative-ai" && identity.family === "gemma4") return 3;
 }
 
 export function familyForId(model: string): TokenizerFamily | undefined {

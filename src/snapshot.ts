@@ -33,6 +33,7 @@ import {
 	type ProjectionState,
 	type VisibleEntry,
 } from "./projection.ts";
+import { sourceProtocol } from "./protocol.ts";
 import { estimateMessageTokens } from "./tokenizer.ts";
 import { planReduction, queueTokenWeights } from "./vendor/step-feedback.js";
 import { type QueueItemState, surveyQueue } from "./queue.ts";
@@ -57,6 +58,7 @@ import { native, signedGptStep } from "./reasoning.ts";
 export type Snapshot = {
 	/** Keep a final tool-result turn in the user position on alternating protocols. */
 	userTail?: boolean;
+	protocolTemplates?: ProjectionState["protocolTemplates"];
 	selective?: ProjectionState["selective"];
 	signedProse?: ProjectionState["signedProse"];
 	identity: SessionIdentity;
@@ -284,6 +286,7 @@ function appliedEntryIds(snapshot: Snapshot): Set<string> {
 export function projectionState(snapshot: Snapshot): ProjectionState {
 	return {
 		notes: present(snapshot.state),
+		protocolTemplates: snapshot.protocolTemplates,
 		selective: snapshot.selective,
 		signedProse: snapshot.signedProse,
 		cut: snapshot.state.cut,
@@ -342,8 +345,9 @@ function queueWeights(s: Snapshot, covered: ReadonlySet<string>) {
 	if (reasoning.size || released.size) for (const { entryId, messages } of s.visible) {
 		if (!reasoning.has(entryId) && !released.has(entryId)) continue;
 		const m = messages[0];
-		const step = s.selective && native(m, s.selective) && signedGptStep(m) && Array.isArray(m.content)
-			? { ...m, content: m.content.filter(p => p.type !== "thinking") } : releaseReasoning(m);
+		const api = sourceProtocol(m.api, s.protocolTemplates);
+		const step = s.selective && native(m, s.selective) && signedGptStep(m, api) && Array.isArray(m.content)
+			? { ...m, content: m.content.filter(p => p.type !== "thinking") } : releaseReasoning(m, api);
 		if (step === m) continue;
 		const retained = s.retentionWeight(step, s.byId.get(entryId)?.parentId);
 		// A subsequent group fold can only free what remains.
