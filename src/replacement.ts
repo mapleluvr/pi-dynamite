@@ -4,10 +4,10 @@ import { blockReadiness, splitToolPair, type VisibleEntry } from "./projection.t
 import type { Snapshot } from "./snapshot.ts";
 import type { BlockRecord } from "./store.ts";
 import type { MessageLike } from "./entries.ts";
-import { pairProjection } from "./reduction.ts";
+import { pairProjection, wholeMarks } from "./reduction.ts";
 import { isRetryMessage } from "./pi-adapter.ts";
 import { truncatedReasoning } from "./reasoning.ts";
-import { toolGroups } from "./vendor/step-feedback.js";
+import { spentCallRanges, toolGroups } from "./vendor/step-feedback.js";
 
 export type Replacement = { id: string; tags: string; replacementText: string; reason?: string };
 
@@ -51,6 +51,21 @@ function matchesSource(block: BlockRecord, snapshot: Snapshot) {
 	return block.change.fingerprint === sourceVersion(snapshot, ids);
 }
 
+// span.users is the existing journal slot for retained inputs. Keep actual
+// user counts separate from collaboration messages in receipts and readback.
+export function retainedInputs(b: BlockRecord, s: Snapshot) {
+	const ids = b.change?.span?.users ?? [];
+	if (!ids.length) return { preservedUsers: 0 };
+	const keep = new Set(ids);
+	let preservedUsers = 0, preservedCustom = 0;
+	for (const entry of s.visible) {
+		if (!keep.has(entry.entryId)) continue;
+		if (entry.messages.some(m => m.role === "user")) preservedUsers++;
+		else if (isCustomEntry(entry)) preservedCustom++;
+	}
+	return { preservedUsers, ...(preservedCustom ? { preservedCustom } : {}) };
+}
+
 function coverage(b: BlockRecord, s: Snapshot) {
 	const ids = b.originalBlockIds;
 	const tail = ids.filter(id => s.protectedIds.has(id));
@@ -69,7 +84,7 @@ function coverage(b: BlockRecord, s: Snapshot) {
 	}
 	return {
 		first: s.ordinals.get(ids[0]), last: s.ordinals.get(ids.at(-1)!),
-		sources: ids.length, preservedUsers: b.change?.span?.users.length ?? 0,
+		sources: ids.length, ...retainedInputs(b, s),
 		skipped: b.change?.span?.skipped ?? 0, protected: tail.length,
 		...(tail.length && !s.state.committedBlockIds.has(b.blockId) && !s.state.retiredBlockIds.has(b.blockId)
 			? { waiting: "protected tail; entire phase queued", firstProtected: s.ordinals.get(tail[0]),
@@ -176,14 +191,19 @@ function isHousekeepingGroup(members: readonly VisibleEntry[]) {
 	if (initiator.boundary || initiator.messages.length !== 1) return false;
 	const msg = initiator.messages[0];
 	if (msg.role !== "assistant" || !Array.isArray(msg.content)) return false;
-	if (msg.content.some((p) => p.type === "text" && typeof p.text === "string" && p.text.trim() !== ""))
+	if (msg.content.some(p => p.type !== "toolCall" && p.type !== "thinking" &&
+		!(p.type === "text" && typeof p.text === "string" && !p.text.trim())))
 		return false;
 	const calls = msg.content.filter((p) => p.type === "toolCall");
 	if (!calls.length) return false;
 	const results: MessageLike[] = [];
 	for (const member of members.slice(1)) {
 		if (member.boundary || member.messages.length !== 1 || member.messages[0].role !== "toolResult") return false;
-		results.push(member.messages[0]);
+		const result = member.messages[0];
+		if (result.isError !== false || !(typeof result.content === "string" ||
+			(Array.isArray(result.content) && result.content.every(p => p.type === "text" && typeof p.text === "string"))))
+			return false;
+		results.push(result);
 	}
 	return calls.every((call) => isHousekeepingCall(call, results));
 }
@@ -290,7 +310,7 @@ export function planSpan(snapshot: Snapshot, tags: string, pendingIds = pairProj
 		state.pending.flatMap((t) => (t.kind === "block" ? [t.blockId] : [])),
 	);
 	const reducedMessageIds = new Set(
-		[...state.applied, ...state.pending].flatMap((t) => (t.kind === "message" ? [t.entryId] : [])),
+		state.applied.flatMap((t) => (t.kind === "message" ? [t.entryId] : [])),
 	);
 	const activeBlockByEntry = new Map<string, BlockRecord>();
 	for (const b of state.blocks.values()) {
@@ -323,19 +343,23 @@ export function planSpan(snapshot: Snapshot, tags: string, pendingIds = pairProj
 				for (const id of b.originalBlockIds) autoAbsorb.add(id);
 			}
 		}
+		// All marks alone are insufficient: errors, changed evidence and
+		// incomplete groups can keep the original call live in projection.
+		const folded = new Set(spentCallRanges(snapshot.alignmentEntries, wholeMarks(state).applied,
+			snapshot.protectedIds, new Set(activeBlockByEntry.keys())).flatMap(r => r.sourceEntryIds));
 		const groupMembers = new Set<string>();
 		for (const group of toolGroups(snapshot.visible)) {
 			const members = snapshot.visible.slice(group.start, group.start + 1 + group.order.length);
 			for (const member of members) groupMembers.add(member.entryId);
 			if (!members.every((m) => orderedIds.has(m.entryId) && !selected.has(m.entryId) && !activeBlockByEntry.has(m.entryId)))
 				continue;
-			if (members.every((m) => reducedMessageIds.has(m.entryId)) || isHousekeepingGroup(members)) {
+			if (members.every((m) => folded.has(m.entryId)) || isHousekeepingGroup(members)) {
 				for (const member of members) autoAbsorb.add(member.entryId);
 			}
 		}
 		for (const e of ordered) {
 			if (selected.has(e.entryId) || autoAbsorb.has(e.entryId)) continue;
-			if (e.boundary) continue;
+			if (e.boundary || activeBlockByEntry.has(e.entryId)) continue;
 			if (e.messages.every((m) => m.role === "user")) {
 				preservedGaps.add(e.entryId);
 				continue;
@@ -345,11 +369,13 @@ export function planSpan(snapshot: Snapshot, tags: string, pendingIds = pairProj
 				continue;
 			}
 			if (isCustomEntry(e)) {
-				if (reducedMessageIds.has(e.entryId) && !activeBlockByEntry.has(e.entryId)) autoAbsorb.add(e.entryId);
+				if (reducedMessageIds.has(e.entryId)) autoAbsorb.add(e.entryId);
 				else preservedGaps.add(e.entryId);
 				continue;
 			}
-			if (!groupMembers.has(e.entryId) && reducedMessageIds.has(e.entryId) && !activeBlockByEntry.has(e.entryId)) {
+			if (!groupMembers.has(e.entryId) && reducedMessageIds.has(e.entryId) &&
+				!e.messages.some(m => m.role === "toolResult" || (m.role === "assistant" &&
+					Array.isArray(m.content) && m.content.some(p => p.type === "toolCall")))) {
 				autoAbsorb.add(e.entryId);
 			}
 		}

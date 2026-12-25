@@ -141,6 +141,36 @@ test("a long range gives a bounded receipt and does not conceal user-only materi
 	assert.equal(read.expand({id:hit.id,version:hit.version}).text, "summary long");
 });
 
+test("Compaction: unresolved tool work, pending marks and unselected summaries cannot become housekeeping", t => {
+	for (const kind of ["pending", "failed", "unselected", "nested-error", "media", "failed-reduced"]) {
+		const f = fixture();
+		t.after(() => { f.rt.shutdown(); rmSync(f.agentDir, { recursive: true, force: true }); });
+		const phase = (id, tags) => f.rt.compression({ id, tags, replacementText: id }, f.host);
+		f.add("assistant", "left");
+		const custom = kind === "unselected";
+		if (custom) f.add("custom", "From Lead", { customType:"intercom_message" });
+		else {
+			const name = kind === "pending" || kind === "failed-reduced" ? "read" : kind === "nested-error" ? "codemode" : "ctx_write";
+			f.add("assistant", "", { stopReason:"toolUse", content:[{ type:"toolCall", name, id:"c", arguments:{} }] });
+			f.add("toolResult", "result", { toolName:name, toolCallId:"c", isError:kind === "failed" || kind === "failed-reduced",
+				...(kind === "media" ? { content:[{type:"image",data:"test",mimeType:"image/png"}] } : {}),
+				...(kind === "nested-error" ? { details:{calls:[{name:"ctx_write",status:"error"}]} } : {}) });
+		}
+		f.add("assistant", "right");
+		for (let n = 0; n < 5; n++) f.add("assistant", "tail");
+		phase("one", "#1");
+		if (custom) phase("two", "#2");
+		phase("last", custom ? "#3" : "#4");
+		assert(f.rt.flush(f.host).ok);
+		if (kind === "pending" || kind === "failed-reduced") {
+			assert.equal(f.rt.reduce([2,3].map(ordinal => ({kind:"message",ordinal})), "model", f.host).accepted.length, 2);
+			if (kind === "failed-reduced") assert(f.rt.flush(f.host).ok);
+		}
+		assert.throws(() => phase("merge", custom ? "Compaction:1,Compaction:3" : "Compaction:1-2"),
+			custom ? /has Compaction:2/ : /has #2-3/, kind);
+	}
+});
+
 test("merging Compaction blocks preserves custom collaboration inputs, absorbs housekeeping/reduced/control gaps, and survives re-merge", t => {
 	const f = fixture();
 	t.after(() => { f.rt.shutdown(); rmSync(f.agentDir, { recursive: true, force: true }); });
@@ -200,7 +230,8 @@ test("merging Compaction blocks preserves custom collaboration inputs, absorbs h
 
 	// Merge Compaction:1-2 using range syntax: preserves #6 intercom, absorbs housekeeping/reduced/control gaps
 	const m12 = phase("m12", "Compaction:1-2");
-	assert.equal(m12.coverage.preservedUsers, 1);
+	assert.equal(m12.coverage.preservedUsers, 0);
+	assert.equal(m12.coverage.preservedCustom, 1);
 	assert(flush().ok);
 	f.reset();
 	assert.match(wire(), /From Lead: keep invariant X/);
@@ -209,7 +240,8 @@ test("merging Compaction blocks preserves custom collaboration inputs, absorbs h
 
 	// Re-merging Compaction:4,Compaction:3 keeps both #6 and #18 custom messages intact
 	const m123 = phase("m123", "Compaction:4,Compaction:3");
-	assert.equal(m123.coverage.preservedUsers, 2);
+	assert.equal(m123.coverage.preservedUsers, 0);
+	assert.equal(m123.coverage.preservedCustom, 2);
 	assert(flush().ok);
 	assert.match(wire(), /From Lead: keep invariant X.*From Lead: note for phase 3.*summary m123/);
 

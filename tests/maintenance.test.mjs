@@ -195,7 +195,8 @@ test("phase review stays intact across a summary that preserves an intervening c
 	f.rt.compression({ id: "s2", tags: "#6-7", replacementText: "stage two" }, f.host);
 	assert(f.rt.flush(f.host).ok);
 	const merged = f.rt.compression({ id: "m12", tags: "Compaction:1,Compaction:2", replacementText: "merged ".repeat(2600) }, f.host);
-	assert.equal(merged.coverage.preservedUsers, 1);
+	assert.equal(merged.coverage.preservedUsers, 0);
+	assert.equal(merged.coverage.preservedCustom, 1);
 	assert(f.rt.flush(f.host).ok);
 	f.pressure();
 	f.project();

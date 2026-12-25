@@ -1,4 +1,4 @@
-import { planSpan, currentSource } from "./replacement.ts";
+import { planSpan, currentSource, retainedInputs } from "./replacement.ts";
 import { pairProjection } from "./reduction.ts";
 import { toolGroups } from "./vendor/step-feedback.js";
 import type { Snapshot } from "./snapshot.ts";
@@ -240,7 +240,7 @@ export function workingHistory(s: Snapshot, view: Exclude<HistoryView, "preview"
 						first: s.ordinals.get(block.originalBlockIds[0]),
 						last,
 						sourceCount: block.originalBlockIds.length,
-						preservedUsers: block.change?.span?.users.length ?? 0,
+						...retainedInputs(block, s),
 						failures: block.originalBlockIds.filter((id) => s.byId.get(id)?.message?.isError).length,
 						replaces: (block.change?.replaces ?? []).map((id) => phaseAddress(s, id)),
 					}));
