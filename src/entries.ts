@@ -54,6 +54,9 @@ export type MessageLike = {
 	fullOutputPath?: string;
 	excludeFromContext?: boolean;
 	summary?: string;
+	customType?: string;
+	display?: boolean;
+	details?: unknown;
 };
 
 /** Minimal structural view of a SessionEntry. */
