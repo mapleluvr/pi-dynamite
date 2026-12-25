@@ -1,5 +1,5 @@
 import { protocol } from "./protocol.ts";
-import { toolHeader, type MessageLike, type ToolSlot } from "./entries.ts";
+import { carrierHeader, toolHeader, type CarrierSlot, type MessageLike, type ToolSlot } from "./entries.ts";
 import type { ProjectionOutcome } from "./projection.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { digest } from "./journal.ts";
@@ -32,7 +32,7 @@ export type Part = {
 	wire: Item;
 	weight: number;
 	index: number;
-	address?: { row: number; slot: ToolSlot };
+	address?: { row: number; slot: ToolSlot; api: string } | { slot: CarrierSlot; api: string };
 };
 export const object = (v: unknown): v is Item => !!v && typeof v === "object" && !Array.isArray(v);
 export const responses = (api: string) => api === "openai-responses" || api === "openai-codex-responses";
@@ -421,8 +421,8 @@ function bindResults(
 					throw Error("Receipt crosses Step boundary");
 				own(owners);
 				verifyReceipt(next, row, origin.id, api);
-				const slot = api === anthropic && projected.toolSlots.get(owners[0]);
-				if (slot && slot.addresses) carrier.address = { row: position, slot };
+				const slot = projected.toolSlots.get(owners[0]);
+				if (slot && slot.addresses) carrier.address = { row: position, slot, api };
 				const count = list(next.content).filter((b) => b.type === "image").length;
 				hasImages ||= count > 0;
 				if (count && next.isError)
@@ -452,28 +452,45 @@ function bindResults(
 	return i;
 }
 
-/** Admission can retire the addressed prose after Pi has already converted
- * its receipt. Only replace the proven leading header of that exact result. */
-export function cutReceipt(part: Part, removed: ReadonlySet<string>): Item {
-	const { wire, address } = part;
+/** Remove only generated addresses in a verified carrier. Never search the
+ * evidence for a matching substring or edit the original SDK payload. */
+export function cutReceipt({ wire, address }: Part, removed: ReadonlySet<string>): Item {
 	if (!address) return wire;
-	const { slot, row } = address;
-	const before = toolHeader(slot, slot.hint);
-	const after = toolHeader(slot, slot.hint, removed);
+	const header = (cut?: ReadonlySet<string>) => "row" in address
+		? toolHeader(address.slot, address.slot.hint, cut)
+		: carrierHeader(address.slot, cut);
+	const before = header(), after = header(removed);
 	if (before === after) return wire;
 	const replace = (value: unknown) => {
-		if (typeof value !== "string" || !value.startsWith(before)) throw Error("Tool header mismatch");
+		if (typeof value !== "string" || !value.startsWith(before)) throw Error("Carrier header mismatch");
 		return after + value.slice(before.length);
 	};
-	const blocks = content(wire).slice();
-	const receipt = blocks[row];
-	const value = receipt.content;
-	if (Array.isArray(value)) {
+	const rewrite = (value: unknown) => {
+		if (!Array.isArray(value)) return replace(value);
 		const parts = value.slice();
-		const index = parts.findIndex(b => object(b) && b.type === "text");
-		parts[index] = { ...parts[index], text: replace(parts[index]?.text) };
-		blocks[row] = { ...receipt, content: parts };
-	} else blocks[row] = { ...receipt, content: replace(value) };
+		const index = parts.findIndex(p => object(p) && typeof p.text === "string");
+		if (index < 0) throw Error("Missing carrier text");
+		parts[index] = { ...parts[index], text: replace(parts[index].text) };
+		return parts;
+	};
+	const { api } = address;
+	if (!("row" in address)) {
+		const key = api === google ? "parts" : "content";
+		return { ...wire, [key]: rewrite(wire[key]) };
+	}
+	if (responses(api)) return { ...wire, output: rewrite(wire.output) };
+	if (api === chat) return { ...wire, content: rewrite(wire.content) };
+	const blocks = content(wire).slice();
+	const row = address.row, receipt = blocks[row];
+	if (api === google) {
+		const fn = receipt.functionResponse;
+		if (!object(fn) || !object(fn.response)) throw Error("Missing function response");
+		const key = fn.response.output == null ? "error" : "output";
+		const response = { ...fn.response, [key]: rewrite(fn.response[key]) };
+		blocks[row] = { ...receipt, functionResponse: { ...fn, response } };
+		return { ...wire, parts: blocks };
+	}
+	blocks[row] = { ...receipt, content: rewrite(receipt.content) };
 	return { ...wire, content: blocks };
 }
 
@@ -605,10 +622,13 @@ export function groups(
 		own(ids);
 		if (msg.role !== "assistant") {
 			if (msg.role === "toolResult") throw Error("Unbound result mapping");
-			const w = take(g).wire;
+			const part = take(g);
+			const w = part.wire;
 			if (w.role !== "user" || receipts(w, api).length) throw Error("Host boundary mismatch");
 			if (msg.role === "user") verifyUser(msg, w, api);
 			else g.fixed = true;
+			const carrierSlot = projected.carrierSlots.get(ids[0]);
+			if (carrierSlot) part.address = { slot: carrierSlot, api };
 			continue;
 		}
 

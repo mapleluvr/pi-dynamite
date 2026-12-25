@@ -597,7 +597,7 @@ export function admitRequest(input: {
 		if (original !== undefined) remaining += weigh(wire) - p.weight;
 		const retained = p.address ? mapped(() => cutReceipt(p, ids)) : wire;
 		if (retained !== wire)
-			remaining += frames({ messages: [retained] }, protocol(route), count, budget).parts[0].weight - p.weight;
+			remaining += frames({ [field]: [retained] }, protocol(route), count, budget, placeholders).parts[0].weight - p.weight;
 		revised.push(retained);
 	}
 	inject(parts.length);

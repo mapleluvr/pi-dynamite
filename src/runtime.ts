@@ -17,7 +17,7 @@ import { SessionJournal, journalPath, previewJournal, inspectJournal, digest } f
 import { AdmissionError, admitRequest, type Route } from "./admission.ts";
 import { budgetAdvice, budgetReport, canInferInput, outputBudget, type OutputBudget } from "./output-budget.ts";
 import { capacityReport, type OutputFit } from "./provider-capacity.ts";
-import { anthropic, google, object } from "./transcript.ts";
+import { object } from "./transcript.ts";
 import type { Admission, CleanupLanding, CutRecord, PauseRecord } from "./store.ts";
 import { stableHints, type PrefixDecision } from "./vendor/step-feedback.js";
 import { PiReader } from "./reader.ts";
@@ -45,7 +45,7 @@ import {
 	type SummaryContext,
 } from "./compressor.ts";
 import { ancestorIds, type EntryLike, type MessageLike, sameMessage, tagVisibleText, toolHeader } from "./entries.ts";
-import { blockReadiness, coveredEntryIds, project, type LegacyDisplay, type ProjectionOutcome } from "./projection.ts";
+import { blockReadiness, coveredEntryIds, project, type ProjectionOutcome } from "./projection.ts";
 import { type ContextUsageLike, type QueueTarget, type QueueItemState, plannerWindow, policyRange, selectTriggerTargets, workingTargetLabel } from "./queue.ts";
 import {
 	buildSnapshot,
@@ -267,8 +267,6 @@ export class DynamiteRuntime {
 		residentTokens: number;
 		prepareMeter: ReturnType<ReturnType<typeof occupancy>["prepare"]>;
 		replay?: ReturnType<typeof sizingFor>["replay"];
-		legacyTagsThrough: string | null;
-		legacyAppliedCount: number;
 		route?: string;
 		endpointHash?: string;
 		added: PrefixDecision[];
@@ -442,8 +440,9 @@ export class DynamiteRuntime {
 			timestamp = this.now();
 		const record: Admission = {
 			...metric,
-			legacyTagsThrough: this.delivery.legacyTagsThrough,
-			legacyAppliedCount: this.delivery.legacyAppliedCount,
+			// Record the migration for older readers; assistant markers are retired.
+			legacyTagsThrough: null,
+			legacyAppliedCount: 0,
 			type: "admission",
 			id: newRecordId(),
 			request: newRecordId(),
@@ -453,12 +452,17 @@ export class DynamiteRuntime {
 		};
 		const batch: StoreRecord[] = [record, ...staged];
 		if (cut) batch.push(cut);
-		if (added.length || remove.length) {
-			const addresses: [string, string][] = [];
-			if (snapshot.signedProse) for (const { entryId } of added) {
-				for (const { source } of this.delivery.projected.toolSlots.get(entryId)?.addresses ?? [])
-					if (!snapshot.state.addresses.has(source)) addresses.push([source, entryId]);
-			}
+		const addresses: [string, string][] = [];
+		const { toolSlots, carrierSlots } = this.delivery.projected;
+		for (const { entryId } of added) {
+			for (const { source } of toolSlots.get(entryId)?.addresses ?? [])
+				if (!snapshot.state.addresses.has(source)) addresses.push([source, entryId]);
+		}
+		for (const [entryId, slot] of carrierSlots) {
+			for (const { source } of slot.addresses)
+				if (!snapshot.state.addresses.has(source)) addresses.push([source, entryId]);
+		}
+		if (added.length || remove.length || addresses.length) {
 			batch.push({ type: "prefix", id: newRecordId(), timestamp, atHostEntryId, remove, additions: added,
 				...(addresses.length ? { addresses } : {}) });
 		}
@@ -554,34 +558,17 @@ export class DynamiteRuntime {
 
 	// ------------------------------------------------------------------ context
 
-	private legacyDisplay(snapshot: Snapshot, switched: boolean) {
-		const last = snapshot.state.lastAdmission;
-		// Legacy receipts predate self-tag slots. Keep the same anchor across
-		// subsequent appends; a confirmed model switch can rebuild the prefix.
-		const legacyTagsThrough = !last || switched ? null
-			: last.legacyTagsThrough === undefined ? last.atHostEntryId : last.legacyTagsThrough;
-		const legacyAppliedCount = switched ? 0 : snapshot.state.legacyAppliedCount;
-		const legacy = {
-			legacyTags: legacyTagsThrough ? ancestorIds(snapshot.byId, legacyTagsThrough) : undefined,
-			legacyCallMarkers: legacyAppliedCount
-				? new Set(snapshot.state.applied.slice(0, legacyAppliedCount)
-					.flatMap(t => t.kind === "message" ? [t.entryId] : []))
-				: undefined,
-		};
-		return { legacy, legacyTagsThrough, legacyAppliedCount };
-	}
-
 	private measure(snapshot: Snapshot, view: HostView, config: DynamiteConfig, first?: ProjectionOutcome,
 		records = this.journal?.records ?? []) {
 		const switched = !!modelTransition(snapshot.state.lastAdmission, view.feedbackModel)?.switched;
 		const projection = first ?? this.projectOnce(snapshot,
-			snapshot.alignmentEntries.flatMap(e => e.messages), this.legacyDisplay(snapshot, switched).legacy);
+			snapshot.alignmentEntries.flatMap(e => e.messages), switched);
 		this.sizing = sizingFor(config, view, this.agentDir, this.sizing);
 		return occupancy(view, snapshot, this.sizing, projection, records, switched);
 	}
 
 	/** Side-effect-free preview shared by the request planner and the workbench. */
-	private readyProjection(snapshot: Snapshot, messages: MessageLike[], legacy: LegacyDisplay, first: ProjectionOutcome, forecast = false) {
+	private readyProjection(snapshot: Snapshot, messages: MessageLike[], switched: boolean, first: ProjectionOutcome, forecast = false) {
 		const survey = surveyFor(snapshot, committedBlocks(snapshot), forecast);
 		const blocks = candidateBlocks(snapshot);
 		const targets = selectTriggerTargets(survey.items);
@@ -601,7 +588,7 @@ export class DynamiteRuntime {
 				state.notes = { ...state.notes, queued: new Map(state.notes.queued), delivered: new Map(state.notes.delivered) };
 				for (const event of writes) foldWrite(state.notes, event);
 			}
-			after = this.projectOnce({ ...snapshot, state }, messages, legacy);
+			after = this.projectOnce({ ...snapshot, state }, messages, switched);
 		}
 		return { survey, blocks, targets, pairs, pairIds, after };
 	}
@@ -632,8 +619,7 @@ export class DynamiteRuntime {
 		const last = snapshot.state.lastAdmission;
 		const transition = modelTransition(last, view.feedbackModel);
 		const switched = transition?.switched === true;
-		const { legacy, legacyTagsThrough, legacyAppliedCount } = this.legacyDisplay(snapshot, switched);
-		const first = this.projectOnce(snapshot, messages, legacy);
+		const first = this.projectOnce(snapshot, messages, switched);
 		if (!first.aligned) {
 			this.planner = createRequestPlanner();
 			this.feedback = createStepFeedback();
@@ -645,7 +631,7 @@ export class DynamiteRuntime {
 			return messages;
 		}
 
-		const { survey, blocks, targets, pairIds, after } = this.readyProjection(snapshot, messages, legacy, first);
+		const { survey, blocks, targets, pairIds, after } = this.readyProjection(snapshot, messages, switched, first);
 		const reading = this.measure(snapshot, view, config, first);
 		const { profile, scope } = reading.sizing;
 		if (after !== first) reading.bind(after);
@@ -697,7 +683,7 @@ export class DynamiteRuntime {
 			if (committed.changed) {
 				// Re-project so the triggering request already carries the substitution.
 				current = this.snapshot(view, config, staged);
-				const second = this.projectOnce(current, messages, legacy);
+				const second = this.projectOnce(current, messages, switched);
 				if (!second.aligned) {
 					this.feedback = createStepFeedback();
 					return messages;
@@ -820,8 +806,6 @@ export class DynamiteRuntime {
 				trigger: range.trigger, goal: range.goal, before: reading.tokens,
 				projected: preview, applied: projected !== first,
 			}),
-			legacyTagsThrough,
-			legacyAppliedCount,
 			route: view.feedbackModel && routeKey(view.feedbackModel),
 			endpointHash: view.endpoint === undefined ? undefined : digest(wireScope(view.endpoint, reading.sizing.route)),
 			added,
@@ -1606,10 +1590,9 @@ export class DynamiteRuntime {
 
 	private forecast(snapshot: Snapshot, view: HostView, config: DynamiteConfig, records?: StoreRecord[], forecast = false) {
 		const switched = !!modelTransition(snapshot.state.lastAdmission, view.feedbackModel)?.switched;
-		const { legacy } = this.legacyDisplay(snapshot, switched);
 		const messages = snapshot.alignmentEntries.flatMap(e => e.messages);
-		const first = this.projectOnce(snapshot, messages, legacy);
-		const ready = this.readyProjection(snapshot, messages, legacy, first, forecast);
+		const first = this.projectOnce(snapshot, messages, switched);
+		const ready = this.readyProjection(snapshot, messages, switched, first, forecast);
 		return { ...ready, first, switched, meter: this.measure(snapshot, view, config, first, records) };
 	}
 
@@ -1773,13 +1756,8 @@ export class DynamiteRuntime {
 			toContextMessages: view.toContextMessages,
 			protectedTail: config.protectedTail,
 		});
-		const route = view.feedbackModel;
+		snapshot.route = this.sizing.route;
 		snapshot.protocolTemplates = config.protocolTemplates;
-		const api = route && protocol(bindProtocol(route, config.protocolTemplates));
-		if (route && api === anthropic) {
-			snapshot.signedProse = { route, delivered: snapshot.state.addresses, frozen: snapshot.state.prefix };
-		}
-		snapshot.userTail = api === anthropic || api === google;
 		if (this.sizing.replay === "selective") snapshot.selective = view.feedbackModel;
 		return snapshot;
 	}
@@ -1884,10 +1862,10 @@ export class DynamiteRuntime {
 	private projectOnce(
 		snapshot: Snapshot,
 		messages: MessageLike[],
-		legacy: LegacyDisplay,
+		switched: boolean,
 	): ProjectionOutcome {
 		return project({
-			...legacy,
+			switched,
 			messages,
 			visible: snapshot.visible,
 			alignmentEntries: snapshot.alignmentEntries,

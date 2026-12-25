@@ -7,7 +7,7 @@ import { bindRetention, encryptedStep, gptResponses, native, outputEvidence, rel
 import { geminiMeter, modelIdentity } from "./tokenizer-families.ts";
 import { geminiSignature } from "./gemini-wire.ts";
 import { imageMeter, prepareGemini, type GeminiCheckpoint } from "./gemini-meter.ts";
-import { assistantTail, type EntryLike, type MessageLike, tagVisibleText, toolHeader, visibleText } from "./entries.ts";
+import { type EntryLike, type MessageLike, tagVisibleText, toolHeader } from "./entries.ts";
 import { feedbackFor, routeKey, type FeedbackModel } from "./feedback.ts";
 import { digest } from "./journal.ts";
 import { argumentBody, cachedCounter, materialCounter, outputWitness } from "./material.ts";
@@ -215,7 +215,6 @@ export function occupancy(
 		? undefined
 		: stableHints(snapshot.visible, new Map(), new Set(projection.omittedEntries), snapshot.state.prefix).hints;
 	const samples = new WeakMap<MessageLike, Pick<Calibration, "output">>();
-	const labels = new WeakMap<MessageLike, number>();
 	const released = new WeakMap<MessageLike, number>();
 	const owners = new WeakMap<MessageLike, string>();
 	function bind(p: ProjectionOutcome) {
@@ -229,21 +228,15 @@ export function occupancy(
 			const source = snapshot.byId.get(id)?.message;
 			if (images && signature(m) !== (bound.get(id)?.reply ?? (source && signature(source)))) {
 				const cost = releasedCost(m, source, sample, protocol(sizing.route));
-				if (cost !== undefined) {
-					released.set(m, cost);
-					return;
-				}
-				const ordinal = snapshot.ordinals?.get(id);
-				if (!source || ordinal === undefined || !geminiSignature(m, protocol(sizing.route)) ||
-					signature(assistantTail(source, ordinal, protocol(sizing.route))) !== signature(m)) return;
-				labels.set(m, sizing.count(visibleText(m)) - sizing.count(visibleText(source)));
+				if (cost !== undefined) released.set(m, cost);
+				return;
 			}
 			samples.set(m, sample);
 		});
 	}
 	bind(projection);
 	const measure = (m: MessageLike, omit: boolean) =>
-		released.get(m) ?? Math.max(0, sizing.weight(m, samples.get(m), images?.price, omit) + (labels.get(m) ?? 0));
+		released.get(m) ?? Math.max(0, sizing.weight(m, samples.get(m), images?.price, omit));
 	const weight = (m: MessageLike) => measure(m, withheld(owners.get(m) ?? ""));
 	const bodyTokens = (messages: MessageLike[]) => messages.reduce((n, m) => n + weight(m), 0);
 	// Include previously delivered labels in the effective prompt. Score a new

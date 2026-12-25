@@ -192,22 +192,137 @@ test("AnyRouter Neon CC: admit the original signed blocks before and after the f
 	assert.deepEqual(plain.messages[1].content, [
 		{ type: "thinking", thinking: "", signature: "opaque" }, text("PONG\n\n[#33]"),
 	]);
-	assert.match(JSON.stringify(plain.messages[2]), /\[#33\] follow up/);
+	assert.match(JSON.stringify(plain.messages[2]), /\[#33\] \[prev assistant: #32; trailing #33 is stale\] follow up/);
 	const call = { type: "toolCall", id: "tool_34", name: "read", arguments: { path: "unchanged" } };
 	f.add("assistant", "", { ...route, usage: { output: 36 }, stopReason: "toolUse",
 		content: [{ ...reply.content[0], thinkingSignature: "tool-sig" }, call] });
 	f.add("toolResult", "evidence", { toolName: "read", toolCallId: call.id, isError: false });
 	const next = await transmit();
 	assert.deepEqual(next.messages[1], plain.messages[1]);
+	assert.equal(next.messages[2].content[0].text, plain.messages[2].content[0].text);
 	assert.deepEqual(next.messages[3].content.at(-1), { type: "tool_use", id: call.id, name: call.name, input: call.arguments });
 	const receipt = next.messages[4].content[0];
 	assert.equal(receipt.tool_use_id, call.id);
-	assert.match(JSON.stringify(receipt), /\[#35\] \[call #34\] \[Dynamite: assistant before user #33 is #32; its trailing #33 is stale\.\] evidence/);
+	assert.match(JSON.stringify(receipt), /\[#35\] \[call #34\] evidence/);
 	f.reset();
 	assert.deepEqual(await transmit(), next);
 });
 
-test("Anthropic Messages: signed and redacted prose keep their blocks and share one later receipt", async t => {
+test("AnyRouter Neon CC: an Assistant mark cannot detach signed thinking from live parallel tools", async t => {
+	const { f, route, wire, send, append, config } = run(t, claude, "gemini-4-neon-cc-format");
+	route.provider = "AnyRouter";
+	config();
+	append(0, { same: true });
+	const assistant = f.entries[1].message;
+	assistant.content.unshift({ type: "thinking", thinking: "", thinkingSignature: "empty-but-signed" });
+	const first = assistant.content[2];
+	first.name = f.entries[3].message.toolName = "ctx_reduce";
+	first.arguments = { tags: "#1" };
+	append(1, { same: true });
+	append(2, { same: true });
+	const originals = structuredClone(f.entries);
+	const baseline = send(await wire());
+	const mark = ordinal => f.rt.reduce([{ kind: "message", ordinal }], "model", f.host);
+	assert.deepEqual(mark(2).argumentsRetained, ["#2"]);
+	assert(f.rt.flush(f.host).ok);
+	const retained = send(await wire());
+	assert.deepEqual(retained.messages[1], baseline.messages[1]);
+	assert.deepEqual(retained.messages[1].content.map(p => p.type), ["thinking", "text", "tool_use", "tool_use"]);
+	assert.equal(mark(4).accepted.length, 1);
+	assert(f.rt.flush(f.host).ok);
+	f.reset();
+	const partial = send(await wire());
+	assert.deepEqual(partial.messages[1], baseline.messages[1]);
+	assert.match(JSON.stringify(partial.messages[2]), /#4 omitted.*call #2\/1/);
+	assert.match(JSON.stringify(partial.messages[2]), /EVIDENCE_0_1/);
+	assert.equal(mark(3).accepted.length, 1);
+	assert(f.rt.flush(f.host).ok);
+	const folded = JSON.stringify(send(await wire()).messages);
+	assert.match(folded, /completed tools #2/);
+	assert.doesNotMatch(folded, /empty-but-signed|id_0_|step-0|EVIDENCE_0/);
+	assert.deepEqual(f.entries, originals);
+});
+
+test("Anthropic Messages: identical empty Thinking with and without a signature take different Reduce paths", async t => {
+	const { f, wire, send, append, config } = run(t, claude);
+	config(10_000); // Fit both controls and the protected tail before any marks apply.
+	for (let i = 0; i < 4; i++) append(i, { same: true });
+	for (const i of [1, 4]) {
+		const content = f.entries[i].message.content;
+		content.unshift({ type: "thinking", thinking: "", thinkingSignature: i === 1 ? "opaque" : "" });
+		content.splice(1, 1);
+	}
+	const before = send(await wire());
+	assert.equal(f.rt.reduce([2, 5].map(ordinal => ({ kind: "message", ordinal })), "model", f.host).accepted.length, 2);
+	assert(f.rt.flush(f.host).ok);
+	const after = send(await wire());
+	assert.deepEqual(after.messages[1], before.messages[1]);
+	assert.deepEqual(after.messages[1].content.map(p => p.type), ["thinking", "tool_use", "tool_use"]);
+	assert.deepEqual(after.messages[3].content.map(p => p.type), ["tool_use", "tool_use"]);
+	assert.deepEqual(after.messages[3], before.messages[3]);
+});
+
+test("Anthropic Messages: a failed result keeps the original signed tool turn on its native route only", async t => {
+	const { f, route, wire, send, append } = run(t, claude, "claude-sonnet-4-6");
+	append(0, { same: true });
+	const blocks = f.entries[1].message.content;
+	blocks.unshift({ type: "thinking", thinking: "work", thinkingSignature: "private-sig" });
+	blocks.splice(2, 0, { type: "thinking", thinking: "", redacted: true, thinkingSignature: "redacted-token" });
+	f.entries[2].message.isError = true;
+	append(1, { same: true });
+	append(2, { same: true });
+	const original = send(await wire()).messages[1];
+	const marks = [2, 3, 4].map(ordinal => ({ kind: "message", ordinal }));
+	assert.equal(f.rt.reduce(marks, "model", f.host).accepted.length, 3);
+	assert(f.rt.flush(f.host).ok);
+	assert.deepEqual(send(await wire()).messages[1], original);
+	const provider = route.provider;
+	route.provider = "other";
+	const foreign = send(await wire()).messages[1];
+	assert.deepEqual(foreign.content.map(p => p.type), ["tool_use", "tool_use"]);
+	route.provider = provider;
+	f.reset();
+	assert.deepEqual(send(await wire()).messages[1], original);
+});
+
+test("custom Anthropic template retains partial signed calls only for the exact API", async t => {
+	const { f, route, wire, send, append } = run(t, claude, "claude-sonnet-4-6", "opaque-custom");
+	writeConfig(f.agentDir, {
+		...f.cfg, protocolTemplates: { "opaque-custom": claude, "second-api": claude },
+		tokenProfiles: [route.api, "second-api"].map(api => ({ ...route, api, encoding: "o200k_base" })),
+	});
+	for (let i = 0; i < 3; i++) append(i, { same: true });
+	const turn = f.entries[1].message;
+	turn.content.unshift({ type: "thinking", thinking: "", thinkingSignature: "attached" });
+	turn.content[1].text = "keep ".repeat(300);
+	const baseline = send(await wire()).messages[1];
+	assert.equal(f.rt.reduce([{ kind: "message", ordinal: 2 }], "model", f.host).accepted.length, 1);
+	assert.equal(f.rt.status(f.host).queue.tokens, 0);
+	assert(f.rt.flush(f.host).ok);
+	f.reset();
+	assert.deepEqual(send(await wire()).messages[1], baseline);
+	route.api = "second-api";
+	assert.deepEqual(send(await wire()).messages[1].content.map(p => p.type), ["tool_use", "tool_use"]);
+	assert.equal(turn.api, "opaque-custom");
+});
+
+test("Anthropic Messages: a pending signed step credits its text only when the entire group can fold", async t => {
+	const { f, append } = run(t, claude, "custom-model");
+	append(0, { same: true });
+	const assistant = f.entries[1].message;
+	assistant.content.unshift({ type: "thinking", thinking: "reason", thinkingSignature: "signed" });
+	assistant.content[1].text = "note ".repeat(1300);
+	append(1, { same: true });
+	append(2, { same: true });
+	const mark = ordinal => f.rt.reduce([{ kind: "message", ordinal }], "user", f.host);
+	assert.equal(mark(2).accepted.length, 1);
+	assert.equal(f.rt.status(f.host).queue.tokens, 0);
+	assert(f.rt.flush(f.host).ok);
+	for (const ordinal of [3, 4]) mark(ordinal);
+	assert.ok(f.rt.status(f.host).queue.tokens > 2400, "result marks unlock the retained turn");
+});
+
+test("Anthropic Messages: signed and redacted prose keep their blocks and carry addresses on following user turns", async t => {
 	const { f, route, send, wire, append } = run(t, claude, "claude-sonnet-4-6");
 	const answer = (...content) => f.add("assistant", "", { ...route, usage: { output: 64 }, stopReason: "stop", content });
 	answer({ type: "thinking", thinking: "check", thinkingSignature: "sig" }, text("first"), text("last\n\n[#3]"));
@@ -218,15 +333,17 @@ test("Anthropic Messages: signed and redacted prose keep their blocks and share 
 	assert.deepEqual(plain.messages[1].content, [
 		{ type: "thinking", thinking: "check", signature: "sig" }, text("first"), text("last\n\n[#3]"),
 	]);
+	assert.match(JSON.stringify(plain.messages[2]), /\[#3\] \[prev assistant: #2; trailing #3 is stale\] more/);
 	assert.deepEqual(plain.messages[3].content, [{ type: "redacted_thinking", data: "opaque" }, text("no tag")]);
-	assert.doesNotMatch(JSON.stringify(plain.messages), /Dynamite:/);
+	assert.match(JSON.stringify(plain.messages[4]), /\[#5\] \[prev assistant: #4\] verify/);
 	f.reset();
 	append(1, { same: true });
 	const next = send(await wire());
 	for (const i of [1, 3]) assert.deepEqual(next.messages[i], plain.messages[i]);
+	for (const i of [2, 4]) assert.equal(next.messages[i].content[0].text, plain.messages[i].content[0].text);
 	const receipt = next.messages.at(-1).content;
-	assert.match(JSON.stringify(receipt[0]), /\[call #6\/2\] .*assistant before user #3 is #2; its trailing #3 is stale.*assistant before user #5 is #4/);
-	assert.doesNotMatch(JSON.stringify(receipt[1]), /Dynamite:/);
+	assert.match(JSON.stringify(receipt[0]), /\[#7\] \[call #6\/2\] /);
+	assert.doesNotMatch(JSON.stringify(receipt), /prev assistant:/);
 });
 
 test("AnyRouter Neon CC: cut strips only retired addresses on the very first shortened request", async t => {
@@ -243,7 +360,7 @@ test("AnyRouter Neon CC: cut strips only retired addresses on the very first sho
 	answer("ACTIVE", "two");
 	f.add("user", "use tools");
 	append(1, { same: true, img: true, reverse: false });
-	const duplicate = "[Dynamite: assistant before user #3 is #2; its trailing #3 is stale.]";
+	const duplicate = "[prev assistant: #2; trailing #3 is stale]";
 	f.entries.at(-2).message.content[0].text += duplicate;
 	f.rt.authorizeCut(f.host);
 	const body = await wire();
@@ -255,7 +372,7 @@ test("AnyRouter Neon CC: cut strips only retired addresses on the very first sho
 	assert(output.includes(MARKER));
 	assert.doesNotMatch(output, /OLD/);
 	assert.equal(output.split(duplicate).length - 1, 1); // Only the actual result body.
-	assert.match(output, /\[call #6\/1\] .*?\[Dynamite: assistant before user #5 is #4\.\]/);
+	assert.match(output, /\[#5\] \[prev assistant: #4\] use tools/);
 	assert(output.includes(image.data));
 	f.reset();
 	assert.deepEqual(history(send(await wire())), history(cut));
@@ -562,6 +679,36 @@ test("reasoning marks cannot erase results, unsigned or non-native replies or be
 });
 
 for (const api of apis) {
+	for (const carrier of ["user", "receipt"]) test(api + ": cut retires only the generated prose link on a retained " + carrier, async t => {
+		const { f, route, send, wire, append, config } = run(t, api);
+		config(4800);
+		const old = text("OLD" + " old".repeat(6000));
+		if (api.endsWith("responses")) old.textSignature = JSON.stringify({v:1,id:"msg_old",phase:"final_answer"});
+		f.add("assistant", "", { ...route, usage: { output: 6000 }, stopReason: "stop", content: [old] });
+		const duplicate = "[prev assistant: #2]";
+		if (carrier === "user") f.add("user", "retain " + duplicate, {content:[text("retain " + duplicate), image]});
+		append(1, { same: true, reverse: false, img: true });
+		if (carrier === "receipt") {
+			f.entries.at(-2).message.content[0].text += duplicate;
+			f.entries.at(-2).message.isError = true;
+			append(2, { same: true }); // age the source past the two-step floor
+		}
+		f.rt.authorizeCut(f.host);
+		const body = await wire();
+		const original = structuredClone(body);
+		assert.equal(JSON.stringify(body).split(duplicate).length, 3);
+		const cut = send(body);
+		assert.deepEqual(body, original);
+		const output = JSON.stringify(cut);
+		assert(output.includes(MARKER));
+		assert.doesNotMatch(output, /OLD/);
+		assert(output.includes("EVIDENCE_1_1"));
+		assert(output.includes(image.data));
+		assert.equal(output.split(duplicate).length, 2);
+		f.reset();
+		assert.deepEqual(history(send(await wire())), history(cut));
+	});
+
 	test(api + ": reduced parallel calls reach the SDK without invented assistant prose", async (t) => {
 		const { f, append, wire, send } = run(t, api);
 		append(0, { same: true });
@@ -598,13 +745,13 @@ for (const api of apis) {
 		const output = JSON.stringify(history(send(body)));
 		assert(output.includes("[#3] [call #2/2]"));
 		assert(output.includes("[#4] [call #2/1]"));
-		assert(!output.includes("[#2] ") && !output.includes("[#99]"));
-		assert(output.includes("Progress") && output.includes("Finished") && output.includes("[#5]"));
+		assert(!output.includes("[#2] "));
+		assert(output.includes("Progress") && output.includes("Finished") && output.includes("[#6] [prev assistant: #5; trailing #99 is stale] continue"));
 		if (api === responses || api === codex) {
 			const items = body.input.filter((x) => x.role === "assistant");
 			assert.deepEqual(
 				items.map((x) => [x.phase, x.content[0].text]),
-				[["commentary", "Progress"], ["final_answer", "Finished\n\n[#5]"]],
+				[["commentary", "Progress"], ["final_answer", "Finished\n\n[#99]"]],
 			);
 		}
 		assert.deepEqual(f.entries, before);
