@@ -15,9 +15,11 @@
 import { isDeepStrictEqual } from "node:util";
 import {
 	assistantSlot,
-	assistantTail,
 	blankVisibleText,
+	carrierHeader,
+	type CarrierSlot,
 	type EntryLike,
+	hasPseudoNoteTail,
 	markedText,
 	type MessageLike,
 	type ProseAddress,
@@ -60,11 +62,9 @@ export type ProjectionState = {
 	callMarks?: readonly Exclude<ReduceTargetRecord, { kind: "reasoning" | "write" }>[];
 	reducedReasoning?: ReadonlySet<string>;
 	selective?: FeedbackModel;
-	signedProse?: {
-		route: FeedbackModel;
-		delivered: ReadonlyMap<string, string>;
-		frozen: ReadonlyMap<string, unknown>;
-	};
+	knownWriteIds?: ReadonlySet<string>;
+	delivered?: ReadonlyMap<string, string>;
+	frozen?: ReadonlyMap<string, unknown>;
 };
 
 export type VisibleEntry = {
@@ -99,6 +99,8 @@ export type ProjectionOutcome = {
 	messages: MessageLike[];
 	/** Request-local offsets after substitution. Used only for single-message tool hints. */
 	toolSlots: Map<string, ToolSlot>;
+	/** Non-toolResult carriers carrying preceding prose assistant addresses. */
+	carrierSlots: Map<string, CarrierSlot>;
 	/** Blocks actually substituted into this request. */
 	appliedBlockIds: number[];
 	/** Blocks held back, with the reason. */
@@ -299,18 +301,12 @@ export function selectAppliedBlocks(
 	return { applied, pending };
 }
 
-export type LegacyDisplay = {
-	/** Pre-slot tags through the last old on-path admission. */
-	legacyTags?: ReadonlySet<string>;
-	/** Previously admitted call reductions that carried an Assistant text marker. */
-	legacyCallMarkers?: ReadonlySet<string>;
-};
-
 /**
  * Projects the request. When alignment fails the incoming messages are returned
  * unchanged and `aligned` is false: a mis-aligned request must not be rewritten.
  */
-export function project(input: LegacyDisplay & {
+export function project(input: {
+	switched?: boolean;
 	messages: MessageLike[];
 	visible: VisibleEntry[];
 	/** Messages used only to align context-hook entries that are not model-visible. */
@@ -355,10 +351,12 @@ export function project(input: LegacyDisplay & {
 		})),
 	);
 	const toolSlots: ProjectionOutcome["toolSlots"] = new Map();
+	const carrierSlots: ProjectionOutcome["carrierSlots"] = new Map();
 	if (!alignment.ok) {
 		return {
 			messages,
 			toolSlots,
+			carrierSlots,
 			owners: [],
 			appliedBlockIds: [],
 			pendingBlocks: pending,
@@ -389,7 +387,6 @@ export function project(input: LegacyDisplay & {
 			if (blockByEntry.has(initiator.entryId) || cut.has(initiator.entryId)) continue;
 			for (const [offset, position] of order.entries()) {
 				const result = visible[start + 1 + offset];
-				if (input.legacyTags?.has(result.entryId)) continue;
 				links.set(result.entryId, "#" + initiator.ordinal + (calls.length > 1 ? "/" + (position + 1) : ""));
 			}
 		}
@@ -424,13 +421,19 @@ export function project(input: LegacyDisplay & {
 		}
 	}
 
-	// Insert after the original exchange, even if a later fold omits its
-	// anchor. Tool slot offsets then refer to their final positions.
-	const signed = state.signedProse;
 	// Derive pending addresses from the retained branch on every projection.
 	// Frozen carriers are replayed by identity, even if a later call reuses an ID.
 	const addressed = new Map<string, ProseAddress[]>();
 	let pendingAddresses: ProseAddress[] = [];
+	const addressesFor = (id: string, canAttach: boolean) => {
+		const replay = addressed.get(id) ?? [];
+		if (!canAttach || !pendingAddresses.length) return replay;
+		const fresh = pendingAddresses;
+		pendingAddresses = [];
+		return replay.length ? [...replay, ...fresh].sort((a, b) => a.ordinal - b.ordinal) : fresh;
+	};
+	// Insert after the original exchange even when a later fold hides its anchor.
+	// A note never carries an address for another message.
 	const notes = new Map<string, Delivered[]>();
 	for (const note of state.notes ?? []) {
 		const list = notes.get(note.after) ?? [];
@@ -530,12 +533,10 @@ export function project(input: LegacyDisplay & {
 			// text equality alone says nothing about other parts or signatures.
 			// A retained native call may still require its original reasoning.
 			// A whole group fold earlier in this loop removes both together.
-			const blank = blankVisibleText(message, omittedMarker, input.legacyCallMarkers?.has(entryId));
+			const blank = blankVisibleText(message, omittedMarker);
 			if (signedGptStep(message) && Array.isArray(message.content) &&
 				!(state.selective && native(message, state.selective) && state.reducedReasoning?.has(entryId))) {
-				const paired = message.content.filter(p => p.type === "thinking" || p.type === "toolCall");
-				const marker = Array.isArray(blank.content) ? blank.content.filter(p => p.type === "text") : [];
-				blank.content = [...marker, ...paired];
+				blank.content = message.content.filter(p => p.type === "thinking" || p.type === "toolCall");
 			}
 			out.push(blank);
 			continue;
@@ -546,49 +547,45 @@ export function project(input: LegacyDisplay & {
 				message = { ...message, content: message.content.filter(p => p.type !== "thinking") };
 			else message = releaseReasoning(message);
 		}
-		if (signed && native(message, signed.route) && Array.isArray(message.content) &&
-			message.content.some(p => p.type === "thinking" && typeof p.thinkingSignature === "string" && p.thinkingSignature.trim())) {
-			// Assume strict affix checks on Anthropic Messages: even an empty
-			// signed thinking block can bind the text. Skip both prefix and tail.
+		if (message.role === "assistant") {
+			// Zero synthetic mutation on assistant messages: keep model prose byte-exact
+			// and carry its ordinal address on the next persistent non-assistant header.
 			out.push(message);
 			const prose = assistantSlot(message);
-			if (!prose || prose.selfTag === String(ordinal) ||
-				message.stopReason === "aborted" || message.stopReason === "error") continue;
-			const nextId = alignment.perIndex[index + 1];
-			const next = nextId ? visibleById.get(nextId) : undefined;
-			const address: ProseAddress = { source: entryId, ordinal, wrong: prose.selfTag };
-			if (next?.ordinal && next.messages[0]?.role === "user" &&
-				!blockByEntry.has(next.entryId) && !state.reducedEntries.has(next.entryId))
-				address.before = { id: next.entryId, ordinal: next.ordinal };
-			const carrier = signed.delivered.get(entryId);
+			if (!prose || message.stopReason === "aborted" || message.stopReason === "error") continue;
+			const address: ProseAddress = {
+				source: entryId, ordinal,
+				wrong: prose.selfTag !== String(ordinal) ? prose.selfTag : undefined,
+				pseudoNote: hasPseudoNoteTail(prose.text, state.knownWriteIds),
+			};
+			const carrier = state.delivered?.get(entryId);
 			if (carrier) {
 				const list = addressed.get(carrier) ?? [];
 				list.push(address);
 				addressed.set(carrier, list);
-			} else pendingAddresses.push(address);
-			continue;
-		}
-		if (message.role === "assistant" && !input.legacyTags?.has(entryId)) {
-			const displayed = assistantTail(message, ordinal);
-			if (displayed !== message) tagged++;
-			out.push(displayed);
+			} else {
+				pendingAddresses.push(address);
+			}
 			continue;
 		}
 		let marker = `[#${ordinal}]${link} `;
 		if (message.role === "toolResult") {
 			const slot: ToolSlot = { index: out.length, ordinal, source: message, ...(call ? { call } : {}) };
-			const addresses = addressed.get(entryId) ?? [];
-			if (call && pendingAddresses.length && !signed?.frozen.has(entryId)) {
-				addresses.push(...pendingAddresses);
-				pendingAddresses = [];
-			}
+			const addresses = addressesFor(entryId, !!call && (input.switched || !state.frozen?.has(entryId)));
 			if (addresses.length) {
 				slot.addresses = addresses;
 				marker = toolHeader(slot, call ? `[call ${call}]` : undefined);
 			}
 			toolSlots.set(entryId, slot);
+		} else if (message.role === "user" || message.role === "custom") {
+			const addresses = addressesFor(entryId, true);
+			if (addresses.length) {
+				const slot: CarrierSlot = { ordinal, addresses };
+				carrierSlots.set(entryId, slot);
+				marker = carrierHeader(slot);
+			}
 		}
-		if (markedText(message).startsWith(marker)) {
+		if (!carrierSlots.has(entryId) && markedText(message).startsWith(marker)) {
 			out.push(message);
 			tagged += 1;
 			continue;
@@ -602,6 +599,7 @@ export function project(input: LegacyDisplay & {
 		messages: out,
 		owners: owners.slice(0, out.length),
 		toolSlots,
+		carrierSlots,
 		appliedBlockIds: applied.map((block) => block.blockId),
 		pendingBlocks: pending,
 		omittedEntries,

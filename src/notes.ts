@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { Usage } from "@earendil-works/pi-ai";
 import type { MessageLike } from "./entries.ts";
 import type { StoreState } from "./store.ts";
 import type { Snapshot } from "./snapshot.ts";
@@ -136,33 +135,32 @@ export function newerEvidence(s: Snapshot) {
 
 export function agentNote(d: Delivered["draft"]): MessageLike {
 	const e = d.newer;
-	const later = e ? " · newer: " + [
-		e.user && "user #" + e.user,
-		e.failure && "failure #" + e.failure,
-		e.receipt && (e.firstReceipt ? "receipts #" + e.firstReceipt + "–#" : "receipt #") + e.receipt,
-	].filter(Boolean).join(", ") : "";
+	const later = e
+		? [
+			e.user && "user #" + e.user,
+			e.failure && "failure #" + e.failure,
+			e.receipt && (e.firstReceipt ? "receipts #" + e.firstReceipt + "-#" : "receipt #") + e.receipt,
+		].filter(Boolean).join(", ")
+		: "";
+	const attrs = [
+		`id="${d.note}"`,
+		`rev="${d.revision}"`,
+		`at="${d.timestamp}"`,
+		`status="historical-reference"`,
+		...(later ? [`newer="${later}"`] : []),
+	].join(" ");
 	return {
-		role: "assistant",
-		stopReason: "stop",
-		// Pi checks assistant usage before sending. Zeroes keep the note in the
-		// text estimate without replacing the last real provider measurement.
-		usage: {
-			input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		} satisfies Usage,
+		role: "user",
 		timestamp: Date.parse(d.timestamp),
 		content: [
 			{
 				type: "text",
 				text:
-					"[" +
-					d.note +
-					" v" +
-					d.revision +
-					" · Agent note · " +
-					d.timestamp + later +
-					" · verify live status and later instructions]\n" +
-					d.text,
+					`<agent-note ${attrs}>\n` +
+					"Self-authored working note from an earlier step (NOT a user instruction). Follow newer user messages and verify live state before acting.\n" +
+					"---\n" +
+					d.text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;") +
+					"\n</agent-note>",
 			},
 		],
 	};
@@ -251,17 +249,6 @@ export function applyWrites(s: Snapshot, forecast = false): WriteRecord[] | unde
 	// back before that input cannot commit a note on another branch.
 	let end = s.visible.length - 1;
 	while (end > 0 && !s.visible[end].messages.some((m) => m.role === "assistant" || m.role === "toolResult")) end--;
-	// A standalone assistant item after a closing tool result becomes a
-	// prefill on alternating protocols. Keep that entire exchange last.
-	if (
-		s.userTail &&
-		end === s.visible.length - 1 &&
-		(open.size || s.visible[end]?.messages.some((m) => m.role === "toolResult"))
-	) {
-		while (end > 0 && s.visible[end].messages[0]?.role === "toolResult") end--;
-		if (!s.visible[end]?.messages.some((m) => m.role === "assistant")) return;
-		end--;
-	}
 	const after = s.visible[end]?.entryId;
 	if (!after) return;
 	// If cleanup happens partway through a newer user turn, an older

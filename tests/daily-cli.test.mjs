@@ -49,9 +49,9 @@ async function setup(t, api, actions, native = false, tour = [], syntheticUsage 
 				layout: body.contents ? "contents" : body.input ? "input" : body.messages ? "messages" : undefined,
 				readResults: history.split("SOURCE_572").length - 1,
 				lastRole: (body.input ?? body.messages ?? body.contents ?? []).at(-1)?.role,
-				latestAfterNote: history.lastIndexOf("LOCAL_ONLY_572") > history.lastIndexOf(" · Agent note · "),
-				notes: (history.match(/ · Agent note · /g) ?? []).length,
-				noteRole: (body.input ?? body.messages ?? body.contents ?? []).find?.(m => JSON.stringify(m.content ?? m.parts ?? "").includes(" · Agent note · "))?.role,
+				latestAfterNote: history.lastIndexOf("LOCAL_ONLY_572") > history.lastIndexOf("<agent-note "),
+				notes: (history.match(/<agent-note /g) ?? []).length,
+				noteRole: (body.input ?? body.messages ?? body.contents ?? []).find?.(m => JSON.stringify(m.content ?? m.parts ?? "").includes("<agent-note "))?.role,
 				folded: history.includes("completed tools #2"),
 				handoffFolded: history.includes("completed tools #6:"),
 				phase: history.includes("[Compaction:1]"),
@@ -1181,7 +1181,7 @@ for (const api of [responses, chat, "openai-codex-responses", "anthropic-message
 		await next.prompt("continue");
 		assert.equal(f.rows.length,n+1,JSON.stringify(next.notices));
 		assert.equal(f.rows[n].notes,1);
-		assert.equal(f.rows[n].noteRole,api === "google-generative-ai" ? "model" : "assistant");
+		assert.equal(f.rows[n].noteRole, "user");
 		assert(f.rows[n].folded);
 		await next.close();
 	}
@@ -1215,7 +1215,7 @@ for (const api of [responses, chat, "openai-codex-responses", "anthropic-message
 }
 
 for (const api of ["anthropic-messages", "google-generative-ai"]) {
-	test(api + ": a mid-turn automatic Write leaves tool results at the end rather than generating a prefill", async t => {
+	test(api + ": a mid-turn automatic Write keeps the user-side ending without an Assistant prefill", async t => {
 		const f = await setup(t, api, [read, undefined, ["ctx_write",{text:"Check the receipt"}], undefined,
 			["ctx_reduce", {tags:"#2-3"}], undefined, undefined]);
 		writeFileSync(join(f.cwd, "source.txt"), "SOURCE_572 ".repeat(2400));
@@ -1225,6 +1225,7 @@ for (const api of ["anthropic-messages", "google-generative-ai"]) {
 		await pi.prompt("Prepare");
 		await pi.prompt("mark");
 		assert.equal(f.rows[5]?.notes, 1, JSON.stringify(pi.notices));
+		assert.equal(f.rows[5].noteRole, "user");
 		assert.equal(f.rows[5].lastRole, "user");
 		await pi.prompt("continue");
 		assert.equal(f.rows[6].notes, 1);
