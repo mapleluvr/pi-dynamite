@@ -15,13 +15,10 @@ export function native(m: MessageLike, route: FeedbackModel) {
 
 /** A signed Thinking block can bind the entire native Assistant turn,
  * including commentary and every parallel tool call. Empty text is valid. */
-export function signedAnthropic(m: MessageLike, route: FeedbackModel) {
-	return route.api === anthropic && native(m, route) && Array.isArray(m.content) &&
-		m.content.some(p => p.type === "thinking" && typeof p.thinkingSignature === "string" && p.thinkingSignature.trim());
-}
-
 export function signedAnthropicCall(m: MessageLike, route: FeedbackModel) {
-	return signedAnthropic(m, route) && Array.isArray(m.content) && m.content.some(p => p.type === "toolCall");
+	return route.api === anthropic && native(m, route) && Array.isArray(m.content) &&
+		m.content.some(p => p.type === "toolCall") &&
+		m.content.some(p => p.type === "thinking" && typeof p.thinkingSignature === "string" && p.thinkingSignature.trim());
 }
 
 export function gptResponses(route: FeedbackModel) {

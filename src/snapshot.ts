@@ -55,10 +55,8 @@ import { agentNote, applyWrites, present } from "./notes.ts";
 import { native, signedAnthropicCall, signedGptStep } from "./reasoning.ts";
 
 export type Snapshot = {
-	/** Keep a final tool-result turn in the user position on alternating protocols. */
-	userTail?: boolean;
+	route?: ProjectionState["route"];
 	selective?: ProjectionState["selective"];
-	signedProse?: ProjectionState["signedProse"];
 	identity: SessionIdentity;
 	path: string;
 	byId: Map<string, EntryLike>;
@@ -282,10 +280,16 @@ function appliedEntryIds(snapshot: Snapshot): Set<string> {
 }
 
 export function projectionState(snapshot: Snapshot): ProjectionState {
+	const knownWriteIds = new Set<string>();
+	for (const id of snapshot.state.notes.delivered.keys()) knownWriteIds.add(id);
+	for (const id of snapshot.state.notes.queued.keys()) knownWriteIds.add(id);
 	return {
 		notes: present(snapshot.state),
+		route: snapshot.route,
 		selective: snapshot.selective,
-		signedProse: snapshot.signedProse,
+		delivered: snapshot.state.addresses,
+		frozen: snapshot.state.prefix,
+		...(knownWriteIds.size ? { knownWriteIds } : {}),
 		cut: snapshot.state.cut,
 		committedBlocks: projectionBlocks(committedBlocks(snapshot)),
 		reducedBlocks: appliedBlockIds(snapshot),
@@ -351,7 +355,7 @@ function queueWeights(s: Snapshot, covered: ReadonlySet<string>) {
 		weights.set(entryId, retained);
 	}
 	const marks = wholeMarks(s.state);
-	if (s.signedProse && marks.pending.length) {
+	if (s.route && marks.pending.length) {
 		// The shared estimator treats commentary as separately removable.
 		// Keep a signed turn's entire weight together until a proven fold.
 		const all = [...marks.applied, ...marks.pending];
@@ -360,8 +364,7 @@ function queueWeights(s: Snapshot, covered: ReadonlySet<string>) {
 		for (const { entryId, messages } of s.visible) {
 			if (!marked.has(entryId)) continue;
 			const m = messages[0];
-			if (!signedAnthropicCall(m, s.signedProse.route) ||
-				!Array.isArray(m.content) || !m.content.some(p => p.type === "text" && p.text)) continue;
+			if (!signedAnthropicCall(m, s.route)) continue;
 			held.set(entryId, weights.get(entryId) ?? 0);
 			weights.set(entryId, 0);
 		}

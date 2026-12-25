@@ -82,7 +82,8 @@ export async function browseHistory(ctx: ExtensionCommandContext, runtime: Dynam
 					}
 					if ("failures" in row) {
 						lines.push("Sources #" + row.first + "–" + row.last + " · " + row.sourceCount + " entries" +
-							" · " + row.failures + " failed result(s) · " + row.preservedUsers + " user entries kept");
+							" · " + row.failures + " failed result(s) · " + row.preservedUsers + " user entries kept" +
+							(row.preservedCustom ? " · " + row.preservedCustom + " collaboration entries kept" : ""));
 					}
 					if ("archive" in row && row.archive) {
 						const a = row.archive;
