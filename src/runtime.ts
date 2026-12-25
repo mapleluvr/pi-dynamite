@@ -1750,6 +1750,7 @@ export class DynamiteRuntime {
 			toContextMessages: view.toContextMessages,
 			protectedTail: config.protectedTail,
 		});
+		snapshot.route = this.sizing.route;
 		if (this.sizing.replay === "selective") snapshot.selective = view.feedbackModel;
 		return snapshot;
 	}

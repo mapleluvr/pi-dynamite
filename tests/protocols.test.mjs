@@ -207,6 +207,99 @@ test("AnyRouter Neon CC: admit the original signed blocks before and after the f
 	assert.deepEqual(await transmit(), next);
 });
 
+test("AnyRouter Neon CC: an Assistant mark cannot detach signed thinking from live parallel tools", async t => {
+	const { f, route, wire, send, append, config } = run(t, claude, "gemini-4-neon-cc-format");
+	route.provider = "AnyRouter";
+	config();
+	append(0, { same: true });
+	const assistant = f.entries[1].message;
+	assistant.content.unshift({ type: "thinking", thinking: "", thinkingSignature: "empty-but-signed" });
+	const first = assistant.content[2];
+	first.name = f.entries[3].message.toolName = "ctx_reduce";
+	first.arguments = { tags: "#1" };
+	append(1, { same: true });
+	append(2, { same: true });
+	const originals = structuredClone(f.entries);
+	const baseline = send(await wire());
+	const mark = ordinal => f.rt.reduce([{ kind: "message", ordinal }], "model", f.host);
+	assert.deepEqual(mark(2).argumentsRetained, ["#2"]);
+	assert(f.rt.flush(f.host).ok);
+	const retained = send(await wire());
+	assert.deepEqual(retained.messages[1], baseline.messages[1]);
+	assert.deepEqual(retained.messages[1].content.map(p => p.type), ["thinking", "text", "tool_use", "tool_use"]);
+	assert.equal(mark(4).accepted.length, 1);
+	assert(f.rt.flush(f.host).ok);
+	f.reset();
+	const partial = send(await wire());
+	assert.deepEqual(partial.messages[1], baseline.messages[1]);
+	assert.match(JSON.stringify(partial.messages[2]), /#4 omitted.*call #2\/1/);
+	assert.match(JSON.stringify(partial.messages[2]), /EVIDENCE_0_1/);
+	assert.equal(mark(3).accepted.length, 1);
+	assert(f.rt.flush(f.host).ok);
+	const folded = JSON.stringify(send(await wire()).messages);
+	assert.match(folded, /completed tools #2/);
+	assert.doesNotMatch(folded, /empty-but-signed|id_0_|step-0|EVIDENCE_0/);
+	assert.deepEqual(f.entries, originals);
+});
+
+test("Anthropic Messages: identical empty Thinking with and without a signature take different Reduce paths", async t => {
+	const { f, wire, send, append, config } = run(t, claude);
+	config(10_000); // Fit both controls and the protected tail before any marks apply.
+	for (let i = 0; i < 4; i++) append(i, { same: true });
+	for (const i of [1, 4]) {
+		const content = f.entries[i].message.content;
+		content.unshift({ type: "thinking", thinking: "", thinkingSignature: i === 1 ? "opaque" : "" });
+		content.splice(1, 1);
+	}
+	const before = send(await wire());
+	assert.equal(f.rt.reduce([2, 5].map(ordinal => ({ kind: "message", ordinal })), "model", f.host).accepted.length, 2);
+	assert(f.rt.flush(f.host).ok);
+	const after = send(await wire());
+	assert.deepEqual(after.messages[1], before.messages[1]);
+	assert.deepEqual(after.messages[1].content.map(p => p.type), ["thinking", "tool_use", "tool_use"]);
+	assert.deepEqual(after.messages[3].content.map(p => p.type), ["tool_use", "tool_use"]);
+	assert.deepEqual(after.messages[3], before.messages[3]);
+});
+
+test("Anthropic Messages: a failed result keeps the original signed tool turn on its native route only", async t => {
+	const { f, route, wire, send, append } = run(t, claude, "claude-sonnet-4-6");
+	append(0, { same: true });
+	const blocks = f.entries[1].message.content;
+	blocks.unshift({ type: "thinking", thinking: "work", thinkingSignature: "private-sig" });
+	blocks.splice(2, 0, { type: "thinking", thinking: "", redacted: true, thinkingSignature: "redacted-token" });
+	f.entries[2].message.isError = true;
+	append(1, { same: true });
+	append(2, { same: true });
+	const original = send(await wire()).messages[1];
+	const marks = [2, 3, 4].map(ordinal => ({ kind: "message", ordinal }));
+	assert.equal(f.rt.reduce(marks, "model", f.host).accepted.length, 3);
+	assert(f.rt.flush(f.host).ok);
+	assert.deepEqual(send(await wire()).messages[1], original);
+	const provider = route.provider;
+	route.provider = "other";
+	const foreign = send(await wire()).messages[1];
+	assert.deepEqual(foreign.content.map(p => p.type), ["tool_use", "tool_use"]);
+	route.provider = provider;
+	f.reset();
+	assert.deepEqual(send(await wire()).messages[1], original);
+});
+
+test("Anthropic Messages: a pending signed step credits its text only when the entire group can fold", async t => {
+	const { f, append } = run(t, claude, "custom-model");
+	append(0, { same: true });
+	const assistant = f.entries[1].message;
+	assistant.content.unshift({ type: "thinking", thinking: "reason", thinkingSignature: "signed" });
+	assistant.content[1].text = "note ".repeat(1300);
+	append(1, { same: true });
+	append(2, { same: true });
+	const mark = ordinal => f.rt.reduce([{ kind: "message", ordinal }], "user", f.host);
+	assert.equal(mark(2).accepted.length, 1);
+	assert.equal(f.rt.status(f.host).queue.tokens, 0);
+	assert(f.rt.flush(f.host).ok);
+	for (const ordinal of [3, 4]) mark(ordinal);
+	assert.ok(f.rt.status(f.host).queue.tokens > 2400, "result marks unlock the retained turn");
+});
+
 test("Anthropic Messages: signed and redacted prose keep their blocks and carry addresses on following user turns", async t => {
 	const { f, route, send, wire, append } = run(t, claude, "claude-sonnet-4-6");
 	const answer = (...content) => f.add("assistant", "", { ...route, usage: { output: 64 }, stopReason: "stop", content });

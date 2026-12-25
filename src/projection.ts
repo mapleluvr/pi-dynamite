@@ -31,7 +31,7 @@ import {
 import { spentCallRanges, toolGroups, type SpentCallRange } from "./vendor/step-feedback.js";
 import type { ReduceTargetRecord } from "./store.ts";
 import { releaseReasoning } from "./google-reasoning.ts";
-import { native, signedGptStep, truncatedReasoning } from "./reasoning.ts";
+import { native, signedAnthropicCall, signedGptStep, truncatedReasoning } from "./reasoning.ts";
 import type { FeedbackModel } from "./feedback.ts";
 import { intersectsProtected } from "./protected-tail.ts";
 import { agentNote, type Delivered } from "./notes.ts";
@@ -61,6 +61,7 @@ export type ProjectionState = {
 	/** Proofs are recorded with new marks or derived from original Session entries. */
 	callMarks?: readonly Exclude<ReduceTargetRecord, { kind: "reasoning" | "write" }>[];
 	reducedReasoning?: ReadonlySet<string>;
+	route?: FeedbackModel;
 	selective?: FeedbackModel;
 	knownWriteIds?: ReadonlySet<string>;
 	delivered?: ReadonlyMap<string, string>;
@@ -105,7 +106,7 @@ export type ProjectionOutcome = {
 	appliedBlockIds: number[];
 	/** Blocks held back, with the reason. */
 	pendingBlocks: { blockId: number; reason: PendingBlockReason }[];
-	/** Entries blanked in this request. */
+	/** Applied whole-entry marks, including turns still retained by the protocol. */
 	omittedEntries: string[];
 	/** Original ordinals of incomplete, empty turns excluded from replay only. */
 	skippedReasoning?: number[];
@@ -528,6 +529,12 @@ export function project(input: {
 		const link = call ? ` [call ${call}]` : "";
 		if (state.reducedEntries.has(entryId)) {
 			omittedEntries.push(entryId);
+			// The complete group may have folded above. A surviving signed call
+			// still needs the exact turn, even for marks applied before upgrade.
+			if (state.route && signedAnthropicCall(message, state.route)) {
+				out.push(message);
+				continue;
+			}
 			const omittedMarker = `[#${ordinal} omitted]${link}`;
 			// Real commentary can equal the marker. Always reduce from the source;
 			// text equality alone says nothing about other parts or signatures.

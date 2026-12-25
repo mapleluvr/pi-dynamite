@@ -34,7 +34,7 @@ import {
 	type VisibleEntry,
 } from "./projection.ts";
 import { estimateMessageTokens } from "./tokenizer.ts";
-import { planReduction, queueTokenWeights } from "./vendor/step-feedback.js";
+import { planReduction, queueTokenWeights, spentCallRanges } from "./vendor/step-feedback.js";
 import { type QueueItemState, surveyQueue } from "./queue.ts";
 import {
 	type BlockRecord,
@@ -52,9 +52,10 @@ import type { StoreRecord } from "./store.ts";
 import { pairProjection, wholeMarks } from "./reduction.ts";
 import { releaseReasoning } from "./google-reasoning.ts";
 import { agentNote, applyWrites, present } from "./notes.ts";
-import { native, signedGptStep } from "./reasoning.ts";
+import { native, signedAnthropicCall, signedGptStep } from "./reasoning.ts";
 
 export type Snapshot = {
+	route?: ProjectionState["route"];
 	selective?: ProjectionState["selective"];
 	identity: SessionIdentity;
 	path: string;
@@ -284,6 +285,7 @@ export function projectionState(snapshot: Snapshot): ProjectionState {
 	for (const id of snapshot.state.notes.queued.keys()) knownWriteIds.add(id);
 	return {
 		notes: present(snapshot.state),
+		route: snapshot.route,
 		selective: snapshot.selective,
 		delivered: snapshot.state.addresses,
 		frozen: snapshot.state.prefix,
@@ -352,8 +354,32 @@ function queueWeights(s: Snapshot, covered: ReadonlySet<string>) {
 		reasoningByEntry.set(entryId, Math.max(0, (weights.get(entryId) ?? 0) - retained));
 		weights.set(entryId, retained);
 	}
+	const marks = wholeMarks(s.state);
+	if (s.route && marks.pending.length) {
+		// The shared estimator treats commentary as separately removable.
+		// Keep a signed turn's entire weight together until a proven fold.
+		const all = [...marks.applied, ...marks.pending];
+		const marked = new Set(all.flatMap(t => t.kind === "message" ? [t.entryId] : []));
+		const held = new Map<string, number>();
+		for (const { entryId, messages } of s.visible) {
+			if (!marked.has(entryId)) continue;
+			const m = messages[0];
+			if (!signedAnthropicCall(m, s.route)) continue;
+			held.set(entryId, weights.get(entryId) ?? 0);
+			weights.set(entryId, 0);
+		}
+		if (held.size) {
+			const pending = new Set(marks.pending.flatMap(t => t.kind === "message" ? [t.entryId] : []));
+			for (const { sourceEntryIds: ids } of spentCallRanges(s.alignmentEntries, all, s.protectedIds, covered)) {
+				const credit = held.get(ids[0]);
+				if (!credit) continue;
+				const target = ids.find(id => pending.has(id));
+				if (target) weights.set(target, (weights.get(target) ?? 0) + credit);
+			}
+		}
+	}
 	return {
-		tokensByEntry: queueTokenWeights(s.alignmentEntries, wholeMarks(s.state), s.protectedIds, covered, weights),
+		tokensByEntry: queueTokenWeights(s.alignmentEntries, marks, s.protectedIds, covered, weights),
 		reasoningByEntry,
 	};
 }

@@ -141,6 +141,8 @@ return JSON.parse(await tools.ctx_write({
 
 **Finding a reply.** Dynamite leaves Assistant prose intact. In `[#33] [prev assistant: #32; trailing #33 is stale] continue`, #32 is the previous reply and #33 is the new user input. The same convention applies to signed replies. A separate `<agent-note>` on the user side is historical Agent memory. Check the original user instructions and current status before acting on it. [When addresses appear](docs/ctx-runtime-model.md#2-request-projection).
 
+**Signed Anthropic tool turns.** While a native tool call survives a reduction, its signed Assistant turn stays intact, even when Thinking looks empty. Mark the Assistant and all paired results once the entire group is spent.
+
 **Keep the call and its result.** On Gemini 3/4 via `google-generative-ai`, if a result shows `[call #44/2]`, use `/ctx-reduce Reasoning:44` or `ctx_reduce({"tags":"Reasoning:44"})` once that step’s reasoning is spent. This removes the Thinking summary and replaces the original signatures for the entire Assistant step, including parallel calls. Commentary, arguments and results stay in place. Use `#44` only when the commentary can go too. [Projection and protocol scope](docs/ctx-runtime-model.md#signed-gemini-tool-steps).
 
 **Codemode upgrade.** `ctx_search` and `ctx_expand` now return objects inside Codemode. Replace `JSON.parse(await tools.ctx_expand(args))` with `await tools.ctx_expand(args)` and update search the same way. Direct tool text stays JSON. Use `const r = await tools.ctx_expand({view:"status", tokenLimit:400})` to check the issuing request or a refreshed forecast. Use `view:"preview"` for the live plan. Agent notes point to newer user instructions, failures and receipts observed before delivery.
