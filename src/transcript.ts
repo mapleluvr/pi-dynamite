@@ -1,3 +1,4 @@
+import { protocol } from "./protocol.ts";
 import { carrierHeader, toolHeader, type CarrierSlot, type MessageLike, type ToolSlot } from "./entries.ts";
 import type { ProjectionOutcome } from "./projection.ts";
 import type { Snapshot } from "./snapshot.ts";
@@ -55,15 +56,15 @@ export function hasGoogleId(id: string) {
 // The target renderer rewrites foreign IDs only. A pipe may be an item
 // separator, part of a normalized string, or part of a hashed ID.
 function wireId(id: string, route: FeedbackModel, native: boolean): string | undefined {
-	if (route.api === google && !hasGoogleId(route.model)) return undefined;
-	if (responses(route.api)) {
+	if (protocol(route) === google && !hasGoogleId(route.model)) return undefined;
+	if (responses(protocol(route))) {
 		const head = id.split("|")[0];
 		if (native) return head;
 		const part = ["openai", "opencode", "openai-codex"].includes(route.provider) ? head : id;
 		return trimID(part).slice(0, 64).replace(/_+$/, "");
 	}
 	if (native) return id;
-	if (route.api !== chat) return trimID(id).slice(0, 64);
+	if (protocol(route) !== chat) return trimID(id).slice(0, 64);
 	const i = id.indexOf("|");
 	if (i < 0) return route.provider === "openai" ? id.slice(0, 40) : id;
 	const call = trimID(id.slice(0, i)),
@@ -122,15 +123,15 @@ const host = (m: Item) =>
 /** A conversion can collapse two distinct IDs. Detect ambiguity even without a cut.
  * Older Gemini routes omit IDs; never infer receipt order from equal tool names. */
 export function checkPairs(parts: Part[], route: FeedbackModel, source?: ProjectionOutcome) {
-	const anonymous = route.api === google && !hasGoogleId(route.model);
+	const anonymous = protocol(route) === google && !hasGoogleId(route.model);
 	const pending = new Map<string, Call>();
 	let serial = 0,
 		returned = 0;
 	for (const { wire: m } of parts) {
 		if (host(m)) continue;
-		const cs = calls(m, route.api),
-			rs = receipts(m, route.api);
-		if (cs.length && pending.size && (!responses(route.api) || returned)) throw Error("Interrupted call group");
+		const cs = calls(m, protocol(route)),
+			rs = receipts(m, protocol(route));
+		if (cs.length && pending.size && (!responses(protocol(route)) || returned)) throw Error("Interrupted call group");
 		for (const c of cs) {
 			const key = anonymous ? String(serial++) : c.id;
 			if (typeof key !== "string" || !key || pending.has(key) || (anonymous && c.id !== undefined))
@@ -155,7 +156,7 @@ export function checkPairs(parts: Part[], route: FeedbackModel, source?: Project
 			// A Responses assistant may emit reasoning or visible text *after*
 			// a call. No new input is allowed before its receipts.
 			const trailer =
-				responses(route.api) &&
+				responses(protocol(route)) &&
 				!returned &&
 				(m.type === "reasoning" || (m.type === "message" && m.role === "assistant"));
 			if (!trailer && !(anonymous && returned && imageTurn(m, google))) throw Error("Interrupted tool pair");
@@ -182,7 +183,7 @@ function verifyCall(c: Call | undefined, part: Item, id: string | undefined, rou
 		!c ||
 		typeof c.name !== "string" ||
 		c.id !== id ||
-		(name !== source && !(route.api === anthropic && name.toLowerCase() === source.toLowerCase()))
+		(name !== source && !(protocol(route) === anthropic && name.toLowerCase() === source.toLowerCase()))
 	)
 		throw Error("Call mapping mismatch");
 	if (c.args === undefined && c.custom === undefined) throw Error("Missing tool argument mapping");
@@ -310,7 +311,7 @@ export function migratedCalls(rows: unknown[], projected: ProjectionOutcome, rou
 
 type Fallback = Map<number, { position: number; suffix: string }>;
 function bindAssistant(msg: MessageLike, route: FeedbackModel, pop: () => Part, fallback: Fallback) {
-	const api = route.api,
+	const api = protocol(route),
 		native = same(msg, route),
 		blocks = list(msg.content);
 	const pending = new Map<string, { id: string | undefined; name: string }>();
@@ -567,7 +568,7 @@ export function groups(
 	marker: string,
 ) {
 	const body = parts.filter((p) => !host(p.wire)),
-		api = route.api;
+		api = protocol(route);
 	const units: Group[] = [];
 	const levels = new Map<number, string>();
 	const fallback = new Map<number, { position: number; suffix: string }>();

@@ -1,3 +1,4 @@
+import type { ProtocolRoute } from "./protocol.ts";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -7,7 +8,7 @@ import { dynamiteRoot } from "./store.ts";
 import { assetFor, modelIdentity, type TokenizerFamily } from "./tokenizer-families.ts";
 import type { FeedbackOptions } from "./vendor/step-feedback.js";
 
-export type FeedbackModel = Pick<TokenProfile, "provider" | "model" | "api">;
+export type FeedbackModel = Pick<TokenProfile, "provider" | "model"> & ProtocolRoute;
 type Counter = (text: string) => number;
 type Selection = Pick<FeedbackOptions, "countText"> & {
 	status: string;

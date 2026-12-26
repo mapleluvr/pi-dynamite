@@ -1,3 +1,4 @@
+import { bindProtocol, protocol, wireScope, sourceProtocol } from "./protocol.ts";
 import { counters, observe, predict, uncertainty, type Calibration } from "./calibration.ts";
 import { billedPromptTokens } from "./accounting.ts";
 import type { DynamiteConfig, TokenProfile } from "./config.ts";
@@ -63,7 +64,7 @@ export function signature(m: MessageLike) {
 }
 
 export function sizingFor(config: DynamiteConfig, view: HostView, dir: string, previous?: Sizing) {
-	const route = view.feedbackModel;
+	const route = view.feedbackModel && bindProtocol(view.feedbackModel, config.protocolTemplates);
 	const profile = feedbackFor(config, route, dir);
 	const setting = config.tokenProfiles?.find((p) => route && routeKey(p) === routeKey(route));
 	const image = setting?.imageReserveTokens;
@@ -72,9 +73,9 @@ export function sizingFor(config: DynamiteConfig, view: HostView, dir: string, p
 	// A previously unrecognized alias or non-Responses GPT route priced
 	// images at the reserve, even with a manually selected tokenizer.
 	const identity = route && modelIdentity(route);
-	const changedGrid = route && identity?.grid && (!responses(route.api) || identity.source === "provider alias");
+	const changedGrid = route && identity?.grid && (!responses(protocol(route)) || identity.source === "provider alias");
 	const media = gemini ? "gemini-v1" : changedGrid ? ["grid-v1", image] : image;
-	const scope = digest([route && routeKey(route), view.endpoint ?? "", profile.status, media]);
+	const scope = digest([route && routeKey(route), wireScope(view.endpoint, route), profile.status, media]);
 	if (previous?.scope === scope && previous.replay === replay && previous.profile.countText === profile.countText) return previous;
 	const count = cachedCounter(profile.countText);
 	const weight = materialCounter(route, count, typeof image === "number" ? image : undefined);
@@ -181,7 +182,7 @@ export function retentionWeight(sizing: Sizing, records: readonly StoreRecord[],
 	return (m: MessageLike, parent?: string | null) => {
 		const e = m.role === "assistant" ? parents.get(parent) : undefined;
 		const sample = e && samples.get(e.id);
-		return releasedCost(m, e?.message, sample) ??
+		return releasedCost(m, e?.message, sample, sizing.route && native(m, sizing.route) ? protocol(sizing.route) : undefined) ??
 			sizing.weight(m, sample, images?.price, !!e && withheld(e.id));
 	};
 }
@@ -226,7 +227,7 @@ export function occupancy(
 			if (!sample) return;
 			const source = snapshot.byId.get(id)?.message;
 			if (images && signature(m) !== (bound.get(id)?.reply ?? (source && signature(source)))) {
-				const cost = releasedCost(m, source, sample);
+				const cost = releasedCost(m, source, sample, protocol(sizing.route));
 				if (cost !== undefined) released.set(m, cost);
 				return;
 			}
@@ -261,7 +262,7 @@ export function occupancy(
 	const signed = (m: MessageLike) => {
 		const units = samples.get(m)?.output?.reasoning;
 		return units && !withheld(owners.get(m) ?? "") && Array.isArray(m.content) &&
-			(images ? geminiSignature(m) : m.content.some(p => p.type === "thinking" && p.thinkingSignature)) ? units : 0;
+			(images ? geminiSignature(m, sizing.route && protocol(sizing.route)) : m.content.some(p => p.type === "thinking" && p.thinkingSignature)) ? units : 0;
 	};
 	function stepCost(m: MessageLike) {
 		const total = weight(m);
@@ -294,7 +295,7 @@ export function occupancy(
 		if (!sizing.route || m.role !== "assistant" || !Array.isArray(m.content) ||
 			m.stopReason === "error" || m.stopReason === "aborted") continue;
 		if (!native(m, sizing.route)) {
-			if (m.content.some(p => p.type === "thinking") || (m.api === google && geminiSignature(m))) foreignSteps++;
+			if (m.content.some(p => p.type === "thinking") || (sourceProtocol(m.api, snapshot.protocolTemplates) === google && geminiSignature(m, google))) foreignSteps++;
 			continue;
 		}
 		signedTokens += signed(m);
@@ -311,7 +312,7 @@ export function occupancy(
 		let exposed = 0;
 		for (const m of projection.messages.slice(first)) {
 			const id = owners.get(m);
-			if (id && snapshot.protectedIds.has(id) && encryptedStep(m)) exposed += reasoning(m);
+			if (id && snapshot.protectedIds.has(id) && encryptedStep(m, sourceProtocol(m.api, snapshot.protocolTemplates))) exposed += reasoning(m);
 		}
 		if (!exposed) return;
 		const net = material - materialTokens(after);
@@ -395,12 +396,12 @@ export function occupancy(
 				return id ? [{ id, message, protected: !!snapshot.protectedIds?.has(id) }] : [];
 			}) : undefined;
 			return (payload: unknown) => {
-				const observeRetention = steps && bindRetention(payload, steps);
+				const observeRetention = steps && bindRetention(payload, steps, sizing.route);
 				const inputPrefix = steps && compareInput(payload, latest?.inputPrefix);
 				const { tokens: actual, hash: wire, toolTokens } = overhead(payload, sizing.count);
 				const baseline = latest?.wire === wire ? prior : undefined;
 				const gemini = images && sizing.route && prepareGemini({
-					api: sizing.route.api, payload, messages, images, previous: baseline ? latest?.gemini : undefined, prior: baseline,
+					api: protocol(sizing.route), payload, messages, images, previous: baseline ? latest?.gemini : undefined, prior: baseline,
 					local: body + actual, count: sizing.profile.countText && sizing.count, samples,
 				});
 				return (reply: MessageLike): MeterReceipt | undefined => {

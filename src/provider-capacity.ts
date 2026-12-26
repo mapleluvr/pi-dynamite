@@ -1,3 +1,4 @@
+import { protocol, wireScope, type ProtocolRoute } from "./protocol.ts";
 import { digest } from "./journal.ts";
 import { chat, object } from "./transcript.ts";
 import type { Route } from "./admission.ts";
@@ -8,9 +9,9 @@ export type OutputFit = { fingerprint: string; field: string; value: number };
 export type Refusal = { input?: number; window?: number; fit?: OutputFit };
 
 export function attemptFor(route: Route, payload: unknown, retry: boolean) {
-	if (!object(payload) || (route.api !== "openai-responses" && route.api !== chat)) return;
+	if (!object(payload) || (protocol(route) !== "openai-responses" && protocol(route) !== chat)) return;
 	const fields = ["max_completion_tokens", "max_tokens", "max_output_tokens"].filter(k => payload[k] !== undefined);
-	const field = fields.length === 1 && (fields[0] === "max_output_tokens") === (route.api === "openai-responses")
+	const field = fields.length === 1 && (fields[0] === "max_output_tokens") === (protocol(route) === "openai-responses")
 		? fields[0] : undefined;
 	const output = field ? payload[field] : undefined;
 	return {
@@ -72,9 +73,9 @@ export function confirmedRefusal(attempt: Attempt, message: MessageLike & { erro
 // Diagnostics only. Raw counters on successful requests can include
 // readings excluded by the occupancy meter. Keep refusals separate.
 export function capacityReport(
-	records: readonly StoreRecord[], branch: ReadonlySet<string>, route: string, endpoint?: string,
+	records: readonly StoreRecord[], branch: ReadonlySet<string>, route: string, endpoint?: string, model?: ProtocolRoute,
 ) {
-	const scope = digest(endpoint ?? "");
+	const scope = digest(wireScope(endpoint, model));
 	let last: Admission | undefined;
 	let refusal: Admission | undefined;
 	let largest = 0;

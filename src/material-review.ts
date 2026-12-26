@@ -1,3 +1,4 @@
+import { sourceProtocol } from "./protocol.ts";
 import type { HostView } from "./runtime.ts";
 import type { Snapshot } from "./snapshot.ts";
 import type { ProjectionOutcome } from "./projection.ts";
@@ -28,7 +29,8 @@ export function materialEvidence(snapshot: Snapshot, projection: ProjectionOutco
 		if (!id || omitted.has(id) || queued.has(id)) continue;
 		const cost = meter.stepCost(m);
 		const selective = !!cost.reasoning && !!view.feedbackModel && native(m, view.feedbackModel) &&
-			(signedGoogleStep(m) || (!!snapshot.selective && signedGptStep(m)));
+			(signedGoogleStep(m, sourceProtocol(m.api, snapshot.protocolTemplates)) ||
+				(!!snapshot.selective && signedGptStep(m, sourceProtocol(m.api, snapshot.protocolTemplates))));
 		steps.set(id, { ...cost, selective, pair: view.canCompress === true });
 	}
 	return { steps, results, omitted, queued };

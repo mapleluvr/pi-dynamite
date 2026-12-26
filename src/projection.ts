@@ -12,6 +12,7 @@
  * Pure module: no host imports, so the unit tests run under plain Node.
  */
 
+import { sourceProtocol, type Overrides } from "./protocol.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
 	assistantSlot,
@@ -61,6 +62,7 @@ export type ProjectionState = {
 	/** Proofs are recorded with new marks or derived from original Session entries. */
 	callMarks?: readonly Exclude<ReduceTargetRecord, { kind: "reasoning" | "write" }>[];
 	reducedReasoning?: ReadonlySet<string>;
+	protocolTemplates?: Overrides;
 	route?: FeedbackModel;
 	selective?: FeedbackModel;
 	knownWriteIds?: ReadonlySet<string>;
@@ -516,7 +518,8 @@ export function project(input: {
 
 		// Loose alignment ignores signatures and usage. Exclude only an exact
 		// Session fragment, before Pi converts it to a standalone encrypted item.
-		if (truncatedReasoning(message) && entry?.messages.length === 1) {
+		const api = sourceProtocol(message.api, state.protocolTemplates);
+		if (truncatedReasoning(message, api) && entry?.messages.length === 1) {
 			const original = input.originals?.get(entryId);
 			if (original?.type === "message" && isDeepStrictEqual(message, entry.messages[0]) &&
 				isDeepStrictEqual(message, original.message)) {
@@ -540,8 +543,8 @@ export function project(input: {
 			// text equality alone says nothing about other parts or signatures.
 			// A retained native call may still require its original reasoning.
 			// A whole group fold earlier in this loop removes both together.
-			const blank = blankVisibleText(message, omittedMarker);
-			if (signedGptStep(message) && Array.isArray(message.content) &&
+			const blank = blankVisibleText(message, omittedMarker, api);
+			if (signedGptStep(message, api) && Array.isArray(message.content) &&
 				!(state.selective && native(message, state.selective) && state.reducedReasoning?.has(entryId))) {
 				blank.content = message.content.filter(p => p.type === "thinking" || p.type === "toolCall");
 			}
@@ -550,15 +553,15 @@ export function project(input: {
 		}
 
 		if (state.reducedReasoning?.has(entryId)) {
-			if (state.selective && native(message, state.selective) && signedGptStep(message) && Array.isArray(message.content))
+			if (state.selective && native(message, state.selective) && signedGptStep(message, api) && Array.isArray(message.content))
 				message = { ...message, content: message.content.filter(p => p.type !== "thinking") };
-			else message = releaseReasoning(message);
+			else message = releaseReasoning(message, api);
 		}
 		if (message.role === "assistant") {
 			// Zero synthetic mutation on assistant messages: keep model prose byte-exact
 			// and carry its ordinal address on the next persistent non-assistant header.
 			out.push(message);
-			const prose = assistantSlot(message);
+			const prose = assistantSlot(message, api);
 			if (!prose || message.stopReason === "aborted" || message.stopReason === "error") continue;
 			const address: ProseAddress = {
 				source: entryId, ordinal,

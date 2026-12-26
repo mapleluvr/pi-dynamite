@@ -7,6 +7,7 @@ import type { MessageLike } from "./entries.ts";
 import { pairProjection, wholeMarks } from "./reduction.ts";
 import { isRetryMessage } from "./pi-adapter.ts";
 import { truncatedReasoning } from "./reasoning.ts";
+import { sourceProtocol, type Overrides } from "./protocol.ts";
 import { spentCallRanges, toolGroups } from "./vendor/step-feedback.js";
 
 export type Replacement = { id: string; tags: string; replacementText: string; reason?: string };
@@ -159,9 +160,10 @@ function isCustomEntry(e: VisibleEntry) {
 	return e.messages.length > 0 && e.messages.every((m) => m.role === "custom" && !isRetryMessage(m));
 }
 
-function isInvisibleControl(e: VisibleEntry) {
+function isInvisibleControl(e: VisibleEntry, overrides?: Overrides) {
 	return !e.boundary && e.messages.length > 0 &&
-		e.messages.every((m) => isRetryMessage(m) || (e.messages.length === 1 && truncatedReasoning(m)));
+		e.messages.every((m) => isRetryMessage(m) || (e.messages.length === 1 &&
+			truncatedReasoning(m, sourceProtocol(m.api, overrides))));
 }
 
 function isHousekeepingCall(
@@ -364,7 +366,7 @@ export function planSpan(snapshot: Snapshot, tags: string, pendingIds = pairProj
 				preservedGaps.add(e.entryId);
 				continue;
 			}
-			if (isInvisibleControl(e)) {
+			if (isInvisibleControl(e, snapshot.protocolTemplates)) {
 				autoAbsorb.add(e.entryId);
 				continue;
 			}

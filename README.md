@@ -54,6 +54,20 @@ Install both as normal Pi packages in the same profile. Run `/ctx-check` in the 
 - For a restricted role, keep its existing permissions. Built-in `worker`, `scout` and `reviewer` can have explicit lists that omit the four tools. To enable active management on your own role, include `ctx_reduce, ctx_compress, ctx_search, ctx_expand` in its allowed tools. `ctx_write` is optional for handoffs. Keep any task-specific restrictions.
 - Each local Pi child reads the profile with **its own model** and maintains its own history and queue. A missing or incomplete child receipt means you should check that run before retrying. To leave extension loading to the scheduler, set `"workerPolicy": "manual"` and reopen the parent. See [scope and receipts](docs/ctx-runtime-model.md#local-pi-workers).
 
+## Custom API templates
+
+A custom API can reuse one of the five supported request formats. For example, `pi-model-config`'s `oai-responses-ws` uses the OpenAI Responses template automatically. On the first matching request Dynamite shows the API, template and a way to change it. Transport and provider registration stay with Pi.
+
+```text
+/ctx-protocol                                  inspect current selection
+/ctx-protocol openai-responses                 set the current API globally
+/ctx-protocol my-gateway anthropic-messages     set another API globally
+/ctx-protocol auto                             restore automatic selection
+/ctx-protocol list                             show known APIs and overrides
+```
+
+The setting applies to every model and Session using that exact API ID in the same Pi agent directory. A paused task stays paused when you change settings. Check `/ctx-check`, then use `/ctx-continue` once if it confirms a pending request. [Template matching and history requirements](docs/ctx-runtime-model.md#custom-api-templates).
+
 ## Continuing on another model
 
 Use Pi's `/model` normally, including when switching providers for the same model. Supported routes work without a per-provider setup step. Dynamite calibrates context occupancy automatically as you work. Changing providers starts a fresh comparison, even for the same model. No setup, probes or extra requests are needed.
@@ -116,6 +130,7 @@ Use `--help` or `-h` on any Dynamite command to check its arguments locally. For
 - `/ctx-info` shows session usage, trigger, goal, queued work, summaries and the current text counter. `/ctx-info --full` adds projection details, storage paths and the model ledger. `/ctx-info <sessionId>` reads the stored report for that Session.
 - `/ctx-reduce <tags>` queues raw messages (`#4`, `#2,5-7`), completed blocks (`Compaction:2-3`) or just the reasoning from an eligible tool step (`Reasoning:4`, native Gemini or opt-in GPT Selective).
 - `/ctx-flush` applies ready blocks, pair edits and queued reductions immediately. Pending notes join a ready batch.
+- `/ctx-protocol [list | [api] <template | auto>]` inspects or changes the global request template. See [custom API templates](#custom-api-templates).
 - `/ctx-check` shows a confirmed stop first in the terminal. Use `/ctx-check --full` for the provider, model, API, text sizing, reasoning, image and usage policies as well.
 - `/ctx-tokenizer` checks the current text counter. In interactive Pi you can install a missing vocabulary for this profile.
 - `/ctx-continue` continues one verified pending task. `/ctx-cancel` records a visible withdrawal without generation.

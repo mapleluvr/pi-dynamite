@@ -1,4 +1,6 @@
 import { localCommand } from "./src/command.ts";
+import { registerProtocol } from "./src/protocol-settings.ts";
+import { protocolLabel } from "./src/protocol.ts";
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -628,6 +630,7 @@ export function registerDynamite(
 	}, recovery.acceptsInput);
 	// Tool-side forecasts need the same active tool set and prompt as the request.
 	registerContextTools(pi, runtime, ctx => viewFrom(ctx, pi));
+	registerProtocol(pi, runtime.agentDir, notify);
 	pi.registerTool({
 		...createReduceTool({
 			runtime,
@@ -670,7 +673,8 @@ export function registerDynamite(
 				const host = viewFrom(ctx, pi);
 				const config = runtime.config(host);
 				notify(ctx, contextSummary(runtime.status(host, config), config, ctx.ui.theme,
-					config.enabled ? recovery.attention(ctx) : undefined));
+					config.enabled ? recovery.attention(ctx) : undefined) +
+					(ctx.model ? "\n" + protocolLabel(ctx.model.api, config.protocolTemplates) : "") + recovery.protocolStatus(ctx));
 				return;
 			}
 			if (sessionId && sessionId !== "--full") {
@@ -680,7 +684,7 @@ export function registerDynamite(
 				);
 				return;
 			}
-			notify(ctx, runtime.info(viewFrom(ctx, pi)));
+			notify(ctx, runtime.info(viewFrom(ctx, pi)) + recovery.protocolStatus(ctx));
 		},
 	});
 

@@ -73,6 +73,30 @@ For example, to use a smaller image allowance and pause on signed reasoning for 
 
 An invalid profile pauses its own route with `PROFILE`. Valid profiles keep their explicit caps and opt-outs. An unreadable configuration or an entry without a route identity pauses all managed main requests. Fix the indicated `dynamite/config.json` field, check `/ctx-check`, then continue a confirmed pending task once. Ordinary panel edits will not overwrite a partially decoded profile list. A confirmed reset replaces the entire file.
 
+### Custom API templates
+
+**Selection.** `/ctx-protocol` shows the current API, template and source. The exact, case-sensitive API ID selects a global override first, then a native format or a known compatibility mapping (`oai-responses-ws` → `openai-responses`). Remaining API names are split into case-insensitive tokens:
+
+| Name evidence | Candidate |
+| --- | --- |
+| `responses` with `codex` | `openai-codex-responses` |
+| Other `responses` | `openai-responses` |
+| `completions` | `openai-completions` |
+| `anthropic` or `messages` | `anthropic-messages` |
+| `generative-ai` or `generate-content` | `google-generative-ai` |
+
+Model names, provider names and transport labels alone provide no template. A missing or conflicting match pauses the request. At Pi's request hook, a custom candidate must agree with the history field, message layout and recognizable tool records. Plain text Chat and Messages can both use `messages[]`; choose the compatible template if the name is ambiguous. A conflict reports the observed field and suggests a command when possible. The last local check in `/ctx-check` and `/ctx-info` is specific to the active route and template in this Session. The provider may still reject the request.
+
+**Global controls.** `/ctx-protocol [api] <template>` writes one entry to `protocolTemplates` in `<Pi agent directory>/dynamite/config.json`. Omitting the API selects the active one. `/ctx-protocol [api] auto` removes that entry. The next request in each Session uses the current setting. A change during preparation requires a fresh projection. All providers sharing an API ID share the selection. Use separate IDs for incompatible serializers. No project or Session setting can override it.
+
+```json
+{ "protocolTemplates": { "my-responses-gateway": "openai-responses" } }
+```
+
+On the first successful local check of a built-in alias or inferred template, a global receipt in `dynamite/protocol-notices/` records only the API and template. In read-only profiles the notice is limited to once per instance. `/ctx-protocol list` includes built-ins, observed IDs, current API and configured overrides. A receipt never selects a template. An invalid override pauses that API; use `/ctx-protocol <api> auto` to clear it. Concurrent saves fail visibly when the writer is busy. If an interrupted writer leaves `config.json.writing`, stop writers and inspect the staged file alongside the original before recovery.
+
+**Identity and transport.** The template controls wire interpretation, call pairing, cut boundaries, reasoning layout and budget fields. The original provider/model/API triple still selects profiles and matches native signatures. Changing the template isolates wire measurements. Full history at the hook remains mandatory; a manual override cannot authorize server-only history. In the tested `pi-model-config` adapter, cached WebSocket deltas are constructed after the hook, with a fresh full request on prefix changes. Other adapters must supply equivalent guarantees. To exercise the optional loopback test with a local peer checkout and its installed dependencies, run `node tests/wire/protocol-ws.mjs <pi-model-config-directory>`.
+
 ### Changing protocols
 
 A switch keeps the original Pi entries, Session-local tags and queue. Pi converts the **current projection** for the new model. Dynamite separates the original call ID from the converted ID used in this request. The converted ID can change again on a later switch. A model change is a Free Ride for eligible edits, even within one tokenizer family. It grants no permission to discard other history.
@@ -332,7 +356,7 @@ Dynamite measures three things separately:
 
 ### Model identity and transport
 
-[Model identity](../src/tokenizer-families.ts) selects a text family and image sizing rule. The original provider, model ID and API select the user profile. Calibration additionally checks the endpoint. On AnyRouter, exactly two aliases share estimates with their base model: `gemini-4-neon-cc-format` → Neon and `gpt-6-astra-cc-format` → Astra. The actual API still determines serialization, signed reasoning and protocol-specific calibration. A suffix alone cannot choose a protocol. A change from reserve-based to model-specific image sizing starts a fresh calibration anchor.
+[Model identity](../src/tokenizer-families.ts) selects a text family and image sizing rule. The original provider, model ID and API select the user profile. Calibration additionally checks the endpoint. On AnyRouter, exactly two aliases share estimates with their base model: `gemini-4-neon-cc-format` → Neon and `gpt-6-astra-cc-format` → Astra. Pi serializes with the actual API. Dynamite interprets that payload through the [selected template](#custom-api-templates) and scopes calibration to both the API and template. A model suffix alone cannot choose a protocol. A change from reserve-based to model-specific image sizing starts a fresh calibration anchor.
 
 For supported GPT-5.6 and GPT-6 variants across APIs, estimate each readable inline PNG/JPEG as `floor(ceil(width / 32) × ceil(height / 32) × 6 / 5) + 1` and sum the individual results. This empirical rule uses pixel dimensions, with a bounded local header read. Outside the GPT grid and Gemini rules, working estimates use the image allowance. Admission retains the configured per-image reserve. Only Responses framing supports the GPT output-gain check below.
 

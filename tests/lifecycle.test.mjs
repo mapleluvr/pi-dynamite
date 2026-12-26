@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { rmSync } from "node:fs";
 import { fixture } from "./fixture-session.mjs";
+import { writeConfig } from "../src/config.ts";
 
 function history(t) {
 	const f = fixture();
@@ -168,6 +169,31 @@ test("Compaction: unresolved tool work, pending marks and unselected summaries c
 		}
 		assert.throws(() => phase("merge", custom ? "Compaction:1,Compaction:3" : "Compaction:1-2"),
 			custom ? /has Compaction:2/ : /has #2-3/, kind);
+	}
+});
+
+test("Compaction uses the source API override to cross only truly invisible fragments", t => {
+	for (const template of ["openai-responses", "openai-completions"]) {
+		const f = fixture();
+		t.after(() => { f.rt.shutdown(); rmSync(f.agentDir, { recursive: true, force: true }); });
+		writeConfig(f.agentDir, { ...f.cfg, protocolTemplates: { "alias-responses": template } });
+		f.add("assistant", "left");
+		f.add("assistant", "", {
+			provider: "p", model: "gpt-6.3", api: "alias-responses",
+			stopReason: "length", rawStopReason: "incomplete.max_output_tokens", usage: { output: 0 },
+			content: [{ type: "thinking", thinking: "", thinkingSignature: JSON.stringify({
+				type: "reasoning", id: "rs_1", summary: [], content: [], encrypted_content: "enc",
+			}) }],
+		});
+		f.add("assistant", "right");
+		for (let i = 0; i < 4; i++) f.add("assistant", "tail-" + i);
+		const phase = (id, tags) => f.rt.compression({ id, tags, replacementText: id }, f.host);
+		phase("left", "#1");
+		phase("right", "#3");
+		assert(f.rt.flush(f.host).ok);
+		const merge = () => phase("both", "Compaction:1-2");
+		if (template === "openai-responses") assert.equal(merge().blockId, 3);
+		else assert.throws(merge, /has #2/);
 	}
 });
 

@@ -12,6 +12,7 @@
  * Must stay free of Pi runtime imports so unit tests can run under plain Node.
  */
 
+import { sourceProtocol } from "./protocol.ts";
 import { GOOGLE_DUMMY, releaseReasoning } from "./google-reasoning.ts";
 
 export type ToolCallArgumentsLike = Record<string, unknown>;
@@ -264,8 +265,8 @@ export function markedText(message: MessageLike): string {
 }
 
 /** A phase belongs to the original Pi message, even when switching providers. */
-function finalText(message: MessageLike, part: MessagePart): boolean {
-	const responses = message.api === "openai-responses" || message.api === "openai-codex-responses";
+function finalText(api: string, part: MessagePart): boolean {
+	const responses = api === "openai-responses" || api === "openai-codex-responses";
 	const signature = part.textSignature;
 	if (typeof signature === "string" && signature.startsWith("{")) {
 		try {
@@ -317,16 +318,16 @@ function acceptsTail(body: string): boolean {
 }
 
 /** Identify eligible final prose and a possible legacy self-tag without rewriting it. */
-export function assistantSlot(message: MessageLike) {
+export function assistantSlot(message: MessageLike, api = sourceProtocol(message.api)) {
 	const parts = partsOf(message);
 	const last = parts.at(-1);
 	if (!last || last.type !== "text" || !last.text || parts.some(p => p.type === "toolCall")) return;
-	if (!finalText(message, last)) return;
+	if (!finalText(api, last)) return;
 	const slot = /(\r?\n\r?\n)\[#(\d+)\]([ \t]*(?:\r?\n)*)$/.exec(last.text);
 	const body = slot ? last.text.slice(0, slot.index) : last.text;
 	if (!acceptsTail(body)) return;
 	// A data payload or an open fence can span several text parts.
-	const earlier = parts.slice(0, -1).filter(p => p.type === "text" && finalText(message, p));
+	const earlier = parts.slice(0, -1).filter(p => p.type === "text" && finalText(api, p));
 	if (earlier.length && !acceptsTail(earlier.map(p => p.text).join("") + body)) return;
 	return { text: last.text, selfTag: slot?.[2] };
 }
@@ -595,6 +596,7 @@ export function reduceToolCallArguments(
 export function blankVisibleText(
 	message: MessageLike,
 	marker: string,
+	api = sourceProtocol(message.api),
 ): MessageLike {
 	switch (message.role) {
 		case "bashExecution":
@@ -616,11 +618,11 @@ export function blankVisibleText(
 			// live call into a different one (truncated paths, URLs, edit spans).
 			// Payload reduction belongs to the surrounding trajectory, never inside a
 			// tool call.
-			const toolCalls = partsOf(releaseReasoning(message))
+			const toolCalls = partsOf(releaseReasoning(message, api))
 				.filter((part) => part.type === "toolCall")
 				.map((part) => {
 					const reduced = { ...part };
-					if (message.api !== "google-generative-ai" || part.thoughtSignature !== GOOGLE_DUMMY)
+					if (api !== "google-generative-ai" || part.thoughtSignature !== GOOGLE_DUMMY)
 						delete reduced.thoughtSignature;
 					return reduced;
 				});

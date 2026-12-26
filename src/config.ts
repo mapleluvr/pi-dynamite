@@ -7,7 +7,8 @@
  * agentic step), queue threshold 30000 tokens of local material.
  */
 
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { type Template, isTemplate, validApi } from "./protocol.ts";
+import { mkdirSync, readFileSync, statSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
 	DEFAULT_PROTECTED_TAIL,
@@ -37,8 +38,9 @@ export type TokenProfile = {
 export type DynamiteConfig = {
 	workerPolicy?: "inherit" | "manual";
 	tokenProfiles?: TokenProfile[];
+	protocolTemplates?: Record<string, Template>;
 	/** Derived on read only. Never write a partial configuration back over the user's file. */
-	profileErrors?: { message: string; route?: Pick<TokenProfile, "provider" | "model" | "api"> }[];
+	profileErrors?: { message: string; protocolApi?: string; route?: Pick<TokenProfile, "provider" | "model" | "api"> }[];
 	reviewTools?: boolean;
 	showTokenHints?: boolean;
 	enabled: boolean;
@@ -202,6 +204,25 @@ export function normalizeConfig(raw: unknown): {
 		const value = readBoolean(input[key]);
 		if (value !== undefined) config[key] = value;
 		else if (input[key] !== undefined) warnings.push(`${key} must be a boolean; using default`);
+	}
+	if (input.protocolTemplates !== undefined) {
+		const values = input.protocolTemplates;
+		if (!values || typeof values !== "object" || Array.isArray(values)) {
+			const message = "Fix protocolTemplates in dynamite/config.json before sending.";
+			warnings.push(message);
+			(config.profileErrors ??= []).push({ message });
+		} else {
+			config.protocolTemplates = {};
+			for (const [api, value] of Object.entries(values)) {
+				if (validApi(api) && isTemplate(value)) config.protocolTemplates[api] = value;
+				else {
+					const message = validApi(api) ? "Invalid global template for " + api + ". Repair with /ctx-protocol " + api + " auto."
+						: "Fix invalid API name in dynamite/config.json protocolTemplates.";
+					warnings.push(message);
+					(config.profileErrors ??= []).push({ message, protocolApi: api });
+				}
+			}
+		}
 	}
 	if (input.tokenProfiles !== undefined) {
 		const profiles = input.tokenProfiles;
@@ -382,12 +403,12 @@ export function normalizeConfig(raw: unknown): {
 /**
  * Cache for the parsed config file. The request path asks for the config
  * several times per provider request, and the file only changes when this
- * extension writes it or the user edits it: mtime + size is enough, plus an
+ * extension writes it or the user edits it: match the file identity, mtime and size, plus an
  * explicit invalidation from `writeConfig`.
  */
 const configCache = new Map<
 	string,
-	{ mtimeMs: number; size: number; config: DynamiteConfig; warnings: string[] }
+	{ mtimeMs: number; ino: number; size: number; config: DynamiteConfig; warnings: string[] }
 >();
 
 /** Copies the mutable parts so callers can never mutate the cached config. */
@@ -397,6 +418,7 @@ function cloneConfig(config: DynamiteConfig): DynamiteConfig {
 		threshold: { ...config.threshold },
 		protectedTail: { ...config.protectedTail },
 		compressionFallbackModels: [...config.compressionFallbackModels],
+		...(config.protocolTemplates ? { protocolTemplates: { ...config.protocolTemplates } } : {}),
 		...(config.tokenProfiles ? { tokenProfiles: config.tokenProfiles.map(p => ({...p})) } : {}),
 		...(config.profileErrors ? { profileErrors: config.profileErrors.map(e => ({ ...e, route: e.route && { ...e.route } })) } : {}),
 	};
@@ -416,10 +438,10 @@ export function readConfig(agentDir: string): {
 		config.profileErrors = [{ message }];
 		return { config, path, warnings: [message] };
 	};
-	let stamp: { mtimeMs: number; size: number } | undefined;
+	let stamp: { mtimeMs: number; ino: number; size: number } | undefined;
 	try {
 		const stat = statSync(path);
-		stamp = { mtimeMs: stat.mtimeMs, size: stat.size };
+		stamp = { mtimeMs: stat.mtimeMs, ino: stat.ino, size: stat.size };
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return unreadable();
 		stamp = undefined;
@@ -429,7 +451,7 @@ export function readConfig(agentDir: string): {
 	if (
 		cached &&
 		stamp &&
-		cached.mtimeMs === stamp.mtimeMs &&
+		cached.mtimeMs === stamp.mtimeMs && cached.ino === stamp.ino &&
 		cached.size === stamp.size
 	) {
 		return {
@@ -465,8 +487,53 @@ export function writeConfig(agentDir: string, config: DynamiteConfig): string {
 	const path = configPath(agentDir);
 	mkdirSync(dirname(path), { recursive: true });
 	// An older caller may still pass its unnormalized profile to this writer.
-	const json = JSON.stringify(config, (key, value) => key === "trustUsage" ? undefined : value, 2);
-	writeFileSync(path, json + "\n", "utf8");
-	configCache.delete(path);
+	const json = JSON.stringify(config, function (key, value) {
+		return key === "trustUsage" && this !== config.protocolTemplates ? undefined : value;
+	}, 2);
+	replaceConfig(path, () => json);
 	return path;
+}
+
+// Serialize writers across Pi processes. Readers only see complete files.
+// Never delete another writer's staging file on contention.
+function replaceConfig(path: string, build: () => string) {
+	const temp = path + ".writing";
+	writeFileSync(temp, "", { flag: "wx", mode: 0o600 });
+	try {
+		writeFileSync(temp, build() + "\n", "utf8");
+		renameSync(temp, path);
+		configCache.delete(path);
+	} catch (error) {
+		rmSync(temp, { force: true });
+		throw error;
+	}
+}
+
+// Patch only this key, preserving unrelated and newer settings verbatim as
+// JSON values, including keys unknown to this version of the extension.
+export function writeProtocolTemplate(agentDir: string, api: string, value: Template | "auto") {
+	if (!validApi(api) || !(value === "auto" || isTemplate(value))) throw Error("Invalid protocol mapping");
+	const path = configPath(agentDir);
+	mkdirSync(dirname(path), { recursive: true });
+	let saved: DynamiteConfig["protocolTemplates"];
+	replaceConfig(path, () => {
+		let raw;
+		try { raw = JSON.parse(readFileSync(path, "utf8")); }
+		catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			raw = {};
+		}
+		if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
+			(raw.protocolTemplates !== undefined && (!raw.protocolTemplates ||
+				typeof raw.protocolTemplates !== "object" || Array.isArray(raw.protocolTemplates))))
+			throw Error("Check dynamite/config.json");
+		const next = { ...raw.protocolTemplates };
+		if (value === "auto") delete next[api];
+		else next[api] = value;
+		if (Object.keys(next).length) raw.protocolTemplates = next;
+		else delete raw.protocolTemplates;
+		saved = normalizeConfig(raw).config.protocolTemplates;
+		return JSON.stringify(raw, null, 2);
+	});
+	return saved;
 }

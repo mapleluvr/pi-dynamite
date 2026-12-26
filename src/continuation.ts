@@ -1,3 +1,5 @@
+import { bindProtocol, protocolLabel } from "./protocol.ts";
+import { protocolNotice } from "./protocol-settings.ts";
 import { localCommand } from "./command.ts";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -97,6 +99,17 @@ export function registerContinuations(
 	isWorker = () => false,
 ) {
 	let rejected: Rejected | undefined;
+	const notice = protocolNotice(runtime.agentDir);
+	// This is evidence about one hook payload, not provider acceptance. Never
+	// label a changed template or another Session with a previous check.
+	let lastProtocol: { key: string; result: string } | undefined;
+	function protocolStatus(ctx: ExtensionContext) {
+		const route = activeRoute(ctx);
+		if (!lastProtocol || !route) return "";
+		const config = runtime.config(view(ctx));
+		return config.enabled && lastProtocol.key === digest(bindProtocol(route, config.protocolTemplates))
+			? "\nLast request: " + lastProtocol.result : "";
+	}
 	let attempt: ReturnType<typeof attemptFor>;
 	let automatic: { id: string; fit: OutputFit } | undefined;
 	let fit: OutputFit | undefined;
@@ -168,8 +181,8 @@ export function registerContinuations(
 				const text = routeDetails(route, p, ctx.ui.theme);
 				if (explicit) {
 					const task = summary(ctx);
-					const details = task && !full ? ["/ctx-check --full · Route and budget"] : [text, budget, workers?.()];
-					report(ctx, [...details, task].filter(Boolean).join("\n"));
+					const details = task && !full ? [protocolLabel(route.api, config.protocolTemplates), "/ctx-check --full · Route and budget"] : [text, budget, workers?.()];
+					report(ctx, [...details, task].filter(Boolean).join("\n") + protocolStatus(ctx));
 				}
 				else if (
 					text !== prior &&
@@ -189,7 +202,7 @@ export function registerContinuations(
 		if (explicit || (text !== prior && config.enabled && !text.startsWith("[READY]") && ctx.hasUI))
 			report(
 				ctx,
-				[text, status, budget, explicit && workers?.()].filter(Boolean).join("\n"),
+				[text, status, budget, explicit && workers?.()].filter(Boolean).join("\n") + (explicit ? protocolStatus(ctx) : ""),
 				explicit ? "info" : "warning",
 			);
 		prior = text;
@@ -199,6 +212,7 @@ export function registerContinuations(
 		handler: async (args, ctx) => check(ctx, true, false, args === "--full"),
 	});
 	pi.on("session_start", (_, ctx) => {
+		lastProtocol = undefined;
 		check(ctx, false, true);
 		if (runtime.config(view(ctx)).enabled) {
 			const status = summary(ctx);
@@ -429,6 +443,7 @@ export function registerContinuations(
 
 	return {
 		acceptsInput,
+		protocolStatus,
 		attention(ctx: ExtensionContext) {
 			const hold = transport(ctx, true);
 			if (hold === "unknown") return "Delivery unknown · check effects first";
@@ -438,8 +453,25 @@ export function registerContinuations(
 		admit(ctx: ExtensionContext, payload: unknown, route: Route) {
 			const retry = fit;
 			fit = undefined;
-			const result = runtime.admit(view(ctx), payload, route, retry);
-			attempt = attemptFor(route, result, !!retry);
+			const host = view(ctx);
+			const config = runtime.config(host);
+			const overrides = config.protocolTemplates;
+			const selected = bindProtocol(route, overrides);
+			lastProtocol = undefined;
+			let result;
+			try {
+				result = runtime.admit(host, payload, selected, retry, config);
+			} catch (error) {
+				if (error instanceof AdmissionError && error.code === "PROTOCOL")
+					lastProtocol = { key: digest(selected), result: "mismatch · " + error.message };
+				throw error;
+			}
+			if (selected.protocol) lastProtocol = { key: digest(selected), result: "template checked at Pi request hook" };
+			attempt = attemptFor(selected, result, !!retry);
+			const info = !isWorker() && notice(route.api, overrides);
+			if (info) {
+				try { report(ctx, info, "info"); } catch { /* Advisory only. */ }
+			}
 			if (retry) report(ctx, `Provider limit · retrying the same input with up to ${retry.value} output tokens.`);
 			return result;
 		},

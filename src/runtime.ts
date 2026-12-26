@@ -10,6 +10,7 @@
  * when a trigger applies it; `/ctx-flush` can force that trigger.
  */
 
+import { bindProtocol, protocol, wireScope, protocolLabel, sourceProtocol } from "./protocol.ts";
 import { existsSync } from "node:fs";
 import { adopt, replacement, type Replacement } from "./replacement.ts";
 import { SessionJournal, journalPath, previewJournal, inspectJournal, digest } from "./journal.ts";
@@ -352,18 +353,20 @@ export class DynamiteRuntime {
 		);
 	}
 
-	admit(view: HostView, payload: unknown, route: Route, fit?: OutputFit) {
+	admit(view: HostView, payload: unknown, route: Route, fit?: OutputFit, config = this.config(view)) {
 		const delivery = this.delivery;
 		if (!delivery) throw Error("Request history differs from the Session. Check extensions that change context before retrying.");
 		const { snapshot, projected } = delivery;
-		const endpointHash = digest(route.baseUrl ?? "");
+		route = bindProtocol(route, config.protocolTemplates);
+		const endpointHash = digest(wireScope(route.baseUrl, route));
+		if (snapshot.protocolTemplates?.[route.api] !== config.protocolTemplates?.[route.api])
+			throw new AdmissionError("PROTOCOL", "Global template changed during projection. Check /ctx-protocol and resume.");
 		if ((delivery.route && delivery.route !== routeKey(route)) ||
 			(delivery.endpointHash && delivery.endpointHash !== endpointHash))
 			throw Error("Model or endpoint changed during projection. Retry on the selected route.");
 		const authorized = this.cutAuthorized(snapshot);
 		const cutTarget = authorized ? this.authorization?.target : undefined;
 		this.authorization = undefined;
-		const config = this.config(view);
 		const replay = sizingFor(config, view, this.agentDir, this.sizing).replay;
 		if (replay !== delivery.replay) throw Error("Reasoning replay changed. Retry on the selected route.");
 		if (replay === "current_turn" && object(payload)) {
@@ -399,8 +402,8 @@ export class DynamiteRuntime {
 			route: routeKey(route),
 		});
 		this.completeMeter = complete;
-		if (this.journal && !result.cut && !fit && canInferInput(route.api, route.contextWindow, route.maxTokens, result.outputLimit)) {
-			const output = outputBudget(this.journal.records, snapshot.byId, snapshot.leafId, view);
+		if (this.journal && !result.cut && !fit && canInferInput(protocol(route), route.contextWindow, route.maxTokens, result.outputLimit)) {
+			const output = outputBudget(this.journal.records, snapshot.byId, snapshot.leafId, { ...view, feedbackModel: route });
 			if (output && (output.signal === "capacity" || output.signal === "mismatch")) {
 				const key = JSON.stringify([snapshot.path, routeKey(route), endpointHash, output.signal]);
 				if (key !== this.budgetWarning)
@@ -804,7 +807,7 @@ export class DynamiteRuntime {
 				projected: preview, applied: projected !== first,
 			}),
 			route: view.feedbackModel && routeKey(view.feedbackModel),
-			endpointHash: view.endpoint === undefined ? undefined : digest(view.endpoint),
+			endpointHash: view.endpoint === undefined ? undefined : digest(wireScope(view.endpoint, reading.sizing.route)),
 			added,
 			remove,
 			staged,
@@ -1035,7 +1038,8 @@ export class DynamiteRuntime {
 					const m = entry?.messages.length === 1 && entry.messages[0];
 					const route = view.feedbackModel;
 					if (!m || !route || m.provider !== route.provider || m.api !== route.api ||
-						m.model !== route.model || !(signedGoogleStep(m) || (snapshot.selective && signedGptStep(m))))
+						m.model !== route.model || !(signedGoogleStep(m, sourceProtocol(m.api, config.protocolTemplates)) ||
+						(snapshot.selective && signedGptStep(m, sourceProtocol(m.api, config.protocolTemplates)))))
 						rejected.push({ label, reason: "requires a signed Gemini 3/4 call or GPT Selective replay on the current route" });
 					else candidates.push({ label, target: { kind: "reasoning", entryId, ...(snapshot.selective ? { selective: true } : {}) } });
 				} else candidates.push({ label, target: { kind: "message", entryId } });
@@ -1478,6 +1482,7 @@ export class DynamiteRuntime {
 		if (landing) lines.push("last cleanup: trigger " + landing.trigger.toLocaleString("en-US") +
 			" · goal " + landing.goal.toLocaleString("en-US") + " · projected ~" + landing.before + " → ~" + landing.projected);
 		if (view.feedbackModel) {
+			lines.push("protocol: " + protocolLabel(view.feedbackModel.api, config.protocolTemplates));
 			lines.push("tokenizer: " + m.sizing.profile.status);
 			const ledger = m.ledger();
 			if (ledger.matched) {
@@ -1526,7 +1531,7 @@ export class DynamiteRuntime {
 		if (journal) {
 			const state = snapshot.state;
 			if (view.feedbackModel) lines.push(...capacityReport(
-				journal.records, ancestorIds(snapshot.byId, snapshot.leafId), routeKey(view.feedbackModel), view.endpoint,
+				journal.records, ancestorIds(snapshot.byId, snapshot.leafId), routeKey(view.feedbackModel), view.endpoint, m.sizing.route,
 			));
 			lines.push(
 				`projection: ${state.managed ? "managed" : "awaiting first confirmed response"} · ${state.prefix.size} stable results · ${state.cut?.ids.length ?? 0} entries cut (ctx_search / ctx_expand)`,
@@ -1574,7 +1579,8 @@ export class DynamiteRuntime {
 	outputReport(view: HostView) {
 		const records = this.inspectionJournal(view.session())?.records;
 		if (!records?.length) return;
-		return budgetReport(outputBudget(records, new Map(view.fileEntries().map(e => [e.id, e])), view.leafId(), view));
+		const feedbackModel = view.feedbackModel && bindProtocol(view.feedbackModel, this.config(view).protocolTemplates);
+		return budgetReport(outputBudget(records, new Map(view.fileEntries().map(e => [e.id, e])), view.leafId(), { ...view, feedbackModel }));
 	}
 
 	status(view: HostView, config = this.config(view)): DynamiteStatus {
@@ -1641,7 +1647,7 @@ export class DynamiteRuntime {
 		const status: DynamiteStatus = {
 			materials,
 			remaining: stock?.remaining,
-			output: journal && outputBudget(journal.records, snapshot.byId, snapshot.leafId, view),
+			output: journal && outputBudget(journal.records, snapshot.byId, snapshot.leafId, { ...view, feedbackModel: meter.sizing.route }),
 			phases: stock && view.canCompress && view.canReduce !== false && config.reviewTools !== false && !this.inFlight.has(snapshot.path)
 				? phases(snapshot, stock, cleanupReview(policyRange(config, contextWindow), tokens, tokens - stock.remaining.tokens)) : [],
 			meter: {
@@ -1751,6 +1757,7 @@ export class DynamiteRuntime {
 			protectedTail: config.protectedTail,
 		});
 		snapshot.route = this.sizing.route;
+		snapshot.protocolTemplates = config.protocolTemplates;
 		if (this.sizing.replay === "selective") snapshot.selective = view.feedbackModel;
 		return snapshot;
 	}
