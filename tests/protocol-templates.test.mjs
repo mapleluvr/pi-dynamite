@@ -135,6 +135,43 @@ test("an invalid mapping is isolated to its API and can be repaired without losi
 	assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), {other:raw.other, protocolTemplates:{valid:anthropic}});
 });
 
+test("custom Responses controls require Pi shapes and a complete client search pair", t => {
+	const f = session(t);
+	const tool = {type:"function", name:"read", parameters:{type:"object",properties:{}}};
+	const add = {type:"additional_tools", role:"developer", tools:[tool]};
+	const search = {type:"tool_search_call", execution:"client", status:"completed", call_id:"a", arguments:{query:"read",limit:1}};
+	const result = {type:"tool_search_output", execution:"client", status:"completed", call_id:"a", tools:[tool]};
+	const update = {type:"configuration_update", reasoning:{effort:"high"}};
+	const admit = (...rows) => {
+		f.project();
+		return f.rt.admit(f.host, { ...payload, input:[...payload.input, ...rows] }, route(ws));
+	};
+	for (const [rows, reason] of [
+		[[{...add, tools:[]}], /input\[1\].*additional_tools/],
+		[[{...add, role:"user"}], /input\[1\].*additional_tools/],
+		[[{...add, tools:[{ type:"function", function:{name:"chat"} }]}], /input\[1\].*additional_tools/],
+		[[{...update, reasoning:{}}], /input\[1\].*configuration_update/],
+		[[{...update, content:"SENSITIVE"}], /input\[1\].*configuration_update/],
+		[[search], /input\[1\].*tool_search_call/],
+		[[result], /input\[1\].*tool_search_output/],
+		[[search, {...result, call_id:"b"}], /input\[2\].*tool_search_output/],
+		[[search, update, result], /input\[1\].*tool_search_call/],
+		[[search, {...result, execution:"server"}], /input\[2\].*tool_search_output/],
+		[[{...search, status:"in_progress"}, result], /input\[1\].*tool_search_call/],
+		[[{role:"user", content:[{type:"future_media", text:"SENSITIVE"}]}], /input\[1\]\.content\[0\]\.type.*future_media/],
+		[[{type:"future_control", content:"SENSITIVE"}], /input\[1\]\.type.*future_control/],
+		[[{type:"SENSITIVE\nNOT A TYPE"}], /input\[1\]\.type/],
+	]) {
+		assert.throws(() => admit(...rows), error => error.code === "PROTOCOL" &&
+			reason.test(error.message) && !error.message.includes("SENSITIVE"), reason.source);
+	}
+	f.project();
+	assert.throws(() => f.rt.admit(f.host, { ...payload, input:[add, search, result, update] }, route(ws)),
+		e => e.code === "PROTOCOL" && /only control/.test(e.message));
+	assert.throws(() => admit(search, result, {type:"item_reference",id:"remote"}), {code:"HISTORY"});
+	assert.throws(() => admit(search, result, {type:"function_call_output", call_id:"a", output:"fake"}), /pair|mapping/i);
+});
+
 test("a name or override cannot bypass actual shape and server-history checks", t => {
 	for (const [api, body] of [
 		["private-responses", { messages:payload.input }],

@@ -966,6 +966,42 @@ for (const [label, part] of [
 		);
 	});
 }
+for (const api of [responses, codex]) {
+	for (const additional of [true, false]) {
+		test(api + ": custom template keeps " + (additional ? "additional_tools" : "client tool search") +
+			" and effort controls through a cut and reopen", async t => {
+			const alias = api === responses ? "oai-responses-ws" : "opaque-codex";
+			const { f, route, append, send } = run(t, api, undefined, alias);
+			if (api === codex) writeConfig(f.agentDir, {
+				...f.cfg, threshold:{mode:"tokens",tokens:5400}, tokenProfiles:[{...route,encoding:"o200k_base"}],
+				protocolTemplates:{[alias]:api},
+			});
+			for (let i = 0; i < 9; i++) {
+				append(i, { same:true });
+				f.entries.at(-3).message.providerThinkingLevel = i < 4 ? "low" : i % 2 ? "high" : "medium";
+			}
+			const compat = {supportsMidConvoSystemMessages:true, supportsAdditionalTools:additional,
+				supportsToolSearch:true, supportsMidConvoEffort:true};
+			const delta = { role:"system", content:"new tools", timestamp:1, toolsAdded:[
+				{ name:"read", description:"read a file", parameters:{type:"object",properties:{}} },
+			] };
+			const make = () => build(route, [delta, ...f.project()], compat, api);
+			const before = await make();
+			const controls = body => body.input.filter(item => item.type === "additional_tools" || item.type?.startsWith("tool_search_"));
+			assert.deepEqual(controls(before).map(item => item.type), additional ?
+				["additional_tools"] : ["tool_search_call","tool_search_output"]);
+			assert(before.input.some(item => item.type === "configuration_update"));
+			f.rt.authorizeCut(f.host);
+			const cut = send(before);
+			assert(JSON.stringify(cut).includes(MARKER));
+			assert.deepEqual(controls(cut), controls(before));
+			f.reset();
+			const next = send(await make());
+			assert.deepEqual(cut.input, next.input);
+			assert.equal(cut.reasoning?.effort, next.reasoning?.effort);
+		});
+	}
+}
 for (const api of [claude, responses, codex]) {
 	test(api + ": changing historical effort and a cut cannot leave stale overrides", async (t) => {
 		const { f, append, wire, send } = run(t, api);

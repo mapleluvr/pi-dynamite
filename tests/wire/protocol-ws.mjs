@@ -53,7 +53,11 @@ test("real Pi + pi-model-config: cached continuation, cleanup, global switch, re
 	mkdirSync(join(agent, "dynamite"), {recursive:true});
 	const json = (name, value) => writeFileSync(join(agent, name), JSON.stringify(value));
 	json("models.json", { providers: { fixture: { api, apiKey:"test", baseUrl:local,
-		models:[{id:model,contextWindow:272000,maxTokens:128000}] } } });
+		models:[{id:model,contextWindow:272000,maxTokens:128000,reasoning:true, compat:{
+			supportsMidConvoSystemMessages:true, supportsAdditionalTools:true, supportsToolSearch:true,
+			supportsMidConvoEffort:false, supportsStrictMode:true, supportsOpenAIGrammarTools:true,
+			supportsExplicitPromptCacheMode:true,
+		}}] } } });
 	json("settings.json", { packages:[peer, process.env.DY_TEST_PACKAGE || root], transport:"websocket-cached",
 		compaction:{enabled:false}, retry:{enabled:false}, lastChangelogVersion:"1.10.0" });
 	json("dynamite/config.json", { autoCompress:false, protectedTail:{steps:2,tokens:1} });
@@ -96,10 +100,13 @@ test("real Pi + pi-model-config: cached continuation, cleanup, global switch, re
 	}
 	let prompt = await open();
 	await prompt("one");
+	assert.equal(frames.length, 1, JSON.stringify(notices));
 	await prompt("two");
 	await prompt("/ctx-info", /Last request: template checked/);
 	assert.equal(frames.length, 2, JSON.stringify(notices));
 	assert.equal(frames[0].type, "response.create");
+	const tools = body => body.input.filter(item => item.type === "additional_tools");
+	assert(tools(frames[0])[0]?.tools.length > 0, "first request must carry inline tools");
 	assert.equal(frames[1].previous_response_id, "resp_1");
 	assert.equal(frames[1].input.length, 1);
 	await prompt("three");
@@ -109,6 +116,7 @@ test("real Pi + pi-model-config: cached continuation, cleanup, global switch, re
 	await prompt("after cleanup");
 	assert.equal(frames.at(-1).previous_response_id, undefined);
 	assert.match(JSON.stringify(frames.at(-1).input), /#2 omitted/);
+	assert.deepEqual(tools(frames.at(-1)), tools(frames[0]));
 	await prompt("/ctx-protocol anthropic-messages", /Saved:.*anthropic-messages/);
 	await prompt("held");
 	await prompt("/ctx-check", /Last request: mismatch.*input.*ctx-protocol openai-responses/);
@@ -124,6 +132,7 @@ test("real Pi + pi-model-config: cached continuation, cleanup, global switch, re
 	await prompt("/ctx-continue");
 	assert.equal(posts.length, 1, JSON.stringify(notices));
 	assert.equal(posts[0].previous_response_id, undefined);
+	assert.deepEqual(tools(posts[0]), tools(frames[0]));
 	assert.equal(JSON.stringify(posts[0].input).split("held").length, 2);
 	await prompt("/ctx-protocol auto", /Built-in/);
 	await prompt("last");
