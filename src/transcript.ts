@@ -1,4 +1,4 @@
-import { protocol } from "./protocol.ts";
+import { protocol, responsesControl } from "./protocol.ts";
 import { carrierHeader, toolHeader, type CarrierSlot, type MessageLike, type ToolSlot } from "./entries.ts";
 import type { ProjectionOutcome } from "./projection.ts";
 import type { Snapshot } from "./snapshot.ts";
@@ -118,7 +118,7 @@ function receipts(m: Item, api: string): Receipt[] {
 const host = (m: Item) =>
 	m.role === "system" ||
 	m.role === "developer" ||
-	["configuration_update", "tool_search_call", "tool_search_output"].includes(String(m.type));
+	(m.role == null && responsesControl(m.type) !== undefined);
 
 /** A conversion can collapse two distinct IDs. Detect ambiguity even without a cut.
  * Older Gemini routes omit IDs; never infer receipt order from equal tool names. */

@@ -64,6 +64,57 @@ function record(v: unknown): v is Record<string, unknown> {
 	return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
+/** Pi emits these in the input stream, separately from Assistant tool calls.
+ * Keep admission and the transcript's fixed host rows on the same vocabulary. */
+export function responsesControl(type: unknown) {
+	switch (type) {
+		case "additional_tools":
+		case "tool_search_call":
+		case "tool_search_output":
+		case "configuration_update":
+			return type;
+	}
+}
+
+function nonempty(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
+function declarations(tools: unknown) {
+	return Array.isArray(tools) && tools.length > 0 && tools.every(tool =>
+		record(tool) && nonempty(tool.name) && (tool.type === "function" || tool.type === "custom"));
+}
+
+// Scope the extension to the client-generated records Pi actually sends.
+// A search is an adjacent pair, never a substitute for a model tool receipt.
+function controlIssue(type: NonNullable<ReturnType<typeof responsesControl>>, rows: Record<string, unknown>[], i: number) {
+	const row = rows[i];
+	if ("content" in row || "output" in row || "tool_calls" in row) return "unexpected message fields";
+	if (type === "additional_tools") {
+		if (row.role !== "developer" || !declarations(row.tools)) return "expected developer tool declarations";
+		return;
+	}
+	if ("role" in row) return "unexpected message role";
+	if (type === "configuration_update") {
+		if (!record(row.reasoning) || !nonempty(row.reasoning.effort)) return "missing reasoning.effort";
+		return;
+	}
+	if (row.execution !== "client" || row.status !== "completed" || !nonempty(row.call_id))
+		return "expected a completed client search with a call_id";
+	if (type === "tool_search_call") {
+		if (!record(row.arguments)) return "missing search arguments";
+		if (rows[i + 1]?.type !== "tool_search_output") return "missing adjacent tool_search_output";
+	} else {
+		if (rows[i - 1]?.type !== "tool_search_call" || rows[i - 1].call_id !== row.call_id)
+			return "no matching adjacent tool_search_call";
+		if (!declarations(row.tools)) return "expected tool declarations";
+	}
+}
+
+function typeLabel(type: unknown) {
+	return typeof type === "string" && /^[a-z][a-z0-9_]{0,47}$/.test(type) ? type : "(invalid)";
+}
+
 /** Inspect protocol fields only (never user text or nested tool arguments).
  * Chat and Messages share plain text turns. Require a named template even
  * when one field looks conclusive: projection already used that template. */
@@ -72,23 +123,41 @@ export function mismatch(api: string, template: string, payload: unknown) {
 	const fields = record(payload) ? ["input", "messages", "contents"].filter(k => k in payload) : [];
 	const field = fields.length === 1 ? fields[0] : undefined;
 	const rows = record(payload) && field ? payload[field] : undefined;
-	const hint = (observed?: Template) =>
+	const hint = (observed?: Template, detail?: string) =>
 		(validApi(api) ? api : "Custom API") + ": request does not match " + (isTemplate(template) ? template : "a known template") +
 		(field ? " (observed " + field + "[])" : " (missing or conflicting history fields)") +
+		(detail ? ". " + detail : "") +
 		". Check /ctx-protocol" + (observed && observed !== template ? " " + observed : " <template>") +
 		" (global) or select a compatible route via /model.";
 	if (!Array.isArray(rows) || !rows.length || !rows.every(record)) return hint();
 	if (field === "input") {
 		if (template !== "openai-responses" && template !== "openai-codex-responses") return hint("openai-responses");
-		for (const row of rows) {
+		let hasHistory = false;
+		for (const [i, row] of rows.entries()) {
+			const control = responsesControl(row.type);
+			if (control) {
+				const issue = controlIssue(control, rows, i);
+				if (issue) return hint(undefined, `Invalid input[${i}] (${control}): ${issue}`);
+				continue;
+			}
+			hasHistory = true;
 			if (row.type == null || row.type === "message") {
-				if (!["assistant", "system", "developer", "user"].includes(String(row.role)) ||
-					!(typeof row.content === "string" || Array.isArray(row.content)) || "tool_calls" in row) return hint();
-				if (Array.isArray(row.content) && row.content.some(p => !record(p) ||
-					!["input_text", "output_text", "input_image", "input_file", "refusal"].includes(String(p.type)))) return hint();
-			} else if (!["reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output",
-				"item_reference", "compaction"].includes(String(row.type))) return hint();
+				if (typeof row.role !== "string" || !["assistant", "system", "developer", "user"].includes(row.role) ||
+					!(typeof row.content === "string" || Array.isArray(row.content)) || "tool_calls" in row)
+					return hint(undefined, `Invalid message at input[${i}]`);
+				if (Array.isArray(row.content)) {
+					for (const [j, part] of row.content.entries()) {
+						const type = record(part) ? part.type : undefined;
+						if (typeof type !== "string" || !["input_text", "output_text", "input_image", "input_file", "refusal"].includes(type))
+							return hint(undefined, `Unsupported input[${i}].content[${j}].type: ${typeLabel(type)}`);
+					}
+				}
+			} else if (typeof row.type !== "string" || !["reasoning", "function_call", "function_call_output",
+				"custom_tool_call", "custom_tool_call_output", "item_reference", "compaction"].includes(row.type)) {
+				return hint(undefined, `Unsupported input[${i}].type: ${typeLabel(row.type)}`);
+			}
 		}
+		if (!hasHistory) return hint(undefined, "Expected full history, received only control items");
 	} else if (field === "contents") {
 		if (template !== "google-generative-ai") return hint("google-generative-ai");
 		if (!rows.every(row => (row.role === "user" || row.role === "model") && Array.isArray(row.parts))) return hint();
